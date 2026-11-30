@@ -2664,6 +2664,55 @@ def _cfbd_verify_current_season(client, project: str, dataset: str, table: str, 
     return {'games':int(r.games),'team_rows':int(r.n)}
 
 
+# The API archive is immutable/content-addressed by endpoint, params and payload.
+# Re-fetching identical game data is a successful refresh, but MERGE intentionally
+# preserves the original Retrieved_At. A separate verified success receipt is
+# therefore required for the 30-minute backend freshness policy.
+_CFBD_REFRESH_RECEIPT_KEY = 'research/ncaaf/v55/cfbd_refresh/last_verified_success.json'
+
+
+def _cfbd_verified_refresh_clock(storage_client, bucket: str, *, season: int,
+                                 project: str, dataset: str, table: str):
+    """Return a validated successful-pull clock; absence falls back to the archive.
+
+    Do not use a GCS object's updated time or the immutable archive's old
+    content timestamp as a substitute for a completed, verified API pull.
+    """
+    from google.api_core.exceptions import NotFound
+    blob = storage_client.bucket(bucket).blob(_CFBD_REFRESH_RECEIPT_KEY)
+    try:
+        doc = json.loads(blob.download_as_text())
+    except NotFound:
+        return None
+    if not isinstance(doc, dict):
+        raise RuntimeError('CFBD_REFRESH_RECEIPT_INVALID')
+    expected = {'schema': 'NCAAF_CFBD_VERIFIED_REFRESH_V1', 'status': 'PASS_REFRESHED',
+                'season': int(season), 'project': project, 'dataset': dataset,
+                'table': _qualified(project, dataset, table), 'source_endpoint': '/games'}
+    if any(doc.get(k) != v for k, v in expected.items()):
+        # A receipt from a different season/table must not make this table fresh.
+        return None
+    if int(doc.get('games') or 0) < 1 or int(doc.get('team_rows') or 0) != 2 * int(doc['games']):
+        raise RuntimeError('CFBD_REFRESH_RECEIPT_COUNTS_INVALID')
+    stamp = pd.to_datetime(doc.get('verified_at_utc'), errors='coerce', utc=True)
+    if pd.isna(stamp):
+        raise RuntimeError('CFBD_REFRESH_RECEIPT_TIME_INVALID')
+    return stamp.to_pydatetime()
+
+
+def _cfbd_effective_refresh_clock(bq_client, storage_client, bucket: str, *, season: int,
+                                  project: str, dataset: str, table: str):
+    """Newest evidence of a verified pull, keeping the old archive as fallback."""
+    receipt_time = _cfbd_verified_refresh_clock(storage_client, bucket, season=season,
+                                                project=project, dataset=dataset, table=table)
+    archive_time = _cfbd_archive_last_games_pull(bq_client, project, dataset, season)
+    if archive_time is not None and archive_time.tzinfo is None:
+        archive_time = archive_time.replace(tzinfo=timezone.utc)
+    if receipt_time and (archive_time is None or receipt_time >= archive_time):
+        return receipt_time, 'VERIFIED_SUCCESS_RECEIPT'
+    return archive_time, 'IMMUTABLE_API_ARCHIVE'
+
+
 def ensure_current_season_refresh(*, season: int, project: str, dataset: str,
                                   bq_client, storage_client, bucket: str,
                                   max_age_hours: float = 0.5, force: bool = False,
@@ -2679,15 +2728,14 @@ def ensure_current_season_refresh(*, season: int, project: str, dataset: str,
     if not 0 < float(max_age_hours) <= 168:
         raise ValueError('CFBD_MAX_AGE_HOURS_INVALID')
     now=datetime.now(timezone.utc)
-    latest=_cfbd_archive_last_games_pull(bq_client,project,dataset,season)
-    if latest is not None and latest.tzinfo is None:
-        latest=latest.replace(tzinfo=timezone.utc)
+    latest,freshness_source=_cfbd_effective_refresh_clock(
+        bq_client,storage_client,bucket,season=season,project=project,dataset=dataset,table=table)
     age_hours=(now-latest).total_seconds()/3600 if latest is not None else None
     if not force and age_hours is not None and 0 <= age_hours <= max_age_hours:
         fixtures=_cfbd_verify_current_season(bq_client,project,dataset,table,season)
         return {'status':'PASS_ALREADY_FRESH','season':int(season),
                 'latest_games_pull_utc':latest.isoformat(),'age_hours':round(age_hours,3),
-                **fixtures,'api_calls':0}
+                'freshness_source':freshness_source,**fixtures,'api_calls':0}
     if not os.getenv('CFBD_API_KEY'):
         raise RuntimeError('CFBD_API_KEY_MISSING_FOR_REQUIRED_REFRESH')
     lease=storage_client.bucket(bucket).blob('research/ncaaf/v55/cfbd_refresh/active_lease.json')
@@ -2708,15 +2756,14 @@ def ensure_current_season_refresh(*, season: int, project: str, dataset: str,
     generation=int(lease.generation)
     try:
         # Double-check inside the lease: the last job may have just finished.
-        latest=_cfbd_archive_last_games_pull(bq_client,project,dataset,season)
-        if latest is not None and latest.tzinfo is None:
-            latest=latest.replace(tzinfo=timezone.utc)
+        latest,freshness_source=_cfbd_effective_refresh_clock(
+            bq_client,storage_client,bucket,season=season,project=project,dataset=dataset,table=table)
         age=(datetime.now(timezone.utc)-latest).total_seconds()/3600 if latest is not None else None
         if not force and age is not None and 0 <= age <= max_age_hours:
             fixtures=_cfbd_verify_current_season(bq_client,project,dataset,table,season)
             return {'status':'PASS_ALREADY_FRESH','season':int(season),
                     'latest_games_pull_utc':latest.isoformat(),'age_hours':round(age,3),
-                    **fixtures,'api_calls':0}
+                    'freshness_source':freshness_source,**fixtures,'api_calls':0}
         ck=warehouse_preflight(bq_client,project,dataset,table,
                                require_features=True,require_travel=True,
                                require_archive_clear=True)
@@ -2724,12 +2771,45 @@ def ensure_current_season_refresh(*, season: int, project: str, dataset: str,
             raise RuntimeError('CFBD_AUTO_REFRESH_PREFLIGHT_FAILED')
         result=run([int(season)],project,dataset,table,history_seasons=[],
                    skip_archive=False,skip_sidecars=True,skip_travel_update=False)
-        latest=_cfbd_archive_last_games_pull(bq_client,project,dataset,season)
-        if latest is None or latest<now:
-            raise RuntimeError('CFBD_AUTO_REFRESH_NO_NEW_ARCHIVED_GAMES_SOURCE')
+        # A successful required /games fetch is guaranteed by run(); the
+        # warehouse and archive writes have already completed and been read
+        # back. Repeated identical payloads have unchanged archive timestamps.
+        archived=_cfbd_archive_last_games_pull(bq_client,project,dataset,season)
+        if archived is None:
+            raise RuntimeError('CFBD_AUTO_REFRESH_GAMES_SOURCE_NOT_ARCHIVED')
         fixtures=_cfbd_verify_current_season(bq_client,project,dataset,table,season)
+        season_rows=result.loc[pd.to_numeric(result['Season'],errors='coerce').eq(int(season))]
+        expected_games=int(season_rows['Game_ID'].nunique())
+        if (expected_games<1 or len(season_rows)!=fixtures['team_rows'] or
+                expected_games!=fixtures['games'] or
+                season_rows.duplicated(['Game_ID','Team_Key']).any()):
+            raise RuntimeError('CFBD_AUTO_REFRESH_READBACK_DISAGREES_WITH_NEW_API_ROWS')
+        # Only the current lease owner can publish this completion receipt.
+        lease.reload()
+        if int(lease.generation)!=generation:
+            raise RuntimeError('CFBD_AUTO_REFRESH_LEASE_LOST_BEFORE_RECEIPT')
+        verified_at=datetime.now(timezone.utc)
+        receipt_doc={'schema':'NCAAF_CFBD_VERIFIED_REFRESH_V1','status':'PASS_REFRESHED',
+                     'season':int(season),'project':project,'dataset':dataset,
+                     'table':_qualified(project,dataset,table),
+                     'source_endpoint':'/games',
+                     'refresh_started_at_utc':now.isoformat(),
+                     'verified_at_utc':verified_at.isoformat(),
+                     'games':fixtures['games'],'team_rows':fixtures['team_rows'],
+                     'new_archive_rows_required':False}
+        receipt_blob=storage_client.bucket(bucket).blob(_CFBD_REFRESH_RECEIPT_KEY)
+        try:
+            receipt_blob.reload()
+        except NotFound:
+            receipt_gen=0
+        else:
+            receipt_gen=int(receipt_blob.generation)
+        receipt_blob.upload_from_string(json.dumps(receipt_doc,sort_keys=True),
+                                        content_type='application/json',
+                                        if_generation_match=receipt_gen)
         return {'status':'PASS_REFRESHED','season':int(season),
-                'latest_games_pull_utc':latest.isoformat(),
+                'latest_games_pull_utc':verified_at.isoformat(),
+                'freshness_source':'VERIFIED_SUCCESS_RECEIPT',
                 'refreshed_rows':len(result),**fixtures}
     finally:
         # Never delete a newer job's lease after an expiry takeover.
