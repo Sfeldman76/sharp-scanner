@@ -1888,23 +1888,34 @@ V55_LIBRARY_MINER_PRODUCER = 'V55_FROZEN_LIBRARY_MARKET_SHADOW'
 
 
 def _v55_recorded_opener_pairs(captures, recorded_lines, *, earliest=False):
-    """Find unambiguous two-sided recorded openers using actual pregame snapshots."""
-    pairs={}
+    """Pair genuine, invariant recorded opening lines, with bounded side skew."""
+    grouped=defaultdict(lambda:defaultdict(list))
     for (fixture,mkt,book,kick,stamp),sides in captures.items():
+        if not stamp or not kick or stamp>=kick:
+            continue
+        for side,values in sides.items():
+            if len(values)==1 and len(recorded_lines.get((fixture,mkt,book,kick,side),()))==1:
+                grouped[(fixture,mkt,book,kick)][side].append((stamp,next(iter(values))))
+    pairs={}
+    from bisect import bisect_left, bisect_right
+    for key,sides in grouped.items():
+        fixture,mkt,book,kick=key
         first,second=fixture if mkt=='spreads' else ('OVER','UNDER')
-        if not all(len(sides.get(side,()))==1 and
-                   len(recorded_lines[fixture,mkt,book,kick,side])==1
-                   for side in (first,second)):
+        left=sorted(sides.get(first,())); right=sorted(sides.get(second,()))
+        if not left or not right:
             continue
-        a,b=(next(iter(sides[side])) for side in (first,second))
-        if mkt=='spreads':
-            if abs(a)>100 or abs(a+b)>1e-6:
+        a,b=left[0][1],right[0][1]
+        if (mkt=='spreads' and (abs(a)>100 or abs(a+b)>1e-6)) or (mkt!='spreads' and (a<=0 or abs(a-b)>1e-6)):
+            continue
+        stamps=[x[0] for x in right]
+        for stamp,_ in left:
+            lo=bisect_left(stamps,stamp-timedelta(minutes=15))
+            hi=bisect_right(stamps,stamp+timedelta(minutes=15))
+            if lo>=hi:
                 continue
-        elif a<=0 or abs(a-b)>1e-6:
-            continue
-        key=(fixture,mkt,book,kick)
-        if key not in pairs or (stamp<pairs[key][0] if earliest else stamp>pairs[key][0]):
-            pairs[key]=(stamp,a)
+            paired=max(stamp,stamps[lo if earliest else hi-1])
+            if key not in pairs or (paired<pairs[key][0] if earliest else paired>pairs[key][0]):
+                pairs[key]=(paired,a)
     return pairs
 
 
@@ -2085,7 +2096,7 @@ def _v55_published_miner_library(storage_client, bucket):
     """Verify the library and atom evaluator shared by live and historical scoring."""
     import ast
     import inspect
-    import ncaaf_research_v2 as miner
+    import ncaaf_v55_research as miner
 
     root='research/ncaaf/v55/unified_executable_miner_library_v2/'
     protocol='V55-EXECUTABLE-UNIFIED-FULL-HISTORY-2013-2025-R2'
@@ -3591,8 +3602,11 @@ def _v55_miner_bigal_inputs(row):
     # CF3 needs the recorded prior spread used for the expert rule.
     # A prior win already proves that there was no upset loss.
     opp_margin=num(row.get('Opp_Pregame_Prev_SU_Margin'))
-    if regular==0 or (opp_margin is not None and opp_margin>=0):
+    opp_line=num(row.get('Opp_Prev_Open_Spread'))
+    if regular==0 or (opp_margin is not None and opp_margin>=0) or (opp_line is not None and opp_line>-19):
         result['BigAl_CF3_Fade19PlusFavoriteUpsetLoss']=0
+    elif regular==1 and opp_margin is not None and opp_line is not None:
+        result['BigAl_CF3_Fade19PlusFavoriteUpsetLoss']=int(opp_margin<0 and opp_line<=-19)
     return result
 
 
@@ -3951,7 +3965,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
         if opener is not None:
             opening_spreads[gid].append((stamp,book,kick,opener))
     try:
-        from utils import add_pathi_football_key_features as pathi_generator
+        from ncaaf_v55_research import add_pathi_football_key_features as pathi_generator
     except ImportError as exc:
         pathi_generator=None
         audit['pathi_input_hold']=type(exc).__name__+':'+str(exc)[:240]
@@ -4821,13 +4835,12 @@ def produce_v55_verified_expert_signals(board, book_quotes, *, storage_client,
             pd.to_numeric(source['Is_Regular_Season'],errors='coerce'))
     else:
         source['Is_Regular_Season']=verified_phase
+    import ncaaf_v55_research as expert_kernel
     try:
-        import utils
-    except ImportError as exc:
-        audit.update(status='HOLD_EXPERT_FEATURE_PRODUCER_FAILED',error=str(exc)[:240])
-        return [],audit
-    try:
-        enriched=utils.attach_pathi_bigal_backend_features(source.copy(),'NCAAF',days_back=None)
+        if bq_client is None:
+            from google.cloud import bigquery
+            bq_client=bigquery.Client(project='sharplogger')
+        enriched=attach_pathi_bigal_backend_features(source.copy(),'NCAAF',days_back=None,bq_client=bq_client)
         if (not isinstance(enriched,pd.DataFrame) or len(enriched)!=len(source)
                 or not {'V55_Quote_Game_ID','Snapshot_Timestamp'}.issubset(enriched)):
             raise RuntimeError('FROZEN_FEATURE_PRODUCER_CHANGED_QUOTE_ROWS')
@@ -4836,7 +4849,7 @@ def produce_v55_verified_expert_signals(board, book_quotes, *, storage_client,
         audit['expert_feature_hold']=type(exc).__name__+':'+str(exc)[:240]
     try:
         pathi_rows,audit['pathi_recorded_openers']=_v55_expert_pathi_key_rows(
-            source,board,utils,bq_client=bq_client,at=at,horizon_days=horizon_days)
+            source,board,expert_kernel,bq_client=bq_client,at=at,horizon_days=horizon_days)
     except Exception as exc:
         pathi_rows=source.iloc[:0]
         audit['pathi_recorded_openers']={'status':'HOLD_PATHI_OPENER_OR_FEATURE_SOURCE',
@@ -4861,7 +4874,7 @@ def produce_v55_verified_expert_signals(board, book_quotes, *, storage_client,
     audit['fresh_verified_regular_season_games']=fresh.loc[
         pd.to_numeric(fresh['V55_Is_Regular_Season'],errors='coerce').eq(1),'Game_ID'].nunique() if 'V55_Is_Regular_Season' in fresh else 0
     audit['research_reference_games']=qa['games']
-    research_rules,audit['saved_expert_catalog']=_v55_saved_expert_recipes(storage_client,bucket,utils)
+    research_rules,audit['saved_expert_catalog']=_v55_saved_expert_recipes(storage_client,bucket,expert_kernel)
     audit['historical_grading_rule_ids']=[rule['id'] for rule in research_rules.values()]
     prepared=[]
     scored_keys=set()
@@ -5256,7 +5269,8 @@ def _v55_replay_miner_history(bq, games, team_map, rules, evaluate_atoms, grades
             fields={f.name:f.field_type.upper() for f in bq.get_table(table).schema}
             required={'Game_ID','Game_Date','Team_Key'}
             columns=sorted(c for c,t in fields.items()
-                           if (c.startswith('CFBD_') and c.endswith('_Prior') or c in V55_MINER_PREGAME_FIELDS)
+                           if (c.startswith('CFBD_') and c.endswith('_Prior') or c in V55_MINER_PREGAME_FIELDS
+                               or c in V55_MINER_MATCHUP_INPUTS or c in V55_MINER_ADDITIONAL_PRIORS)
                            and t in ('FLOAT','FLOAT64','INTEGER','INT64','NUMERIC','BIGNUMERIC','BOOLEAN','BOOL'))
             if not required<=fields.keys() or not columns:
                 source_audits[table]={'status':'HISTORICAL_PRIOR_COLUMNS_UNAVAILABLE'}
@@ -5337,8 +5351,8 @@ def _v55_replay_miner_history(bq, games, team_map, rules, evaluate_atoms, grades
         for mkt in {origin[2] for origin in rules}:
             # These are original opening lines. A later or untimed quote may
             # not stand in for the opener or imply opening-to-current movement.
-            column,index=('Opening_Spread',5) if mkt=='spreads' else ('Opening_Total',6)
-            source=frame if mkt=='h2h' else frame.assign(**{column:[r[index] for r in results]})
+            source=frame.assign(Opening_Spread=[r[5] for r in results],
+                                Opening_Total=[r[6] for r in results])
             atoms={row['name']:row['mask'] for row in evaluate_atoms(
                 source.dropna(axis=1,how='all'),for_live=True,market=mkt,enforce_support_floor=False)}
             for origin,rule in rules.items():
@@ -7017,6 +7031,525 @@ def refresh_qb_main(argv=None):
     print(json.dumps({'updated_game_sides':job.num_dml_affected_rows}))
     return 0
 
+
+
+# V55_CONSOLIDATED_EXPERT_LIVE_IO_20261130: only shared research kernel + injected BQ I/O.
+import logging
+import time
+import pandas as pd
+from ncaaf_v55_research import (
+    SHARP_BOOKS, build_pathi_bigal_team_game_state,
+    attach_pathi_bigal_features_to_market_rows, add_pathi_football_key_features,
+)
+
+GCP_PROJECT_ID = "sharplogger"
+
+SPORTS = {
+    "NBA": "basketball_nba",
+    "MLB": "baseball_mlb",
+    "CFL": "americanfootball_cfl",
+    "WNBA": "basketball_wnba",
+    "NCAAF": "americanfootball_ncaaf",
+    "NFL": "americanfootball_nfl", 
+    "NCAAB": "basketball_ncaab",  # ✅ was "basketball_NCAAB"
+   
+}
+
+SPORT_ALIASES = {
+    "MLB":   ["MLB", "BASEBALL_MLB", "BASEBALL-MLB", "BASEBALL"],
+    "NFL":   ["NFL", "AMERICANFOOTBALL_NFL", "FOOTBALL_NFL"],
+    "NCAAF": ["NCAAF", "AMERICANFOOTBALL_NCAAF", "FOOTBALL_NCAAF", "CFB", "COLLEGE_FOOTBALL"],
+    "NBA":   ["NBA", "BASKETBALL_NBA"],
+    "WNBA":  ["WNBA", "BASKETBALL_WNBA"],
+    "CFL":   ["CFL", "CANADIANFOOTBALL", "CANADIAN_FOOTBALL"],
+    "NCAAB": ["NCAAB", "BASKETBALL_NCAAB", "BASKETBALL_NCAAM", "NCAAM", "COLLEGE_BASKETBALL"],
+}
+
+def normalize_team(t):
+    return str(t).strip().lower().replace('.', '').replace('&', 'and')
+
+def build_merge_key(home, away, game_start):
+    return f"{normalize_team(home)}_{normalize_team(away)}_{game_start.floor('h').strftime('%Y-%m-%d %H:%M:%S')}"
+
+_TOT_SCORE_COLS = (
+    "Sport, Game_Start, Home_Team, Away_Team, "
+    "SAFE_CAST(Score_Home_Score AS FLOAT64) AS Score_Home_Score, "
+    "SAFE_CAST(Score_Away_Score AS FLOAT64) AS Score_Away_Score, "
+    "Merge_Key_Short"
+)
+
+def _downcast_scores_df(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return df
+    df["Game_Start"] = pd.to_datetime(df["Game_Start"], errors="coerce", utc=True)
+    for c in ("Score_Home_Score", "Score_Away_Score"):
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce").astype("float32")
+    for c in ("Sport", "Home_Team", "Away_Team"):
+        if c in df.columns:
+            df[c] = df[c].astype("string").astype("category")
+    if "Merge_Key_Short" in df.columns:
+        df["Merge_Key_Short"] = df["Merge_Key_Short"].astype("string")
+    return df
+
+def _bq_pull_scores_noseason(
+    table_fq: str,
+    *,
+    sport: str | None,
+    days_back: int | None, bq_client=None  # None => no time filter
+) -> pd.DataFrame:
+    from google.cloud import bigquery
+    bq = bq_client if bq_client is not None else bigquery.Client(project=GCP_PROJECT_ID)
+
+    filters = []
+    params = []
+
+    if days_back is not None:
+        filters.append("Game_Start >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days_back DAY)")
+        params.append(bigquery.ScalarQueryParameter("days_back", "INT64", int(days_back)))
+
+    if sport:
+        filters.append("UPPER(Sport) = UPPER(@sport)")
+        params.append(bigquery.ScalarQueryParameter("sport", "STRING", sport))
+
+    where_clause = ""
+    if filters:
+        where_clause = "WHERE " + " AND ".join(filters)
+
+    query = f"""
+      SELECT {_TOT_SCORE_COLS}
+      FROM `{table_fq}`
+      {where_clause}
+    """
+
+    job_config = bigquery.QueryJobConfig(query_parameters=params or None)
+    df = bq.query(query, job_config=job_config).to_dataframe(create_bqstorage_client=True)
+    return _downcast_scores_df(df)
+
+def load_scores_history_cached_backend(
+    *,
+    sport: str | None = None,
+    days_back: int | None = 365,   # ✅ no seasons; set None for all-time if you want
+    table_fq: str = "sharplogger.sharp_data.game_scores_final",
+    ttl_seconds: int = 3600,
+    cache_dir: str = "/tmp", bq_client=None
+) -> pd.DataFrame:
+    """
+    Low-memory, season-free loader for Cloud Run/Functions.
+    Caches a Parquet in /tmp keyed by (sport, days_back, table).
+    """
+    os.makedirs(cache_dir, exist_ok=True)
+    sport_key = (sport or "ALL").upper()
+    range_key = f"{int(days_back)}d" if days_back is not None else "ALLTIME"
+    safe_table = table_fq.replace(".", "__")
+    cache_path = os.path.join(cache_dir, f"scores_hist__{safe_table}__{sport_key}__{range_key}.parquet")
+
+    if os.path.exists(cache_path):
+        age = time.time() - os.path.getmtime(cache_path)
+        if age < ttl_seconds:
+            return pd.read_parquet(cache_path)
+
+    df = _bq_pull_scores_noseason(table_fq, sport=sport, days_back=days_back, bq_client=bq_client)
+    df.to_parquet(cache_path, index=False)
+    return df
+
+PATHI_BIGAL_FEATURE_VERSION = "2026-09-13-v13.2.26-core-handicapper-isolated-feature-state"
+
+BIGAL_CONTEXT_VIEW = "sharplogger.sharp_data.bigal_game_context_enriched"
+
+_BIGAL_CONTEXT_COLUMNS = [
+    "Merge_Key_Short", "Sport", "Season", "Game_Start",
+    "Home_Team_Norm", "Away_Team_Norm",
+    "Home_Context_Team_Norm", "Away_Context_Team_Norm",
+    "Is_Neutral_Site",
+    "Home_Use_For_Context", "Away_Use_For_Context",
+    "Home_Conference", "Home_Division", "Home_Subdivision", "Home_League_Group",
+    "Away_Conference", "Away_Division", "Away_Subdivision", "Away_League_Group",
+    "Is_Conference_Game", "Is_Division_Game",
+    "Week_Number",
+]
+
+_BIGAL_CONTEXT_SCHEMA_CACHE = None
+
+def enrich_bigal_context_from_bq(df_rows: pd.DataFrame, *, bq_client) -> pd.DataFrame:
+    """Fill Big Al schedule/team context from the optional BigQuery context view.
+
+    Existing non-null row values always win.  The helper is fail-open so the
+    model still trains/scores before the reference tables are populated.
+    """
+    from google.cloud import bigquery
+    global _BIGAL_CONTEXT_SCHEMA_CACHE
+    if df_rows is None or df_rows.empty:
+        return df_rows.copy()
+    out = df_rows.copy()
+    if "Merge_Key_Short" not in out.columns:
+        return out
+
+    keys = (
+        out["Merge_Key_Short"].astype("string").str.lower().str.strip()
+    )
+    valid_keys = sorted({
+        str(x) for x in keys.dropna().tolist()
+        if str(x).strip() and str(x).lower() not in {"nan", "none", "<na>"}
+    })
+    if not valid_keys:
+        return out
+
+    try:
+        if _BIGAL_CONTEXT_SCHEMA_CACHE is None:
+            _BIGAL_CONTEXT_SCHEMA_CACHE = {f.name for f in bq_client.get_table(BIGAL_CONTEXT_VIEW).schema}
+        present = set(_BIGAL_CONTEXT_SCHEMA_CACHE)
+        wanted = [c for c in _BIGAL_CONTEXT_COLUMNS if c in present]
+        if "Merge_Key_Short" not in wanted:
+            return out
+
+        # Key-based lookup is exact and cheap for live batches.  Chunk large
+        # training sets to stay comfortably below query-parameter limits.
+        parts = []
+        chunk_size = 5000
+        for start in range(0, len(valid_keys), chunk_size):
+            chunk = valid_keys[start:start + chunk_size]
+            sql = (
+                "SELECT " + ", ".join(f"`{c}`" for c in wanted) +
+                f" FROM `{BIGAL_CONTEXT_VIEW}` "
+                "WHERE LOWER(TRIM(CAST(Merge_Key_Short AS STRING))) IN UNNEST(@keys)"
+            )
+            cfg = bigquery.QueryJobConfig(query_parameters=[
+                bigquery.ArrayQueryParameter("keys", "STRING", chunk)
+            ])
+            part = bq_client.query(sql, job_config=cfg).to_dataframe(create_bqstorage_client=True)
+            if part is not None and not part.empty:
+                parts.append(part)
+        if not parts:
+            return out
+
+        ctx = pd.concat(parts, ignore_index=True, sort=False)
+        ctx["Merge_Key_Short"] = ctx["Merge_Key_Short"].astype("string").str.lower().str.strip()
+        ctx = ctx.sort_values("Game_Start" if "Game_Start" in ctx.columns else "Merge_Key_Short")
+        ctx = ctx.drop_duplicates("Merge_Key_Short", keep="last")
+
+        # Merge with suffix and use BQ context only to fill missing values.
+        before = len(out)
+        out["Merge_Key_Short"] = keys
+        payload = [c for c in wanted if c not in {"Merge_Key_Short", "Sport", "Game_Start"}]
+        merge_cols = ["Merge_Key_Short"] + payload
+        out = out.merge(ctx[merge_cols], on="Merge_Key_Short", how="left", suffixes=("", "__bigalctx"), validate="many_to_one")
+        if len(out) != before:
+            raise RuntimeError(f"BigAl context merge changed row count {before}->{len(out)}")
+        for c in payload:
+            alt = c + "__bigalctx"
+            if alt not in out.columns:
+                continue
+            if c in out.columns:
+                base = out[c]
+                # blank strings are missing context too.
+                if pd.api.types.is_object_dtype(base) or pd.api.types.is_string_dtype(base):
+                    missing = base.isna() | base.astype("string").str.strip().isin(["", "nan", "None", "<NA>"])
+                    out.loc[missing, c] = out.loc[missing, alt]
+                else:
+                    out[c] = base.combine_first(out[alt])
+            else:
+                out[c] = out[alt]
+            out.drop(columns=[alt], inplace=True, errors="ignore")
+        return out
+    except Exception as e:
+        logging.info("BigAl context view unavailable/incomplete; using row-local context: %s", e)
+        return out
+
+_PATHI_BIGAL_HISTORY_CACHE = {}
+
+_PATHI_BIGAL_HISTORY_TTL_SECONDS = 20 * 60
+
+_PATHI_BIGAL_DEFAULT_DAYS_BACK = None  # Production: ALL available seasons; positive value = diagnostic override only.
+
+_PATHI_BIGAL_HISTORY_DESIRED_COLS = [
+    "Sport", "Market", "Outcome", "Outcome_Norm", "Bookmaker", "Book",
+    "Value", "Odds_Price", "First_Odds", "First_Line_Value", "Open_Odds", "Open_Value",
+    "Snapshot_Timestamp", "Game_Start", "feat_Game_Start", "Commence_Hour",
+    "Merge_Key_Short", "Game_Key", "Home_Team_Norm", "Away_Team_Norm", "Home_Team", "Away_Team",
+    "SHARP_HIT_BOOL", "ATS_Cover_Margin", "Score_Home_Score", "Score_Away_Score",
+    "Season", "Week", "Week_Number", "Game_Week", "Season_Type", "Game_Type",
+    "Is_Preseason", "Is_Postseason", "Is_Playoffs", "Is_Regular_Season", "Is_Finals",
+    "Is_Conference_Game", "Home_Conference", "Away_Conference",
+    "Season_Stage", "Tournament_Type", "Round_Name",
+    "Is_Cup", "Is_PlayIn", "Is_Bowl", "Is_Conference_Tournament", "Is_Neutral_Site",
+    "Is_Division_Game", "Home_Division", "Away_Division",
+    "Home_Subdivision", "Away_Subdivision", "Home_League_Group", "Away_League_Group",
+    "Regular_Season_Final_Week",
+    "Home_Is_Defending_Champion", "Away_Is_Defending_Champion",
+    "Home_Prior_Season_Playoff", "Away_Prior_Season_Playoff",
+    "Home_Is_Final_Home_Game", "Away_Is_Final_Home_Game", "Is_Final_Home_Game",
+    "Home_Eliminated_With_Loss", "Away_Eliminated_With_Loss",
+    "Home_Would_Be_Eliminated_With_Loss", "Away_Would_Be_Eliminated_With_Loss",
+    "Series_Game_Number", "Home_Series_Wins", "Away_Series_Wins", "Revenge_Flag",
+]
+
+def _canon_system_sport(sport: str | None) -> str:
+    s = str(sport or "").strip().upper()
+    if not s:
+        return ""
+    # Canonical key may arrive as API sport key or friendly alias.
+    try:
+        return normalize_sport(s)
+    except Exception:
+        pass
+    for canon, aliases in (SPORT_ALIASES or {}).items():
+        all_aliases = {str(canon).upper(), *[str(a).upper() for a in (aliases or [])]}
+        if s in all_aliases:
+            return str(canon).upper()
+    return s
+
+def _system_sport_aliases(canon: str) -> list[str]:
+    canon = _canon_system_sport(canon)
+    vals = {canon}
+    for a in SPORT_ALIASES.get(canon, []) if 'SPORT_ALIASES' in globals() else []:
+        vals.add(str(a).upper())
+    if canon in SPORTS:
+        vals.add(str(SPORTS[canon]).upper())
+    return sorted(v for v in vals if v)
+
+def _ensure_merge_key_short_for_systems(df: pd.DataFrame) -> pd.DataFrame:
+    """Add Merge_Key_Short without altering the backend's line/outcome Game_Key."""
+    out = df.copy()
+    if "Home_Team_Norm" not in out.columns and "Home_Team" in out.columns:
+        out["Home_Team_Norm"] = out["Home_Team"].astype(str).str.lower().str.strip()
+    if "Away_Team_Norm" not in out.columns and "Away_Team" in out.columns:
+        out["Away_Team_Norm"] = out["Away_Team"].astype(str).str.lower().str.strip()
+    # View-backed feature sources use feat_Game_Start as the canonical event time.
+    # Prefer it whenever present; current live rows normally do not carry it.
+    if "feat_Game_Start" in out.columns:
+        out["Game_Start"] = out["feat_Game_Start"]
+    elif "Game_Start" not in out.columns and "Commence_Hour" in out.columns:
+        out["Game_Start"] = out["Commence_Hour"]
+    out["Game_Start"] = pd.to_datetime(out.get("Game_Start"), errors="coerce", utc=True)
+    if "Commence_Hour" not in out.columns:
+        out["Commence_Hour"] = out["Game_Start"].dt.floor("h")
+    else:
+        out["Commence_Hour"] = pd.to_datetime(out["Commence_Hour"], errors="coerce", utc=True).dt.floor("h")
+
+    if "Merge_Key_Short" not in out.columns:
+        out["Merge_Key_Short"] = pd.NA
+    mks = out["Merge_Key_Short"].astype("string")
+    need = mks.isna() | mks.str.strip().isin(["", "nan", "none", "<na>"])
+    if need.any() and {"Home_Team_Norm", "Away_Team_Norm"}.issubset(out.columns):
+        h = out.loc[need, "Home_Team_Norm"].astype(str).str.lower().str.strip()
+        a = out.loc[need, "Away_Team_Norm"].astype(str).str.lower().str.strip()
+        ts = out.loc[need, "Commence_Hour"]
+        out.loc[need, "Merge_Key_Short"] = [
+            build_merge_key(hh, aa, tt) if pd.notna(tt) else None
+            for hh, aa, tt in zip(h, a, ts)
+        ]
+    out["Merge_Key_Short"] = out["Merge_Key_Short"].astype("string").str.lower().str.strip()
+    return out
+
+def _physicalize_system_game_key(df: pd.DataFrame) -> pd.DataFrame:
+    """Temporary system frame: Game_Key becomes the physical-game Merge_Key_Short."""
+    out = _ensure_merge_key_short_for_systems(df)
+    if "Game_Key" in out.columns:
+        out["__Backend_Line_Game_Key"] = out["Game_Key"].astype("string")
+    else:
+        out["__Backend_Line_Game_Key"] = pd.Series(pd.NA, index=out.index, dtype="string")
+    out["Game_Key"] = out["Merge_Key_Short"].astype("string").str.lower().str.strip()
+    return out
+
+_BQ_SCHEMA_COL_CACHE: dict[str, tuple[float, set[str]]] = {}
+
+_BQ_SCHEMA_COL_TTL_SECONDS = 6 * 60 * 60
+
+def _fetch_bq_table_columns(table_fq: str, *, bq_client) -> set[str]:
+    now = time.time()
+    hit = _BQ_SCHEMA_COL_CACHE.get(table_fq)
+    if hit is not None and (now - hit[0]) < _BQ_SCHEMA_COL_TTL_SECONDS:
+        return set(hit[1])
+    try:
+        tbl = bq_client.get_table(table_fq)
+        cols = {f.name for f in tbl.schema}
+        _BQ_SCHEMA_COL_CACHE[table_fq] = (now, cols)
+        return set(cols)
+    except Exception as e:
+        logging.warning("⚠️ Pathi/BigAl schema lookup failed for %s: %s", table_fq, e)
+        return set()
+
+def _query_pathi_bigal_history_table(table_fq: str, sport: str, days_back: int | None, *, bq_client) -> pd.DataFrame:
+    from google.cloud import bigquery
+    cols_present = _fetch_bq_table_columns(table_fq, bq_client=bq_client)
+    if not cols_present:
+        return pd.DataFrame()
+    cols = [c for c in _PATHI_BIGAL_HISTORY_DESIRED_COLS if c in cols_present]
+    required = {"Sport", "Market", "Outcome"}
+    if not required.issubset(cols_present):
+        return pd.DataFrame()
+
+    # Both *scores_with_features objects are view-style in this project and use
+    # feat_Game_Start as their canonical event timestamp.
+    _is_feature_view = "scores_with_features" in table_fq
+    _time_candidates = ("feat_Game_Start", "Game_Start", "Commence_Hour", "Snapshot_Timestamp") if _is_feature_view \
+        else ("Game_Start", "feat_Game_Start", "Commence_Hour", "Snapshot_Timestamp")
+    time_col = next((c for c in _time_candidates if c in cols_present), None)
+    aliases = _system_sport_aliases(sport)
+    where = ["UPPER(CAST(Sport AS STRING)) IN UNNEST(@sport_aliases)"]
+    params = [bigquery.ArrayQueryParameter("sport_aliases", "STRING", aliases)]
+    if time_col and days_back is not None and int(days_back) > 0:
+        where.append(f"TIMESTAMP({time_col}) >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days_back DAY)")
+        params.append(bigquery.ScalarQueryParameter("days_back", "INT64", int(days_back)))
+    if "SHARP_HIT_BOOL" in cols_present:
+        where.append("SHARP_HIT_BOOL IS NOT NULL")
+
+    q = f"SELECT {', '.join('`'+c+'`' for c in cols)} FROM `{table_fq}` WHERE " + " AND ".join(where)
+    # The state builder ultimately keeps ONE representative row per physical
+    # game/market/outcome, preferring a sharp book and then the latest snapshot.
+    # Do that collapse in BigQuery so we do not download 5-15 duplicate book
+    # rows for every historical outcome across all available seasons.
+    if "Merge_Key_Short" in cols_present and "Snapshot_Timestamp" in cols_present:
+        _book_col = "Bookmaker" if "Bookmaker" in cols_present else ("Book" if "Book" in cols_present else None)
+        _parts = [
+            "LOWER(TRIM(CAST(Merge_Key_Short AS STRING)))",
+            "LOWER(TRIM(CAST(Market AS STRING)))",
+            "LOWER(TRIM(CAST(Outcome AS STRING)))",
+        ]
+        _order = "TIMESTAMP(Snapshot_Timestamp) DESC"
+        if _book_col:
+            sharp_vals = sorted({str(x).lower().strip() for x in (SHARP_BOOKS or []) if str(x).strip()})
+            params.append(bigquery.ArrayQueryParameter("system_sharp_books", "STRING", sharp_vals))
+            _order = (
+                f"CASE WHEN LOWER(TRIM(CAST({_book_col} AS STRING))) IN UNNEST(@system_sharp_books) "
+                f"THEN 1 ELSE 0 END DESC, TIMESTAMP(Snapshot_Timestamp) DESC"
+            )
+        q += " QUALIFY ROW_NUMBER() OVER (PARTITION BY " + ", ".join(_parts) + " ORDER BY " + _order + ") = 1"
+    return bq_client.query(q, job_config=bigquery.QueryJobConfig(query_parameters=params)).to_dataframe(create_bqstorage_client=True)
+
+def _attach_final_scores_to_system_history(hist: pd.DataFrame, sport: str, days_back: int | None, *, bq_client) -> pd.DataFrame:
+    if hist is None or hist.empty:
+        return hist
+    h = _ensure_merge_key_short_for_systems(hist)
+    if {"Score_Home_Score", "Score_Away_Score"}.issubset(h.columns):
+        if pd.to_numeric(h["Score_Home_Score"], errors="coerce").notna().any() and pd.to_numeric(h["Score_Away_Score"], errors="coerce").notna().any():
+            return h
+    try:
+        sc = load_scores_history_cached_backend(
+            sport=_canon_system_sport(sport), days_back=days_back,
+            table_fq="sharplogger.sharp_data.game_scores_final", ttl_seconds=_PATHI_BIGAL_HISTORY_TTL_SECONDS, bq_client=bq_client
+        )
+    except Exception as e:
+        logging.warning("⚠️ Pathi/BigAl final-score history unavailable: %s", e)
+        return h
+    if sc is None or sc.empty:
+        return h
+    sc = _ensure_merge_key_short_for_systems(sc)
+    sc = sc.drop_duplicates("Merge_Key_Short", keep="last")
+    add = [c for c in ["Merge_Key_Short", "Score_Home_Score", "Score_Away_Score", "Game_Start", "Home_Team", "Away_Team"] if c in sc.columns]
+    for c in ["Score_Home_Score", "Score_Away_Score"]:
+        if c in h.columns:
+            h = h.drop(columns=[c], errors="ignore")
+    h = h.merge(sc[add], on="Merge_Key_Short", how="left", suffixes=("", "__score"), validate="many_to_one")
+    for base in ["Game_Start", "Home_Team", "Away_Team"]:
+        scn = base + "__score"
+        if scn in h.columns:
+            if base not in h.columns:
+                h[base] = h[scn]
+            else:
+                h[base] = h[base].combine_first(h[scn])
+            h.drop(columns=[scn], inplace=True)
+    return h
+
+def fetch_pathi_bigal_history_backend(sport: str, days_back: int | None = _PATHI_BIGAL_DEFAULT_DAYS_BACK, *, bq_client) -> pd.DataFrame:
+    """Backend history with primary-view + scored-table fallback; cached per process.
+
+    Production default is ALL available seasons. A positive ``days_back`` exists
+    only for an explicit diagnostic override.
+    """
+    canon = _canon_system_sport(sport)
+    if not canon:
+        return pd.DataFrame()
+    key = (str(getattr(bq_client, "project", GCP_PROJECT_ID)), canon, "ALL" if days_back is None else int(days_back))
+    now = time.time()
+    hit = _PATHI_BIGAL_HISTORY_CACHE.get(key)
+    if hit is not None and (now - hit[0]) < _PATHI_BIGAL_HISTORY_TTL_SECONDS:
+        return hit[1].copy()
+
+    hist = pd.DataFrame()
+    for table_fq in (
+        "sharplogger.sharp_data.scores_with_features",
+        "sharplogger.sharp_data.sharp_scores_full",
+    ):
+        try:
+            candidate = _query_pathi_bigal_history_table(table_fq, canon, days_back, bq_client=bq_client)
+            if candidate is not None and not candidate.empty:
+                hist = candidate
+                logging.info("✅ Pathi/BigAl history source=%s rows=%d sport=%s", table_fq, len(hist), canon)
+                break
+        except Exception as e:
+            logging.warning("⚠️ Pathi/BigAl history source failed %s: %s", table_fq, e)
+
+    if hist is None or hist.empty:
+        _PATHI_BIGAL_HISTORY_CACHE[key] = (now, pd.DataFrame())
+        return pd.DataFrame()
+
+    hist = _attach_final_scores_to_system_history(hist, canon, days_back, bq_client=bq_client)
+    hist = _ensure_merge_key_short_for_systems(hist)
+    hist = enrich_bigal_context_from_bq(hist, bq_client=bq_client)
+    if "Sport" in hist.columns:
+        hist["Sport"] = canon
+    _PATHI_BIGAL_HISTORY_CACHE[key] = (now, hist.copy())
+    return hist
+
+def attach_pathi_bigal_backend_features(current_rows: pd.DataFrame, sport: str | None, days_back: int | None = _PATHI_BIGAL_DEFAULT_DAYS_BACK, *, bq_client) -> pd.DataFrame:
+    """
+    Add system state to current backend rows without changing Game_Key semantics.
+    State/schema failures propagate to the V5.5 producer audit; no stale expert flags are promoted.
+    """
+    if current_rows is None or current_rows.empty:
+        return current_rows.copy()
+    original = _ensure_merge_key_short_for_systems(current_rows)
+    original = enrich_bigal_context_from_bq(original, bq_client=bq_client)
+    original = add_pathi_football_key_features(original)
+    canon = _canon_system_sport(sport or (original["Sport"].iloc[0] if "Sport" in original.columns and len(original) else ""))
+    if not canon:
+        return original
+    try:
+        cur_sys = _physicalize_system_game_key(original)
+        cur_sys["Sport"] = canon
+        hist = fetch_pathi_bigal_history_backend(canon, days_back=days_back, bq_client=bq_client)
+        hist_sys = _physicalize_system_game_key(hist) if hist is not None and not hist.empty else pd.DataFrame()
+        if not hist_sys.empty:
+            hist_sys["Sport"] = canon
+            combo = pd.concat([hist_sys, cur_sys], ignore_index=True, sort=False)
+        else:
+            combo = cur_sys.copy()
+        state = build_pathi_bigal_team_game_state(combo)
+        current_keys = set(cur_sys["Game_Key"].dropna().astype(str).str.lower().str.strip())
+        state_now = state[state["Game_Key"].astype(str).str.lower().str.strip().isin(current_keys)].copy() if not state.empty else state
+        enriched = attach_pathi_bigal_features_to_market_rows(cur_sys, state_now)
+        # Restore backend's line/outcome Game_Key exactly; keep Merge_Key_Short as system game id.
+        if "__Backend_Line_Game_Key" in enriched.columns:
+            enriched["Game_Key"] = enriched["__Backend_Line_Game_Key"].astype("string")
+            enriched.drop(columns=["__Backend_Line_Game_Key"], inplace=True, errors="ignore")
+        enriched["System_Feature_Version"] = PATHI_BIGAL_FEATURE_VERSION
+        enriched.drop(columns=["Team"], inplace=True, errors="ignore")
+        if len(enriched) != len(original):
+            raise RuntimeError(f"system enrichment changed row count {len(original)} -> {len(enriched)}")
+        return enriched
+    except Exception as e:
+        logging.warning("V55 Pathi/BigAl backend enrichment unavailable: %s", e, exc_info=True)
+        raise
+
+def normalize_sport(sport_key: str) -> str:
+    s = str(sport_key).strip().lower()
+    mapping = {
+        "baseball_mlb": "MLB",
+        "americanfootball_nfl": "NFL",
+        "americanfootball_ncaaf": "NCAAF",
+        "basketball_nba": "NBA",
+        "basketball_wnba": "WNBA",
+        "canadianfootball_cfl": "CFL",
+        "basketball_ncaab": "NCAAB",
+        "basketball_ncaam": "NCAAB",   # ✅ new
+        # Friendly aliases
+        "mlb": "MLB", "nfl": "NFL", "ncaaf": "NCAAF",
+        "nba": "NBA", "wnba": "WNBA", "cfl": "CFL",
+        "ncaab": "NCAAB", "ncaam": "NCAAB",  # ✅ new
+    }
+    return mapping.get(s, s.upper() or "MLB")
 
 if __name__=='__main__':
     if len(sys.argv)>1 and sys.argv[1]=='refresh-qb':

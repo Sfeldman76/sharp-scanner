@@ -1645,8 +1645,8 @@ def replay_prior_brain_sources(*, storage_client=None,bucket='sharp-models',cano
         'FROZEN_MINER':'research/ncaaf/v2/miner_exact_path_shadow/runs/20261105T011910606679Z/season_forward_frozen_rules_v5.csv',
         'STAT':'research/ncaaf/v55/combined_brains_shadow/runs/20261103T174003954208Z/retrospective_replay/rule_evaluations_retrospective.csv',
         'PREDICTION_TRACKER':'research/ncaaf/v55/combined_brains_shadow/runs/20261103T174003954208Z/retrospective_replay/pt_evidence_retrospective.csv'}
-    # During Heavy Research, only current-run Miner outputs are allowed.
-    # A missing fresh object is a HOLD, never a silent pinned-source fallback.
+    # Heavy Research supplies the explicitly verified reused frozen Miner pair
+    # and newly recalculated experts. Missing required sources are a HOLD.
     overrides=current_run_sources or {}
     if current_run_sources is not None:
         required={'SYSTEM_MINER','FROZEN_MINER','PATHI_BIG_AL'}
@@ -1658,12 +1658,17 @@ def replay_prior_brain_sources(*, storage_client=None,bucket='sharp-models',cano
         try:
             content=_obj_bytes(uri,storage_client);raw[fam]=_csv_bytes(content)
             receipts[fam]={'uri':uri,'sha256':hashlib.sha256(content).hexdigest(),'rows':len(raw[fam])}
-        except Exception as exc:holds[fam]=type(exc).__name__+':'+str(exc)
+        except Exception as exc:
+            if current_run_sources is not None and fam in ('SYSTEM_MINER','FROZEN_MINER'):
+                raise RuntimeError('V55_REQUIRED_FROZEN_MINER_EVIDENCE_UNAVAILABLE:'+fam) from exc
+            holds[fam]=type(exc).__name__+':'+str(exc)
     expert_uri=overrides.get('PATHI_BIG_AL') or ('gs://'+bucket+'/research/ncaaf/v55/expert_occurrence_snapshots_v1/runs/20261105T012018833244Z_9c0eb9ea4c6d/v143_directional_cache.json')
     try:
         content=_obj_bytes(expert_uri,storage_client);expert=json.loads(content)
         receipts['PATHI_BIG_AL']={'uri':expert_uri,'sha256':hashlib.sha256(content).hexdigest()}
     except Exception as exc:
+        if current_run_sources is not None:
+            raise RuntimeError('V55_REQUIRED_EXPERT_REBUILD_UNAVAILABLE') from exc
         expert=None;holds['PATHI_BIG_AL']=type(exc).__name__+':'+str(exc)
     # Optional already attached Stage2 CSV can fill in family slots that raw
     # streams could not attach; no separate stage2 authority is executed.
@@ -5271,10 +5276,10 @@ def v55_rebuild_cfbd_expert_cache(*, bq_client, storage_client, bucket,
     """
     import pandas as pd
     from collections import defaultdict, Counter
-    if utils_module is None:
-        import utils as utils_module
-    if not callable(getattr(utils_module,'build_pathi_bigal_team_game_state',None)):
-        raise RuntimeError('V55_EXPERT_REFRESH_REQUIRES_UTILS_STATE_BUILDER')
+    # The former utils_module parameter is retained for caller compatibility;
+    # do not execute a caller-supplied legacy rule engine.
+    if utils_module is not None:
+        log_func('[NCAAF-V55-EXPERT-REBUILD] legacy_utils_parameter_ignored=TRUE')
     prefix='gs://'+bucket+'/research/ncaaf/v55/canonical_stage1/v5_2/'
     names=('historical_cfbd_game_manifest_v5.csv',
            'historical_cfbd_game_sides_v5.csv','stage1_canonical_ledger_v5_audit.json')
@@ -5579,13 +5584,13 @@ def v55_rebuild_cfbd_expert_cache(*, bq_client, storage_client, bucket,
             frames.append(total_frame)
     if side_count<1000:raise RuntimeError('V55_CFBD_EXPERT_REPLAY_INSUFFICIENT_GAMES')
     df=pd.DataFrame(frames)
-    team_state=utils_module.build_pathi_bigal_team_game_state(df)
+    team_state=build_pathi_bigal_team_game_state(df)
     if team_state is None or team_state.empty:
         raise RuntimeError('V55_CFBD_EXPERT_STATE_EMPTY')
     # The team-state return is game/team grain and no longer has the market
     # or raw quote Value fields. Reconstitute those aliases BEFORE generating
     # the Pathi football key/movement flags. Never synthesize an opening line.
-    pathi_generator=getattr(utils_module,'add_pathi_football_key_features',None)
+    pathi_generator=add_pathi_football_key_features
     if not callable(pathi_generator):
         raise RuntimeError('V55_EXPERT_REFRESH_REQUIRES_PATHI_FOOTBALL_FEATURES')
     team_state=team_state.copy()
@@ -5597,14 +5602,14 @@ def v55_rebuild_cfbd_expert_cache(*, bq_client, storage_client, bucket,
         raise RuntimeError('V55_PATHI_FOOTBALL_FEATURES_EMPTY')
     # CFL names begin BigAl_CF too, but are a DIFFERENT SPORT.
     # Only NCAAF CF1/CF2/CF3 and NCAAF CF_ enhancers qualify here.
-    exact=[x for x in getattr(utils_module,'BIGAL_EXACT_SIGNAL_COLS',())
+    exact=[x for x in BIGAL_EXACT_SIGNAL_COLS
            if x.startswith(('BigAl_CF1_','BigAl_CF2_','BigAl_CF3_'))]
-    tight={x:y for x,y in getattr(utils_module,'BIGAL_TIGHTENER_PARENT',{}).items()
+    tight={x:y for x,y in BIGAL_TIGHTENER_PARENT.items()
            if x.startswith(('BigAl_CF1_','BigAl_CF2_','BigAl_CF3_'))}
-    enh=[x for x in getattr(utils_module,'BIGAL_ENHANCER_COLS',())
+    enh=[x for x in BIGAL_ENHANCER_COLS
          if x.startswith('BigAl_CF_')]
-    pathi_exact=list(getattr(utils_module,'PATHI_KEY_EVENT_COLS',()))
-    pathi_context=list(getattr(utils_module,'PATHI_ROLE_CONTEXT_COLS',()))
+    pathi_exact=list(PATHI_KEY_EVENT_COLS)
+    pathi_context=list(PATHI_ROLE_CONTEXT_COLS)
     rule_catalog=( [(x,'BigAl','directional') for x in exact]
         +[(x,'BigAl','context') for x in tight]
         +[(x,'BigAl','context') for x in enh]
@@ -5627,7 +5632,7 @@ def v55_rebuild_cfbd_expert_cache(*, bq_client, storage_client, bucket,
         for name,fam,role in rule_catalog:
             if name not in team_state.columns:
                 missing_flags[name]+=1;continue
-            # utils.py uses SHARED readiness indicators for Pathi rule families,
+            # The shared expert kernel uses SHARED readiness indicators for Pathi rule families,
             # not a separate <rule>_DataReady column. Treating missing per-rule
             # columns as zero silently discarded every legitimate Pathi firing.
             ready=name+'_DataReady'
@@ -5707,71 +5712,106 @@ def v55_rebuild_cfbd_expert_cache(*, bq_client, storage_client, bucket,
     return summary
 
 
-def v55_find_fresh_miner_artifacts(*, storage_client, bucket, after_utc):
-    """Use THIS execution's Miner files, never the pinned 2022-era snapshot."""
-    from datetime import timezone
-    prefix='research/ncaaf/v2/miner_exact_path_shadow/runs/'
-    names=('retrospective_game_decision_ledger_v5.csv','season_forward_frozen_rules_v5.csv')
-    runs=defaultdict(dict)
-    for blob in storage_client.list_blobs(bucket,prefix=prefix):
-        if blob.name.rsplit('/',1)[-1] not in names:continue
-        updated=getattr(blob,'updated',None)
-        if updated is None or updated.astimezone(timezone.utc)<after_utc:continue
-        run=blob.name.rsplit('/',1)[0]
-        runs[run][blob.name.rsplit('/',1)[-1]]=blob.name
-    complete=[(name,files) for name,files in runs.items() if all(k in files for k in names)]
-    if not complete:
-        raise RuntimeError('V55_CURRENT_RUN_MINER_FROZEN_YEAR_ARTIFACTS_MISSING')
-    _,matched=max(complete,key=lambda pair:pair[0])
-    return {'SYSTEM_MINER':'gs://'+bucket+'/'+matched[names[0]],
-            'FROZEN_MINER':'gs://'+bucket+'/'+matched[names[1]]}
+def v55_read_frozen_miner_evidence(*, storage_client, bucket):
+    """Read the already selected full-history rule/event pair, not a new Miner run.
+
+    A previous qualification registry's content receipts, if available, bind
+    the exact artifact bytes. Otherwise use the existing V55 pinned November 5
+    run, explicitly labelled as an un-attested content read. Both files must
+    belong to the same immutable run, and observations must match frozen keys.
+    No new rule selection, independent freeze claim, or original-capture claim.
+    """
+    root='gs://'+bucket+'/research/ncaaf/v2/miner_exact_path_shadow/runs/'
+    names={'SYSTEM_MINER':'retrospective_game_decision_ledger_v5.csv',
+           'FROZEN_MINER':'season_forward_frozen_rules_v5.csv'}
+    default=root+'20261105T011910606679Z/'
+    registry_uri='gs://'+bucket+'/research/ncaaf/v55/qualified_independent_brains_v55_current.json'
+    try:
+        registry=json.loads(_obj_bytes(registry_uri,storage_client))
+    except Exception as exc:
+        registry=None
+        registry_read='UNAVAILABLE:'+type(exc).__name__
+    else:
+        registry_read='AVAILABLE'
+    receipts=((registry or {}).get('source_audit') or {}).get('source_receipts') or {}
+    prior={key:receipts.get(key) for key in names}
+    if any(prior.values()):
+        if not all(isinstance(prior[k],dict) and prior[k].get('uri') and
+                   re.fullmatch(r'[0-9a-f]{64}',str(prior[k].get('sha256') or '')) for k in names):
+            raise RuntimeError('V55_FROZEN_MINER_PAIRED_SOURCE_RECEIPTS_INCOMPLETE')
+        sources={k:prior[k]['uri'] for k in names}
+        mode='REUSE_PREVIOUS_REGISTRY_CONTENT_RECEIPTS'
+    else:
+        sources={k:default+name for k,name in names.items()}
+        mode='REUSE_EXISTING_PINNED_FULL_HISTORY_RUN'
+    folders=set()
+    for k,uri in sources.items():
+        if not isinstance(uri,str) or not uri.startswith(root) or not uri.endswith('/'+names[k]):
+            raise RuntimeError('V55_INVALID_FROZEN_MINER_SOURCE_URI:'+k)
+        folder=uri.rsplit('/',1)[0]
+        if not re.fullmatch(r'\d{8}T\d{12}Z(?:_[a-zA-Z0-9]+)?',folder[len(root):]):
+            raise RuntimeError('V55_FROZEN_MINER_SOURCE_NOT_IMMUTABLE_RUN:'+k)
+        folders.add(folder)
+    if len(folders)!=1:
+        raise RuntimeError('V55_FROZEN_MINER_SOURCE_PAIR_RUN_MISMATCH')
+    content={};data={};observed_receipts={}
+    for key,uri in sources.items():
+        content[key]=_obj_bytes(uri,storage_client)
+        actual=hashlib.sha256(content[key]).hexdigest()
+        if mode=='REUSE_PREVIOUS_REGISTRY_CONTENT_RECEIPTS' and actual!=prior[key]['sha256']:
+            raise RuntimeError('V55_FROZEN_MINER_SOURCE_SHA256_MISMATCH:'+key)
+        data[key]=_csv_bytes(content[key])
+        if not data[key]:raise RuntimeError('V55_FROZEN_MINER_SOURCE_EMPTY:'+key)
+        observed_receipts[key]={'uri':uri,'sha256':actual,'rows':len(data[key])}
+    def key(row):
+        year=num(row.get('test_season'))
+        m=normal_market(row.get('market')); rid=str(row.get('rule_id') or '').strip()
+        return (int(year),m,rid) if year is not None and year==int(year) and 2013<=year<=2025 and m in MARKETS and rid else None
+    definitions={key(row) for row in data['FROZEN_MINER']}
+    if None in definitions or not definitions:
+        raise RuntimeError('V55_FROZEN_MINER_DEFINITION_IDENTITY_INVALID')
+    matched=0;holds=Counter();seasons=set()
+    for row in data['SYSTEM_MINER']:
+        ident=key(row)
+        if ident is None:holds['INVALID_EVENT_KEY']+=1;continue
+        if ident not in definitions or not yes(row.get('rule_selected_before_test_year')):
+            holds['NOT_MATCHED_TO_PRE_TEST_FROZEN_DEFINITION']+=1;continue
+        matched+=1;seasons.add(ident[0])
+    if not matched or max(seasons)!=2025:
+        raise RuntimeError('V55_FROZEN_MINER_HISTORICAL_EVENT_COVERAGE_INCOMPLETE')
+    return sources,{'status':'VERIFIED_REUSED_FROZEN_MINER_EVIDENCE','source_mode':mode,
+        'previous_registry_read':registry_read,'source_receipts':observed_receipts,
+        'matched_frozen_event_rows':matched,'frozen_rule_year_market_keys':len(definitions),
+        'observed_test_seasons':sorted(seasons),'holds':dict(holds),
+        'new_discovery_performed':False,'original_capture_certified':False,'bet_authority':0}
 
 
 def v55_refresh_all_historical_brains(*, storage_client, bucket='sharp-models',
                                       bq_client=None, project='sharplogger',
                                       dataset='sharp_data', log_func=print):
-    """The ONLY automatic V5.5 Heavy Research refresh entry point.
+    """V55 Heavy Research: reuse frozen Miner evidence; rebuild expert state.
 
-    Calls the existing full-history Miner, then recalculates CFBD-based Pathi
-    and Big Al rules. All outputs are fresh for this execution. Never silently
-    substitutes a previously frozen system cache if refresh fails.
+    The existing V55 ML training entry point fits CORE/STAT/COMBINED afterwards.
+    No retired dashboard fitting or V2 Miner discovery is called here.
     """
-    from datetime import datetime,timezone
     if bq_client is None:
         from google.cloud import bigquery
         bq_client=bigquery.Client(project=project)
-    # The existing V2 Miner already owns complete mechanism discovery,
-    # historical feature attachment, multiple-testing and confirmation gates.
-    import sharp_line_dashboard as dashboard
-    import utils as util
-    import ncaaf_research_v2 as miner
-    started=datetime.now(timezone.utc)  # strict: do not accept a preceding run's artifacts
-    log_func('[NCAAF-V55-BRAIN-REFRESH] phase=EXISTING_MINER_FULL_HISTORY_START')
-    dashboard.fit_historical_ncaaf_core_expert('spreads',log_func=log_func)
-    dashboard.fit_ncaaf_statistical_brain(log_func=log_func)
-    research=miner.run_ncaaf_research_v2(
-        dashboard_module=dashboard,utils_module=util,
-        storage_client=storage_client,bucket_name=bucket,
-        log_func=log_func,hard_fail=True)
-    if not isinstance(research,dict) or research.get('status')!='NCAAF_RESEARCH_V2_COMPLETE':
-        raise RuntimeError('V55_FULL_HISTORY_MINER_REFRESH_INCOMPLETE')
-    history=[int(x) for x in research.get('seasons',[]) if str(x).strip()]
-    if not history or min(history)>2013 or max(history)<2025:
-        raise RuntimeError('V55_MINER_DISCOVERY_FRAME_DOES_NOT_COVER_2013_TO_2025')
-    miner_sources=v55_find_fresh_miner_artifacts(
-        storage_client=storage_client,bucket=bucket,after_utc=started)
-    log_func('[NCAAF-V55-BRAIN-REFRESH] phase=CFBD_EXPERT_RULE_RECALC_START')
+    miner_sources,miner_audit=v55_read_frozen_miner_evidence(storage_client=storage_client,bucket=bucket)
+    log_func('[NCAAF-V55-BRAIN-REFRESH] '+json.dumps(miner_audit,sort_keys=True))
     experts=v55_rebuild_cfbd_expert_cache(
         bq_client=bq_client,storage_client=storage_client,bucket=bucket,
-        project=project,dataset=dataset,utils_module=util,log_func=log_func)
+        project=project,dataset=dataset,log_func=log_func)
     sources=dict(miner_sources,PATHI_BIG_AL=experts['cache_uri'])
-    summary={'status':'FRESH_RESEARCH_BRAINS_READY',
-             'miner_seasons':history,'miner_report_status':research.get('status'),
-             'miner_exact_path_status':(research.get('miner_exact_path_shadow_audit') or {}).get('status'),
+    summary={'status':'FROZEN_MINER_EVIDENCE_REUSED__EXPERTS_RECALCULATED',
+             'miner_seasons':miner_audit['observed_test_seasons'],
+             'miner_report_status':miner_audit['status'],
+             'miner_exact_path_status':'EXISTING_FROZEN_EVIDENCE_REUSED_NO_DISCOVERY',
+             'miner_source_audit':miner_audit,
              'bigal_pathi_reconstruction':experts,'current_run_sources':sources,
              'certified_original_capture':False,'bet_authority':0}
     log_func('[NCAAF-V55-BRAIN-REFRESH] '+json.dumps({
-        'status':summary['status'],'miner_seasons':history,
+        'status':summary['status'],'miner_seasons':summary['miner_seasons'],
         'sources':sources,'bet_authority':0},sort_keys=True))
     return summary
 
@@ -5823,5 +5863,4262 @@ def v55_cfbd_expert_context_features(expert_cache, team_map, games=None):
                        'context_features_games':len(ctx),
                        'holds':dict(holds),'original_capture_certified':False,
                        'independent_families_awarded':0,'bet_authority':0}
+
+
+# V55 shared frozen evaluator migrated verbatim; library hash remains unchanged.
+import numpy as np
+import pandas as pd
+import re
+from typing import Any
+
+PT_PUBLISHED_WEIGHTS = {
+    "DOKTER": 0.242406,
+    "PI_RATE_BIAS": 0.281205,
+    "KEEPER": 0.135398,
+    "ESPN_FPI": 0.163639,
+    "PIGSKIN_INDEX": 0.114519,
+}
+
+def _extended_atoms(g: pd.DataFrame, dashboard_module=None, *, for_live: bool=False, market: str | None=None,
+                    enforce_support_floor: bool=True) -> list[dict[str,Any]]:
+    """Leak-safe NCAAF System Miner atom catalog.
+
+    Historical mode applies support floors so sparse identities cannot flood the
+    search. Live mode materializes the same named atoms without sample-size
+    filtering so a frozen/confirmed rule can be evaluated on one current game.
+    Unknown/unavailable inputs fail closed (the atom exists only when its source
+    field is actually present).
+    """
+    # Materialize deterministic Pathi/Big Al flags directly on the Miner frame.
+    # The dashboard's historical W/L engine uses a richer state frame, while the
+    # Miner cache is intentionally lean.  Without this bridge the systems can be
+    # graded correctly yet appear as zero Miner atoms.
+    _mkt0=str(market or "").lower().strip()
+    if _mkt0 in {"", "spreads"} and dashboard_module is not None:
+        try:
+            _need=not any(str(c).startswith(("Pathi_FB_","BigAl_CF")) for c in g.columns)
+            if _need:
+                _eg=g.copy()
+                if "Sport" not in _eg.columns: _eg["Sport"]="NCAAF"
+                if "Market" not in _eg.columns: _eg["Market"]="spreads"
+                if "Value" not in _eg.columns:
+                    for _c in ("Spread_Value","Current_Spread","Consensus_Open_Spread","Opening_Spread"):
+                        if _c in _eg.columns: _eg["Value"]=pd.to_numeric(_eg[_c],errors="coerce"); break
+                if "Spread_Value" not in _eg.columns and "Value" in _eg.columns: _eg["Spread_Value"]=pd.to_numeric(_eg["Value"],errors="coerce")
+                if "Opening_Spread" not in _eg.columns and "Consensus_Open_Spread" in _eg.columns: _eg["Opening_Spread"]=pd.to_numeric(_eg["Consensus_Open_Spread"],errors="coerce")
+                if "Current_Total" not in _eg.columns:
+                    for _c in ("Total_Value","Consensus_Open_Total","Opening_Total"):
+                        if _c in _eg.columns: _eg["Current_Total"]=pd.to_numeric(_eg[_c],errors="coerce"); break
+                if "Is_Regular_Season" not in _eg.columns: _eg["Is_Regular_Season"]=1
+                if "Team_Game_Number" not in _eg.columns:
+                    for _c in ("Team_Game_Number_Prior","Context_Team_Games_Prior","Game_Number_Prior"):
+                        if _c in _eg.columns:
+                            _eg["Team_Game_Number"]=pd.to_numeric(_eg[_c],errors="coerce")+1; break
+                if "Revenge_Flag_Current" not in _eg.columns:
+                    for _c in ("Revenge_Flag","Revenge_Flag_CurrentOrPriorSeason"):
+                        if _c in _eg.columns: _eg["Revenge_Flag_Current"]=pd.to_numeric(_eg[_c],errors="coerce"); break
+                if hasattr(dashboard_module,"add_pathi_football_key_features"):
+                    try:
+                        _eg=dashboard_module.add_pathi_football_key_features(_eg)
+                    except Exception:
+                        pass
+                # Preserve successful Pathi materialization even if the broader
+                # multi-sport Big Al rule builder cannot run on the lean frame.
+                g=_eg
+                if hasattr(dashboard_module,"add_pathi_bigal_rule_flags"):
+                    try:
+                        g=dashboard_module.add_pathi_bigal_rule_flags(g)
+                    except Exception:
+                        pass
+        except Exception:
+            # Fail closed: exact side-bridge / legacy Miner atoms remain available.
+            pass
+
+    atoms=[]; names=set()
+
+    # Keep the legacy dashboard atom catalog when available for exact continuity.
+    # Live evaluation cannot rely on it because the legacy helper intentionally
+    # suppresses atoms with fewer than 20 historical matches, so every important
+    # atom is also reproduced below in this module.
+    if (not for_live) and dashboard_module is not None and hasattr(dashboard_module,"_v1355_system_atoms"):
+        try:
+            for a in dashboard_module._v1355_system_atoms(g):
+                nm=str(a["name"])
+                if nm in names: continue
+                atoms.append({"name":nm,"family":str(a["family"]),"mask":np.asarray(a["mask"],dtype=bool),"description":str(a.get("description") or nm)})
+                names.add(nm)
+        except Exception:
+            pass
+
+    def has(*cols): return any(c in g.columns for c in cols)
+    def nfirst(*cols):
+        out=pd.Series(np.nan,index=g.index,dtype=float)
+        for c in cols:
+            if c not in g.columns: continue
+            v=pd.to_numeric(g[c],errors="coerce")
+            out=out.where(out.notna(),v)
+        return out
+    def tfirst(*cols):
+        out=pd.Series("",index=g.index,dtype=str)
+        for c in cols:
+            if c not in g.columns: continue
+            v=g[c].astype(str).str.upper().str.strip().replace({"NAN":"","NONE":"","<NA>":""})
+            out=out.where(out.ne(""),v)
+        return out
+    def add(name,family,mask,desc=None,min_n=30,source_ok=True):
+        if name in names or not source_ok: return
+        mm=pd.Series(mask,index=g.index).fillna(False).astype(bool).to_numpy()
+        if for_live or (not enforce_support_floor) or (min_n<=int(mm.sum())<len(g)):
+            atoms.append({"name":name,"family":family,"mask":mm,"description":desc or name}); names.add(name)
+
+    sp=nfirst("Consensus_Open_Spread","Opening_Spread")
+    tot=nfirst("Consensus_Open_Total","Opening_Total")
+    week=nfirst("Context_Week","Week")
+    game_no=nfirst("Team_Game_Number_Prior","Game_Number_Prior","Context_Team_Games_Prior")
+    is_home=nfirst("Is_Home")
+
+    # V2.26 expert-observation context bridge. These are generic pregame states,
+    # not Big Al-specific rules. Historical close/current prices are pre-kickoff
+    # market observations; live uses the current Move Master quote when present.
+    current_sp=nfirst("Spread_Value","Current_Spread")
+    current_tot=nfirst("Current_Total","Total_Value")
+    # Never use closing lines to explain a bet graded at an earlier/opening line.
+    # Prefer explicit leakage-safe as-of movement fields; otherwise derive from
+    # a current snapshot only. If neither exists historically, movement atoms are
+    # unavailable and the Miner correctly cannot qualify them yet.
+    spread_move=nfirst("Line_Move_From_Open","Spread_Move_From_Open")
+    if not spread_move.notna().any() and current_sp.notna().any() and sp.notna().any(): spread_move=current_sp-sp
+    total_move=nfirst("Total_Move_From_Open")
+    if not total_move.notna().any() and current_tot.notna().any() and tot.notna().any(): total_move=current_tot-tot
+
+    prev_pf=nfirst("Prev_Team_Score","Pregame_Prev_Team_Score","Context_Prev_Team_Score","Prev_Points_For")
+    prev_pa=nfirst("Prev_Opponent_Score","Pregame_Prev_Opponent_Score","Context_Prev_Opponent_Score","Prev_Points_Against")
+    opp_prev_pf=nfirst("Opp_Prev_Team_Score","Opp_Pregame_Prev_Team_Score","Context_Opp_Prev_Team_Score","Opp_Prev_Points_For")
+    opp_prev_pa=nfirst("Opp_Prev_Opponent_Score","Opp_Pregame_Prev_Opponent_Score","Context_Opp_Prev_Opponent_Score","Opp_Prev_Points_Against")
+    team_ats_pct_prior=nfirst("ATS_WinPct_Prior","Team_ATS_WinPct_Prior","ATS_CoverPct_Prior")
+    opp_ats_pct_prior=nfirst("Opp_ATS_WinPct_Prior","Opponent_ATS_WinPct_Prior","Opp_ATS_CoverPct_Prior")
+    derived_prev_dog=pd.Series(np.nan,index=g.index,dtype=float)
+    derived_opp_prev_dog=pd.Series(np.nan,index=g.index,dtype=float)
+
+    # If the cache does not already expose prior score/ATS-record fields, derive
+    # them by shifting completed game rows inside team-season chronology. Only
+    # prior games are used; current outcomes never enter the current row's state.
+    if (not for_live) and any(c in g.columns for c in ("Team_Norm","Team")) and "Season" in g.columns:
+        _need_prior=not (prev_pf.notna().any() and prev_pa.notna().any() and team_ats_pct_prior.notna().any())
+        if _need_prior:
+            try:
+                _team=tfirst("Team_Norm","Team")
+                _opp=tfirst("Opponent_Norm","Opponent")
+                _season=nfirst("Season")
+                _date=pd.to_datetime(g.get("Game_Date",g.get("Game_Start",pd.Series(pd.NaT,index=g.index))),errors="coerce",utc=True)
+                _pf=nfirst("Team_Score","Points_For")
+                _pa=nfirst("Opponent_Score","Points_Against")
+                _am=nfirst("Actual_Margin")
+                if not _am.notna().any(): _am=_pf-_pa
+                _ats_margin=_am+sp
+                _tmp=pd.DataFrame({"idx":np.arange(len(g)),"team":_team,"opp":_opp,"season":_season,"date":_date,"pf":_pf,"pa":_pa,"dog":sp.gt(0).astype(float),"ats_margin":_ats_margin})
+                _tmp=_tmp.sort_values(["team","season","date","idx"],kind="stable")
+                _tmp["prev_pf"]=_tmp.groupby(["team","season"],sort=False,dropna=False)["pf"].shift(1)
+                _tmp["prev_pa"]=_tmp.groupby(["team","season"],sort=False,dropna=False)["pa"].shift(1)
+                _tmp["prev_dog"]=_tmp.groupby(["team","season"],sort=False,dropna=False)["dog"].shift(1)
+                _tmp["ats_pct_prior"]=np.nan
+                for (_t,_sy),_gg in _tmp.groupby(["team","season"],sort=False,dropna=False):
+                    wins=0; graded=0
+                    for _ix in _gg.index:
+                        _tmp.at[_ix,"ats_pct_prior"]=(wins/graded) if graded else np.nan
+                        _m=_tmp.at[_ix,"ats_margin"]
+                        if pd.notna(_m) and not np.isclose(float(_m),0.0,atol=1e-9):
+                            graded+=1; wins+=int(float(_m)>0)
+                _byidx=_tmp.set_index("idx")
+                def _restore(col):
+                    return pd.Series([_byidx.at[i,col] if i in _byidx.index else np.nan for i in range(len(g))],index=g.index,dtype=float)
+                if not prev_pf.notna().any(): prev_pf=_restore("prev_pf")
+                if not prev_pa.notna().any(): prev_pa=_restore("prev_pa")
+                if not team_ats_pct_prior.notna().any(): team_ats_pct_prior=_restore("ats_pct_prior")
+                derived_prev_dog=_restore("prev_dog")
+                # Mirror the opponent's prior state from its row in the same physical game.
+                _lookup={}
+                for _i in range(len(g)):
+                    _k=(str(_season.iloc[_i]),str(_date.iloc[_i]),str(_team.iloc[_i]))
+                    _lookup[_k]={"pf":prev_pf.iloc[_i],"pa":prev_pa.iloc[_i],"ats":team_ats_pct_prior.iloc[_i],"dog":derived_prev_dog.iloc[_i]}
+                _opf=[]; _opa=[]; _oats=[]; _odog=[]
+                for _i in range(len(g)):
+                    _v=_lookup.get((str(_season.iloc[_i]),str(_date.iloc[_i]),str(_opp.iloc[_i])),{})
+                    _opf.append(_v.get("pf",np.nan)); _opa.append(_v.get("pa",np.nan)); _oats.append(_v.get("ats",np.nan)); _odog.append(_v.get("dog",np.nan))
+                if not opp_prev_pf.notna().any(): opp_prev_pf=pd.Series(_opf,index=g.index,dtype=float)
+                if not opp_prev_pa.notna().any(): opp_prev_pa=pd.Series(_opa,index=g.index,dtype=float)
+                if not opp_ats_pct_prior.notna().any(): opp_ats_pct_prior=pd.Series(_oats,index=g.index,dtype=float)
+                derived_opp_prev_dog=pd.Series(_odog,index=g.index,dtype=float)
+            except Exception:
+                pass
+
+    # Core market role / price regimes.
+    add("HOME","VENUE",is_home.eq(1),source_ok=has("Is_Home"))
+    add("ROAD","VENUE",is_home.eq(0),source_ok=has("Is_Home"))
+    add("CURRENT_DOG","MARKET_ROLE",sp.gt(0),source_ok=has("Consensus_Open_Spread","Opening_Spread"))
+    add("CURRENT_FAVORITE","MARKET_ROLE",sp.lt(0),source_ok=has("Consensus_Open_Spread","Opening_Spread"))
+    for lo,hi in ((0,3),(3,7),(7,10),(10,14),(14,99)):
+        add(f"DOG_{lo}_{hi}","MARKET_PRICE",sp.gt(lo)&sp.le(hi),source_ok=has("Consensus_Open_Spread","Opening_Spread"))
+        add(f"FAV_{lo}_{hi}","MARKET_PRICE",(-sp).gt(lo)&(-sp).le(hi),source_ok=has("Consensus_Open_Spread","Opening_Spread"))
+    # V2.23 season-record/desperation pricing vocabulary. Spread only.
+    # All thresholds share MARKET_PRICE so correlated cut points cannot stack
+    # inside a single mined rule.
+    if market=="spreads":
+        for cut,label in ((6.5,"6P5"),(7.0,"7"),(8.0,"8"),(9.0,"9"),(10.0,"10")):
+            add(f"DOG_{label}_PLUS","MARKET_PRICE",sp.ge(cut),source_ok=has("Consensus_Open_Spread","Opening_Spread"),min_n=20)
+        _spread_move_src=bool(spread_move.notna().any())
+        add("SPREAD_MOVED_TOWARD_TEAM_1_PLUS","OBS_SPREAD_MARKET_DIRECTION",spread_move.le(-1.0),desc="current/close spread moved >=1 point toward team from opener",source_ok=_spread_move_src,min_n=20)
+        add("SPREAD_MOVED_TOWARD_TEAM_2_PLUS","OBS_SPREAD_MARKET_DIRECTION",spread_move.le(-2.0),desc="current/close spread moved >=2 points toward team from opener",source_ok=_spread_move_src,min_n=20)
+        add("SPREAD_MOVED_AWAY_FROM_TEAM_1_PLUS","OBS_SPREAD_MARKET_DIRECTION",spread_move.ge(1.0),desc="current/close spread moved >=1 point away from team from opener",source_ok=_spread_move_src,min_n=20)
+        add("SPREAD_MOVED_AWAY_FROM_TEAM_2_PLUS","OBS_SPREAD_MARKET_DIRECTION",spread_move.ge(2.0),desc="current/close spread moved >=2 points away from team from opener",source_ok=_spread_move_src,min_n=20)
+        _flip_src=bool(sp.notna().any() and current_sp.notna().any())
+        add("OPENED_DOG_NOW_FAVORITE","OBS_SPREAD_MARKET_DIRECTION",sp.gt(0)&current_sp.lt(0),desc="home-oriented team opened underdog and is now favorite across zero",source_ok=_flip_src,min_n=20)
+        add("OPENED_FAVORITE_NOW_DOG","OBS_SPREAD_MARKET_DIRECTION",sp.lt(0)&current_sp.gt(0),desc="home-oriented team opened favorite and is now underdog across zero",source_ok=_flip_src,min_n=20)
+        add("SPREAD_CROSSED_ZERO","OBS_SPREAD_MARKET_DIRECTION",((sp.gt(0)&current_sp.lt(0))|(sp.lt(0)&current_sp.gt(0))),desc="market crossed pick'em from opener to current quote",source_ok=_flip_src,min_n=20)
+    for lo,hi in ((0,45),(45,52),(52,60),(60,99)):
+        add(f"TOTAL_{lo}_{hi}","TOTAL_REGIME",tot.ge(lo)&tot.lt(hi),source_ok=has("Consensus_Open_Total","Opening_Total"))
+    if market=="totals":
+        add("TOTAL_55_PLUS","TOTAL_REGIME",tot.ge(55),source_ok=has("Consensus_Open_Total","Opening_Total"),min_n=20)
+        add("TOTAL_58_PLUS","TOTAL_REGIME",tot.ge(58),source_ok=has("Consensus_Open_Total","Opening_Total"),min_n=20)
+        _total_move_src=bool(total_move.notna().any())
+        for _cut,_lbl in ((1.0,"1"),(2.0,"2"),(3.0,"3")):
+            add(f"TOTAL_MOVED_DOWN_{_lbl}_PLUS","OBS_TOTAL_MARKET_DIRECTION",total_move.le(-_cut),desc=f"current/close total moved down >= {_cut:g} from opener",source_ok=_total_move_src,min_n=20)
+            add(f"TOTAL_MOVED_UP_{_lbl}_PLUS","OBS_TOTAL_MARKET_DIRECTION",total_move.ge(_cut),desc=f"current/close total moved up >= {_cut:g} from opener",source_ok=_total_move_src,min_n=20)
+
+    # V2.32 cross-market structure. The spread uses the standard team-side
+    # convention (negative=favorite), so implied team points=(total-spread)/2.
+    # This directly tests spread/total consistency and the published low-implied-
+    # score/censoring hypothesis without forcing a direction in advance.
+    if market in {"spreads","totals"}:
+        _xm_ok=sp.notna()&tot.notna()&tot.gt(0)
+        _imp_team=(tot-sp)/2.0; _imp_opp=(tot+sp)/2.0; _ratio=sp.abs()/tot.replace(0,np.nan)
+        for _cut in (7,10,14):
+            add(f"IMPLIED_TEAM_SCORE_LE_{_cut}","CROSS_MARKET_STRUCTURE",_xm_ok&_imp_team.le(_cut),source_ok=bool(_xm_ok.any()),min_n=20)
+            add(f"IMPLIED_OPP_SCORE_LE_{_cut}","CROSS_MARKET_STRUCTURE",_xm_ok&_imp_opp.le(_cut),source_ok=bool(_xm_ok.any()),min_n=20)
+        add("SPREAD_TOTAL_RATIO_25P_PLUS","CROSS_MARKET_STRUCTURE",_xm_ok&_ratio.ge(.25),source_ok=bool(_xm_ok.any()),min_n=20)
+        add("SPREAD_TOTAL_RATIO_35P_PLUS","CROSS_MARKET_STRUCTURE",_xm_ok&_ratio.ge(.35),source_ok=bool(_xm_ok.any()),min_n=20)
+        add("BIG_FAVORITE_LOW_TOTAL","CROSS_MARKET_STRUCTURE",_xm_ok&sp.le(-14)&tot.le(48),source_ok=bool(_xm_ok.any()),min_n=20)
+        add("BIG_DOG_LOW_IMPLIED_SCORE","CROSS_MARKET_STRUCTURE",_xm_ok&sp.ge(14)&_imp_team.le(14),source_ok=bool(_xm_ok.any()),min_n=20)
+        add("BIG_FAVORITE_LOW_IMPLIED_OPP","CROSS_MARKET_STRUCTURE",_xm_ok&sp.le(-14)&_imp_opp.le(14),source_ok=bool(_xm_ok.any()),min_n=20)
+
+    # Timing / schedule / rest.
+    add("EARLY_SEASON_WK1_4","SEASON_TIMING",week.between(1,4),source_ok=has("Context_Week","Week"))
+    add("MID_SEASON_WK5_9","SEASON_TIMING",week.between(5,9),source_ok=has("Context_Week","Week"))
+    add("LATE_SEASON_WK10_PLUS","SEASON_TIMING",week.ge(10),source_ok=has("Context_Week","Week"))
+    add("FIRST_THREE_TEAM_GAMES","SEASON_TIMING",game_no.le(3)&game_no.notna(),source_ok=has("Team_Game_Number_Prior","Game_Number_Prior","Context_Team_Games_Prior"))
+    add("GAME_7_PLUS","SEASON_TIMING",game_no.ge(7),source_ok=has("Team_Game_Number_Prior","Game_Number_Prior","Context_Team_Games_Prior"))
+    # Team_Game_Number_Prior is completed games entering this row; +1 is
+    # the current game number. Exact slots share SEASON_TIMING to avoid duplicate
+    # timing votes (for example TEAM_GAME_5 plus MID_SEASON).
+    if market=="spreads":
+        _current_game_no=game_no+1
+        for _n in (3,4,5,6):
+            add(f"TEAM_GAME_{_n}","SEASON_TIMING",_current_game_no.eq(_n),source_ok=has("Team_Game_Number_Prior","Game_Number_Prior","Context_Team_Games_Prior"),min_n=20)
+    rest=nfirst("Days_Since_Last_Game_System","Days_Since_Last_Game")
+    opprest=nfirst("Opp_Days_Since_Last_Game_System","Opp_Days_Since_Last_Game")
+    rest_pair=rest.notna()&opprest.notna()
+    if for_live or (int(rest_pair.sum())>=100 and (rest[rest_pair]-opprest[rest_pair]).abs().gt(0).any()):
+        add("SHORT_REST_6_OR_LESS","REST",rest_pair&rest.le(6),source_ok=has("Days_Since_Last_Game_System","Days_Since_Last_Game"))
+        add("REST_8_PLUS","REST",rest_pair&rest.ge(8),source_ok=has("Days_Since_Last_Game_System","Days_Since_Last_Game"))
+        add("REST_ADV_2_PLUS","REST",rest_pair&(rest-opprest).ge(2),source_ok=has("Days_Since_Last_Game_System","Days_Since_Last_Game") and has("Opp_Days_Since_Last_Game_System","Opp_Days_Since_Last_Game"))
+        add("REST_DISADV_2_PLUS","REST",rest_pair&(rest-opprest).le(-2),source_ok=has("Days_Since_Last_Game_System","Days_Since_Last_Game") and has("Opp_Days_Since_Last_Game_System","Opp_Days_Since_Last_Game"))
+
+    # V2.30 deterministic travel / road-sequence context. Travel comes from the
+    # season/game reference table; sequence is reconstructed from known schedule
+    # chronology. Missing reference rows simply make these atoms unavailable.
+    tmiles=nfirst("Team_Travel_Miles","Travel_Miles")
+    omiles=nfirst("Opp_Travel_Miles","Opponent_Travel_Miles")
+    _travel_src=bool(tmiles.notna().any() or omiles.notna().any())
+    for _cut in (500,1000,1500):
+        add(f"TEAM_TRAVEL_{_cut}_PLUS","TRAVEL_CONTEXT",tmiles.ge(_cut),source_ok=tmiles.notna().any(),min_n=20)
+        add(f"OPP_TRAVEL_{_cut}_PLUS","TRAVEL_CONTEXT",omiles.ge(_cut),source_ok=omiles.notna().any(),min_n=20)
+    _tdiff=tmiles-omiles
+    add("TEAM_TRAVEL_DISADV_500_PLUS","TRAVEL_CONTEXT",_tdiff.ge(500),source_ok=_travel_src,min_n=20)
+    add("TEAM_TRAVEL_ADV_500_PLUS","TRAVEL_CONTEXT",_tdiff.le(-500),source_ok=_travel_src,min_n=20)
+    ttz=nfirst("Team_Time_Zones_Crossed"); otz=nfirst("Opp_Time_Zones_Crossed")
+    add("TEAM_CROSSES_2_TZ_PLUS","TRAVEL_CONTEXT",ttz.ge(2),source_ok=ttz.notna().any(),min_n=20)
+    add("OPP_CROSSES_2_TZ_PLUS","TRAVEL_CONTEXT",otz.ge(2),source_ok=otz.notna().any(),min_n=20)
+    add("TEAM_TRAVEL_EASTWARD","TRAVEL_CONTEXT",nfirst("Team_Travel_Eastward").eq(1),source_ok=has("Team_Travel_Eastward"),min_n=20)
+    add("TEAM_TRAVEL_WESTWARD","TRAVEL_CONTEXT",nfirst("Team_Travel_Westward").eq(1),source_ok=has("Team_Travel_Westward"),min_n=20)
+    add("OPP_TRAVEL_EASTWARD","TRAVEL_CONTEXT",nfirst("Opp_Travel_Eastward").eq(1),source_ok=has("Opp_Travel_Eastward"),min_n=20)
+    add("OPP_TRAVEL_WESTWARD","TRAVEL_CONTEXT",nfirst("Opp_Travel_Westward").eq(1),source_ok=has("Opp_Travel_Westward"),min_n=20)
+    add("TEAM_BACK_TO_BACK_ROAD","ROAD_SEQUENCE",nfirst("Team_Back_To_Back_Road").eq(1),source_ok=has("Team_Back_To_Back_Road"),min_n=20)
+    add("OPP_BACK_TO_BACK_ROAD","ROAD_SEQUENCE",nfirst("Opp_Back_To_Back_Road").eq(1),source_ok=has("Opp_Back_To_Back_Road"),min_n=20)
+    add("TEAM_2PLUS_ROAD_LAST3","ROAD_SEQUENCE",nfirst("Team_Road_Games_Last3").ge(2),source_ok=has("Team_Road_Games_Last3"),min_n=20)
+    add("OPP_2PLUS_ROAD_LAST3","ROAD_SEQUENCE",nfirst("Opp_Road_Games_Last3").ge(2),source_ok=has("Opp_Road_Games_Last3"),min_n=20)
+    add("TEAM_THIRD_ROAD_IN4","ROAD_SEQUENCE",nfirst("Team_Third_Road_In4").eq(1),source_ok=has("Team_Third_Road_In4"),min_n=20)
+    add("OPP_THIRD_ROAD_IN4","ROAD_SEQUENCE",nfirst("Opp_Third_Road_In4").eq(1),source_ok=has("Opp_Third_Road_In4"),min_n=20)
+
+    # V2.32 CFBD personnel, advanced-efficiency, altitude and weather context.
+    # All game-derived CFBD fields are shift(1) priors created by the standalone
+    # loader. Personnel/talent are preseason team-season values. Unknown fields
+    # simply do not generate atoms (fail closed).
+    _cf_games=nfirst("CFBD_Games_Prior")
+    _ret=nfirst("CFBD_Returning_Pct_PPA"); _rost=nfirst("CFBD_Roster_ALL_Retention")
+    add("CFBD_RETURNING_PPA_HIGH_70","CFBD_ROSTER_CONTINUITY",_ret.ge(.70),source_ok=_ret.notna().any(),min_n=20)
+    add("CFBD_RETURNING_PPA_LOW_45","CFBD_ROSTER_CONTINUITY",_ret.le(.45)&_ret.notna(),source_ok=_ret.notna().any(),min_n=20)
+    add("CFBD_ROSTER_RETENTION_HIGH_70","CFBD_ROSTER_CONTINUITY",_rost.ge(.70),source_ok=_rost.notna().any(),min_n=20)
+    add("CFBD_ROSTER_RETENTION_LOW_50","CFBD_ROSTER_CONTINUITY",_rost.le(.50)&_rost.notna(),source_ok=_rost.notna().any(),min_n=20)
+    for _unit,_hi,_lo in (("OL",.70,.50),("SKILL",.70,.50),("FRONT7",.70,.50),("SECONDARY",.70,.50)):
+        _rv=nfirst(f"CFBD_Roster_{_unit}_Retention")
+        add(f"CFBD_{_unit}_CONTINUITY_HIGH","CFBD_ROSTER_CONTINUITY",_rv.ge(_hi),source_ok=_rv.notna().any(),min_n=20)
+        add(f"CFBD_{_unit}_CONTINUITY_LOW","CFBD_ROSTER_CONTINUITY",_rv.le(_lo)&_rv.notna(),source_ok=_rv.notna().any(),min_n=20)
+
+    _qbr=nfirst("CFBD_QB_Returning_Flag"); _qbp=nfirst("CFBD_QB_Game_PPA_SeasonPrior"); _oqbp=nfirst("CFBD_Opp_QB_Game_PPA_SeasonPrior")
+    add("CFBD_QB_RETURNING","CFBD_QB_CONTEXT",_qbr.eq(1),source_ok=_qbr.notna().any(),min_n=20)
+    add("CFBD_QB_NOT_RETURNING","CFBD_QB_CONTEXT",_qbr.eq(0)&_qbr.notna(),source_ok=_qbr.notna().any(),min_n=20)
+    add("CFBD_QB_PPA_STRONG_015","CFBD_QB_CONTEXT",_cf_games.ge(2)&_qbp.ge(.15),source_ok=_qbp.notna().any(),min_n=20)
+    add("CFBD_QB_PPA_NONPOSITIVE","CFBD_QB_CONTEXT",_cf_games.ge(2)&_qbp.le(0)&_qbp.notna(),source_ok=_qbp.notna().any(),min_n=20)
+    add("CFBD_QB_PPA_ADV_010","CFBD_QB_CONTEXT",_cf_games.ge(2)&(_qbp-_oqbp).ge(.10),source_ok=_qbp.notna().any() and _oqbp.notna().any(),min_n=20)
+    add("CFBD_PORTAL_IN_QB","CFBD_QB_CONTEXT",nfirst("CFBD_Portal_In_QB_Count").ge(1),source_ok=has("CFBD_Portal_In_QB_Count"),min_n=20)
+    add("CFBD_PORTAL_OUT_QB","CFBD_QB_CONTEXT",nfirst("CFBD_Portal_Out_QB_Count").ge(1),source_ok=has("CFBD_Portal_Out_QB_Count"),min_n=20)
+
+    _pin=nfirst("CFBD_Portal_In_Count"); _pout=nfirst("CFBD_Portal_Out_Count"); _pnet=nfirst("CFBD_Portal_Net_Count")
+    add("CFBD_PORTAL_IN_8PLUS","CFBD_PORTAL_CONTEXT",_pin.ge(8),source_ok=_pin.notna().any(),min_n=20)
+    add("CFBD_PORTAL_OUT_8PLUS","CFBD_PORTAL_CONTEXT",_pout.ge(8),source_ok=_pout.notna().any(),min_n=20)
+    add("CFBD_PORTAL_NET_IN_3PLUS","CFBD_PORTAL_CONTEXT",_pnet.ge(3),source_ok=_pnet.notna().any(),min_n=20)
+    add("CFBD_PORTAL_NET_OUT_3PLUS","CFBD_PORTAL_CONTEXT",_pnet.le(-3),source_ok=_pnet.notna().any(),min_n=20)
+    _p4=nfirst("CFBD_Portal_In_4StarPlus")-nfirst("CFBD_Portal_Out_4StarPlus")
+    add("CFBD_PORTAL_BLUECHIP_NET_POS","CFBD_PORTAL_CONTEXT",_p4.ge(1),source_ok=has("CFBD_Portal_In_4StarPlus") and has("CFBD_Portal_Out_4StarPlus"),min_n=20)
+    add("CFBD_PORTAL_BLUECHIP_NET_NEG","CFBD_PORTAL_CONTEXT",_p4.le(-1),source_ok=has("CFBD_Portal_In_4StarPlus") and has("CFBD_Portal_Out_4StarPlus"),min_n=20)
+    # Portal quantity is different from portal quality.  Prior-season player PPA
+    # and usage are matched to the player's origin team, then ranked within the
+    # transfer season to avoid brittle raw-scale thresholds.
+    _pppct=nfirst("CFBD_Portal_Net_PriorPPA_Pct"); _pupct=nfirst("CFBD_Portal_Net_PriorUsage_Pct")
+    add("CFBD_PORTAL_PRIOR_PPA_TOP25","CFBD_PORTAL_CONTEXT",_pppct.ge(.75),source_ok=_pppct.notna().any(),min_n=20)
+    add("CFBD_PORTAL_PRIOR_PPA_BOTTOM25","CFBD_PORTAL_CONTEXT",_pppct.le(.25)&_pppct.notna(),source_ok=_pppct.notna().any(),min_n=20)
+    add("CFBD_PORTAL_PRIOR_USAGE_TOP25","CFBD_PORTAL_CONTEXT",_pupct.ge(.75),source_ok=_pupct.notna().any(),min_n=20)
+    add("CFBD_PORTAL_PRIOR_USAGE_BOTTOM25","CFBD_PORTAL_CONTEXT",_pupct.le(.25)&_pupct.notna(),source_ok=_pupct.notna().any(),min_n=20)
+    _qinppa=nfirst("CFBD_Portal_In_QB_Prior_TotalPPA")
+    add("CFBD_PORTAL_IN_QB_PRIOR_PPA_POS","CFBD_QB_CONTEXT",_qinppa.gt(0),source_ok=_qinppa.notna().any(),min_n=20)
+
+    _trank=nfirst("CFBD_Talent_Rank"); _tadv=nfirst("CFBD_Matchup_Talent_Rank_Adv"); _radv=nfirst("CFBD_Matchup_Recruit_Rank_Adv")
+    add("CFBD_TALENT_TOP25","CFBD_TALENT_RECRUITING",_trank.le(25)&_trank.notna(),source_ok=_trank.notna().any(),min_n=20)
+    add("CFBD_TALENT_RANK_ADV_20PLUS","CFBD_TALENT_RECRUITING",_tadv.ge(20),source_ok=_tadv.notna().any(),min_n=20)
+    add("CFBD_TALENT_RANK_DISADV_20PLUS","CFBD_TALENT_RECRUITING",_tadv.le(-20),source_ok=_tadv.notna().any(),min_n=20)
+    add("CFBD_RECRUIT_RANK_ADV_20PLUS","CFBD_TALENT_RECRUITING",_radv.ge(20),source_ok=_radv.notna().any(),min_n=20)
+    add("CFBD_RECRUIT_RANK_DISADV_20PLUS","CFBD_TALENT_RECRUITING",_radv.le(-20),source_ok=_radv.notna().any(),min_n=20)
+
+    # V2.34 broader CFBD-only personnel/talent context. These are season-static
+    # or prior-season fields from CollegeFootballData and therefore remain
+    # available before the target season/game.
+    _rpass=nfirst("CFBD_Returning_Pct_Pass_PPA"); _rrush=nfirst("CFBD_Returning_Pct_Rush_PPA"); _rrecv=nfirst("CFBD_Returning_Pct_Receive_PPA")
+    add("CFBD_RETURNING_PASS_PPA_HIGH_70","CFBD_ROSTER_CONTINUITY",_rpass.ge(.70),source_ok=_rpass.notna().any(),min_n=20)
+    add("CFBD_RETURNING_PASS_PPA_LOW_45","CFBD_ROSTER_CONTINUITY",_rpass.le(.45)&_rpass.notna(),source_ok=_rpass.notna().any(),min_n=20)
+    add("CFBD_RETURNING_RUSH_PPA_HIGH_70","CFBD_ROSTER_CONTINUITY",_rrush.ge(.70),source_ok=_rrush.notna().any(),min_n=20)
+    add("CFBD_RETURNING_RECEIVE_PPA_HIGH_70","CFBD_ROSTER_CONTINUITY",_rrecv.ge(.70),source_ok=_rrecv.notna().any(),min_n=20)
+    _retppa=nfirst("CFBD_Prior_PPA_Return_Pct"); _retuse=nfirst("CFBD_Prior_Usage_Return_Pct")
+    add("CFBD_PRIOR_PPA_RETURN_70PLUS","CFBD_PLAYER_CONTINUITY",_retppa.ge(.70),source_ok=_retppa.notna().any(),min_n=20)
+    add("CFBD_PRIOR_PPA_RETURN_45MINUS","CFBD_PLAYER_CONTINUITY",_retppa.le(.45)&_retppa.notna(),source_ok=_retppa.notna().any(),min_n=20)
+    add("CFBD_PRIOR_USAGE_RETURN_70PLUS","CFBD_PLAYER_CONTINUITY",_retuse.ge(.70),source_ok=_retuse.notna().any(),min_n=20)
+    add("CFBD_PRIOR_USAGE_RETURN_45MINUS","CFBD_PLAYER_CONTINUITY",_retuse.le(.45)&_retuse.notna(),source_ok=_retuse.notna().any(),min_n=20)
+    _topppa=nfirst("CFBD_Prior_TopPPA_Returned"); _topuse=nfirst("CFBD_Prior_TopUsage_Returned"); _hilost=nfirst("CFBD_Prior_HighUsage_Lost_Count")
+    add("CFBD_TOP_PPA_PLAYER_RETURNED","CFBD_PLAYER_CONTINUITY",_topppa.eq(1),source_ok=_topppa.notna().any(),min_n=20)
+    add("CFBD_TOP_PPA_PLAYER_LOST","CFBD_PLAYER_CONTINUITY",_topppa.eq(0)&_topppa.notna(),source_ok=_topppa.notna().any(),min_n=20)
+    add("CFBD_TOP_USAGE_PLAYER_LOST","CFBD_PLAYER_CONTINUITY",_topuse.eq(0)&_topuse.notna(),source_ok=_topuse.notna().any(),min_n=20)
+    add("CFBD_HIGH_USAGE_LOSSES_2PLUS","CFBD_PLAYER_CONTINUITY",_hilost.ge(2),source_ok=_hilost.notna().any(),min_n=20)
+    _conc=nfirst("CFBD_Prior_Top3_Usage_Share")
+    add("CFBD_PRIOR_USAGE_CONCENTRATED_TOP3_60PLUS","CFBD_PLAYER_CONTINUITY",_conc.ge(.60),source_ok=_conc.notna().any(),min_n=20)
+
+    _prating=nfirst("CFBD_Portal_Net_Rating"); _pnetppa=nfirst("CFBD_Portal_Net_Prior_TotalPPA"); _pnetuse=nfirst("CFBD_Portal_Net_Prior_Usage")
+    add("CFBD_PORTAL_NET_RATING_POS","CFBD_PORTAL_CONTEXT",_prating.gt(0),source_ok=_prating.notna().any(),min_n=20)
+    add("CFBD_PORTAL_NET_RATING_NEG","CFBD_PORTAL_CONTEXT",_prating.lt(0),source_ok=_prating.notna().any(),min_n=20)
+    add("CFBD_PORTAL_NET_PRIOR_PPA_POS","CFBD_PORTAL_CONTEXT",_pnetppa.gt(0),source_ok=_pnetppa.notna().any(),min_n=20)
+    add("CFBD_PORTAL_NET_PRIOR_PPA_NEG","CFBD_PORTAL_CONTEXT",_pnetppa.lt(0),source_ok=_pnetppa.notna().any(),min_n=20)
+    add("CFBD_PORTAL_NET_PRIOR_USAGE_POS","CFBD_PORTAL_CONTEXT",_pnetuse.gt(0),source_ok=_pnetuse.notna().any(),min_n=20)
+
+    _taladv=nfirst("CFBD_Matchup_Talent_Adv"); _recadv=nfirst("CFBD_Matchup_Recruit_Adv")
+    add("CFBD_TALENT_POINTS_ADV_100PLUS","CFBD_TALENT_RECRUITING",_taladv.ge(100),source_ok=_taladv.notna().any(),min_n=20)
+    add("CFBD_TALENT_POINTS_DISADV_100PLUS","CFBD_TALENT_RECRUITING",_taladv.le(-100),source_ok=_taladv.notna().any(),min_n=20)
+    add("CFBD_RECRUIT_POINTS_ADV_40PLUS","CFBD_TALENT_RECRUITING",_recadv.ge(40),source_ok=_recadv.notna().any(),min_n=20)
+
+    # Prior-season public rating context only. Same-season retrospective SP/FPI/
+    # SRS/CORE values are never exposed by the loader for historical selection.
+    for _nm,_col,_cut in (("SP","CFBD_Matchup_PriorYear_SP_Adv",5.0),("SRS","CFBD_Matchup_PriorYear_SRS_Adv",5.0),("FPI","CFBD_Matchup_PriorYear_FPI_Adv",5.0),("CORE","CFBD_Matchup_PriorYear_CORE_Adv",5.0)):
+        _rv=nfirst(_col)
+        add(f"CFBD_PRIORYEAR_{_nm}_ADV_5PLUS","CFBD_RATINGS_CONTEXT",_rv.ge(_cut),source_ok=_rv.notna().any(),min_n=20)
+        add(f"CFBD_PRIORYEAR_{_nm}_DISADV_5PLUS","CFBD_RATINGS_CONTEXT",_rv.le(-_cut),source_ok=_rv.notna().any(),min_n=20)
+
+    _nppa=nfirst("CFBD_Season_Net_PPA_Prior"); _nppad=nfirst("CFBD_Matchup_Net_PPA_Adv")
+    _nsucc=nfirst("CFBD_Matchup_Net_Success_Adv"); _nexpl=nfirst("CFBD_Matchup_Net_Explosiveness_Adv")
+    add("CFBD_NET_PPA_POS_010","CFBD_ADVANCED_EFFICIENCY",_cf_games.ge(3)&_nppa.ge(.10),source_ok=_nppa.notna().any(),min_n=20)
+    add("CFBD_NET_PPA_NEG_010","CFBD_ADVANCED_EFFICIENCY",_cf_games.ge(3)&_nppa.le(-.10),source_ok=_nppa.notna().any(),min_n=20)
+    add("CFBD_NET_PPA_ADV_010","CFBD_ADVANCED_EFFICIENCY",_cf_games.ge(3)&_nppad.ge(.10),source_ok=_nppad.notna().any(),min_n=20)
+    add("CFBD_NET_PPA_DISADV_010","CFBD_ADVANCED_EFFICIENCY",_cf_games.ge(3)&_nppad.le(-.10),source_ok=_nppad.notna().any(),min_n=20)
+    add("CFBD_NET_SUCCESS_ADV_05","CFBD_ADVANCED_EFFICIENCY",_cf_games.ge(3)&_nsucc.ge(.05),source_ok=_nsucc.notna().any(),min_n=20)
+    add("CFBD_NET_SUCCESS_DISADV_05","CFBD_ADVANCED_EFFICIENCY",_cf_games.ge(3)&_nsucc.le(-.05),source_ok=_nsucc.notna().any(),min_n=20)
+    add("CFBD_NET_EXPLOSIVENESS_ADV_010","CFBD_ADVANCED_EFFICIENCY",_cf_games.ge(3)&_nexpl.ge(.10),source_ok=_nexpl.notna().any(),min_n=20)
+
+    _r3=nfirst("CFBD_Recent3_Net_PPA_Prior")
+    add("CFBD_RECENT3_NET_PPA_UP_08","CFBD_ADVANCED_TREND",_cf_games.ge(3)&(_r3-_nppa).ge(.08),source_ok=_r3.notna().any() and _nppa.notna().any(),min_n=20)
+    add("CFBD_RECENT3_NET_PPA_DOWN_08","CFBD_ADVANCED_TREND",_cf_games.ge(3)&(_r3-_nppa).le(-.08),source_ok=_r3.notna().any() and _nppa.notna().any(),min_n=20)
+
+    _opass=nfirst("CFBD_Season_Off_Pass_PPA_Prior"); _odpass=nfirst("CFBD_Opp_Season_Def_Pass_PPA_Prior")
+    _orush=nfirst("CFBD_Season_Off_Rush_PPA_Prior"); _odrush=nfirst("CFBD_Opp_Season_Def_Rush_PPA_Prior")
+    add("CFBD_PASS_PPA_MATCHUP_EDGE_010","CFBD_ADVANCED_MATCHUP",_cf_games.ge(3)&(_opass-_odpass).ge(.10),source_ok=_opass.notna().any() and _odpass.notna().any(),min_n=20)
+    add("CFBD_RUSH_PPA_MATCHUP_EDGE_010","CFBD_ADVANCED_MATCHUP",_cf_games.ge(3)&(_orush-_odrush).ge(.10),source_ok=_orush.notna().any() and _odrush.notna().any(),min_n=20)
+    _dh=nfirst("CFBD_Season_CFBD_Game_Def_Havoc_Prior"); _ohoa=nfirst("CFBD_Opp_Season_CFBD_Game_Off_Havoc_Allowed_Prior")
+    add("CFBD_HAVOC_MATCHUP_STRESS","CFBD_ADVANCED_MATCHUP",_cf_games.ge(3)&_dh.ge(.15)&_ohoa.ge(.15),source_ok=_dh.notna().any() and _ohoa.notna().any(),min_n=20)
+
+    # Deeper CFBD situational efficiency.  These remain curated football states,
+    # not a dump of every raw metric into the combinatorial search.
+    _qbs=nfirst("CFBD_QB_Game_Pass_Success_SeasonPrior"); _oqbs=nfirst("CFBD_Opp_QB_Game_Pass_Success_SeasonPrior")
+    add("CFBD_QB_PASS_SUCCESS_50PLUS","CFBD_QB_CONTEXT",_cf_games.ge(2)&_qbs.ge(.50),source_ok=_qbs.notna().any(),min_n=20)
+    add("CFBD_QB_PASS_SUCCESS_ADV_05","CFBD_QB_CONTEXT",_cf_games.ge(2)&(_qbs-_oqbs).ge(.05),source_ok=_qbs.notna().any() and _oqbs.notna().any(),min_n=20)
+
+    _osd=nfirst("CFBD_Season_Off_StandardDown_Success_Prior"); _odsd=nfirst("CFBD_Opp_Season_Def_StandardDown_Success_Prior")
+    _opd=nfirst("CFBD_Season_Off_PassingDown_Success_Prior"); _odpd=nfirst("CFBD_Opp_Season_Def_PassingDown_Success_Prior")
+    _opow=nfirst("CFBD_Season_Off_PowerSuccess_Prior"); _odpow=nfirst("CFBD_Opp_Season_Def_PowerSuccess_Prior")
+    add("CFBD_STANDARD_DOWN_SUCCESS_EDGE_05","CFBD_ADVANCED_MATCHUP",_cf_games.ge(3)&(_osd-_odsd).ge(.05),source_ok=_osd.notna().any() and _odsd.notna().any(),min_n=20)
+    add("CFBD_PASSING_DOWN_SUCCESS_EDGE_05","CFBD_ADVANCED_MATCHUP",_cf_games.ge(3)&(_opd-_odpd).ge(.05),source_ok=_opd.notna().any() and _odpd.notna().any(),min_n=20)
+    add("CFBD_POWER_SUCCESS_EDGE_10","CFBD_ADVANCED_MATCHUP",_cf_games.ge(3)&(_opow-_odpow).ge(.10),source_ok=_opow.notna().any() and _odpow.notna().any(),min_n=20)
+
+    # PBP-derived, shifted pregame context: field position, drive efficiency,
+    # early/passing downs, sacks/dropbacks, explosive plays and scoring chances.
+    _ed=nfirst("CFBD_Matchup_EarlyDown_PPA_Adv"); _drv=nfirst("CFBD_Matchup_PPA_Per_Drive_Adv"); _sco=nfirst("CFBD_Matchup_Scoring_Opp_Rate_Adv")
+    add("CFBD_EARLY_DOWN_PPA_ADV_08","CFBD_ADVANCED_MATCHUP",_cf_games.ge(3)&_ed.ge(.08),source_ok=_ed.notna().any(),min_n=20)
+    add("CFBD_EARLY_DOWN_PPA_DISADV_08","CFBD_ADVANCED_MATCHUP",_cf_games.ge(3)&_ed.le(-.08),source_ok=_ed.notna().any(),min_n=20)
+    add("CFBD_PPA_PER_DRIVE_ADV_025","CFBD_ADVANCED_MATCHUP",_cf_games.ge(3)&_drv.ge(.25),source_ok=_drv.notna().any(),min_n=20)
+    add("CFBD_SCORING_OPP_RATE_ADV_08","CFBD_ADVANCED_MATCHUP",_cf_games.ge(3)&_sco.ge(.08),source_ok=_sco.notna().any(),min_n=20)
+    _fp=nfirst("CFBD_Season_CFBD_Game_Off_Field_Position_Prior"); _ofp=nfirst("CFBD_Opp_Season_CFBD_Game_Off_Field_Position_Prior")
+    add("CFBD_FIELD_POSITION_ADV_5YDS","CFBD_ADVANCED_EFFICIENCY",_cf_games.ge(3)&(_fp-_ofp).ge(5),source_ok=_fp.notna().any() and _ofp.notna().any(),min_n=20)
+    _sr=nfirst("CFBD_Season_CFBD_Game_Off_Sack_Rate_Prior"); _osr=nfirst("CFBD_Opp_Season_CFBD_Game_Off_Sack_Rate_Prior")
+    add("CFBD_SACK_RATE_LOW_04","CFBD_ADVANCED_EFFICIENCY",_cf_games.ge(3)&_sr.le(.04)&_sr.notna(),source_ok=_sr.notna().any(),min_n=20)
+    add("CFBD_SACK_RATE_ADV_03","CFBD_ADVANCED_MATCHUP",_cf_games.ge(3)&(_osr-_sr).ge(.03),source_ok=_sr.notna().any() and _osr.notna().any(),min_n=20)
+    _x20=nfirst("CFBD_Season_CFBD_Game_Off_Explosive20_Rate_Prior"); _ox20=nfirst("CFBD_Opp_Season_CFBD_Game_Off_Explosive20_Rate_Prior")
+    add("CFBD_EXPLOSIVE20_ADV_04","CFBD_ADVANCED_MATCHUP",_cf_games.ge(3)&(_x20-_ox20).ge(.04),source_ok=_x20.notna().any() and _ox20.notna().any(),min_n=20)
+    _edr3=nfirst("CFBD_Recent3_CFBD_Game_Off_EarlyDown_PPA_Prior"); _edsea=nfirst("CFBD_Season_CFBD_Game_Off_EarlyDown_PPA_Prior")
+    add("CFBD_RECENT3_EARLY_DOWN_UP_08","CFBD_ADVANCED_TREND",_cf_games.ge(3)&(_edr3-_edsea).ge(.08),source_ok=_edr3.notna().any() and _edsea.notna().any(),min_n=20)
+    add("CFBD_RECENT3_EARLY_DOWN_DOWN_08","CFBD_ADVANCED_TREND",_cf_games.ge(3)&(_edr3-_edsea).le(-.08),source_ok=_edr3.notna().any() and _edsea.notna().any(),min_n=20)
+
+    _tplays=nfirst("CFBD_Season_Off_Plays_Prior"); _oplays=nfirst("CFBD_Opp_Season_Off_Plays_Prior")
+    add("CFBD_TEAM_PACE_70PLUS","CFBD_PACE_CONTEXT",_cf_games.ge(3)&_tplays.ge(70),source_ok=_tplays.notna().any(),min_n=20)
+    add("CFBD_BOTH_PACE_65PLUS","CFBD_PACE_CONTEXT",_cf_games.ge(3)&_tplays.ge(65)&_oplays.ge(65),source_ok=_tplays.notna().any() and _oplays.notna().any(),min_n=20)
+    add("CFBD_BOTH_PACE_70PLUS","CFBD_PACE_CONTEXT",_cf_games.ge(3)&_tplays.ge(70)&_oplays.ge(70),source_ok=_tplays.notna().any() and _oplays.notna().any(),min_n=20)
+
+    _elo=nfirst("CFBD_Matchup_Elo_Adv")
+    add("CFBD_ELO_ADV_75","EXTERNAL_RATINGS_FAMILY",_elo.ge(75),source_ok=_elo.notna().any(),min_n=30)
+    add("CFBD_ELO_ADV_125","EXTERNAL_RATINGS_FAMILY",_elo.ge(125),source_ok=_elo.notna().any(),min_n=30)
+    add("CFBD_ELO_DISADV_75","EXTERNAL_RATINGS_FAMILY",_elo.le(-75),source_ok=_elo.notna().any(),min_n=30)
+
+    _alt=nfirst("CFBD_Altitude_Gain"); _ve=nfirst("CFBD_Venue_Elevation")
+    add("CFBD_ALTITUDE_GAIN_1500_PLUS","CFBD_ALTITUDE_CONTEXT",_alt.ge(1500),source_ok=_alt.notna().any(),min_n=20)
+    add("CFBD_ALTITUDE_GAIN_3000_PLUS","CFBD_ALTITUDE_CONTEXT",_alt.ge(3000),source_ok=_alt.notna().any(),min_n=20)
+    add("CFBD_HIGH_ALTITUDE_VENUE_4000_PLUS","CFBD_ALTITUDE_CONTEXT",_ve.ge(4000),source_ok=_ve.notna().any(),min_n=20)
+
+    # Historical CFBD weather is observed weather, not an immutable archived
+    # pregame forecast. These atoms may be researched/shadowed but are explicitly
+    # blocked from live authority below until prospective forecast validation exists.
+    _wind=nfirst("CFBD_WindSpeed"); _temp=nfirst("CFBD_Temperature"); _prec=nfirst("CFBD_Precipitation"); _snow=nfirst("CFBD_Snowfall"); _indoors=nfirst("CFBD_Game_Indoors","CFBD_Venue_Dome")
+    add("CFBD_WEATHER_WIND_15PLUS","CFBD_WEATHER_OBSERVED",_wind.ge(15),source_ok=_wind.notna().any(),min_n=20)
+    add("CFBD_WEATHER_WIND_20PLUS","CFBD_WEATHER_OBSERVED",_wind.ge(20),source_ok=_wind.notna().any(),min_n=20)
+    add("CFBD_WEATHER_COLD_35MINUS","CFBD_WEATHER_OBSERVED",_temp.le(35)&_temp.notna(),source_ok=_temp.notna().any(),min_n=20)
+    add("CFBD_WEATHER_HOT_90PLUS","CFBD_WEATHER_OBSERVED",_temp.ge(90),source_ok=_temp.notna().any(),min_n=20)
+    add("CFBD_WEATHER_PRECIP","CFBD_WEATHER_OBSERVED",_prec.gt(0),source_ok=_prec.notna().any(),min_n=20)
+    add("CFBD_WEATHER_SNOW","CFBD_WEATHER_OBSERVED",_snow.gt(0),source_ok=_snow.notna().any(),min_n=10)
+    add("CFBD_WEATHER_OUTDOOR_WIND_15PLUS","CFBD_WEATHER_OBSERVED",_wind.ge(15)&~_indoors.eq(1),source_ok=_wind.notna().any(),min_n=20)
+
+    # CFBD schedule/conference structure. This is distinct from the generic
+    # SAME_CONFERENCE atom so the focused CFBD lane can test familiarity/streak.
+    _cf_same=nfirst("CFBD_Same_Conference")
+    _cf_prior=nfirst("CFBD_Conference_Games_Prior"); _cf_streak=nfirst("CFBD_Conference_Game_Streak_Prior")
+    add("CFBD_SAME_CONFERENCE","CFBD_CONFERENCE_CONTEXT",_cf_same.eq(1),source_ok=_cf_same.notna().any(),min_n=20)
+    add("CFBD_FIRST_CONFERENCE_GAME","CFBD_CONFERENCE_CONTEXT",_cf_same.eq(1)&_cf_prior.eq(0),source_ok=_cf_prior.notna().any(),min_n=20)
+    add("CFBD_CONFERENCE_GAME_4PLUS","CFBD_CONFERENCE_CONTEXT",_cf_same.eq(1)&_cf_prior.ge(3),source_ok=_cf_prior.notna().any(),min_n=20)
+    add("CFBD_CONFERENCE_STREAK_2PLUS","CFBD_CONFERENCE_CONTEXT",_cf_same.eq(1)&_cf_streak.ge(2),source_ok=_cf_streak.notna().any(),min_n=20)
+
+    # CFBD-only rivalry proxy: repeated recent H2H plus conference familiarity.
+    # This supplements (never replaces) any explicit Rivalry_Flag source.
+    _h2hn=nfirst("H2H2_Prior_Meetings","H2H_Prior_Meetings_Research","H2H_Meetings_Prior","H2H_Meetings_Prior_Research")
+    _h2hd=nfirst("Days_Since_Last_Matchup","Days_Since_Last_Matchup_System","H2H2_Days_Since","Days_Since_Last_H2H","H2H_Days_Since_Last")
+    _cf_rival_proxy=_h2hn.ge(3)&_h2hd.le(450)&_h2hd.notna()
+    add("CFBD_RIVALRY_PROXY_RECURRING","RIVALRY",_cf_rival_proxy,source_ok=_h2hn.notna().any() and _h2hd.notna().any(),min_n=20)
+    add("CFBD_RIVALRY_PROXY_SAME_CONF","RIVALRY",_cf_rival_proxy&_cf_same.eq(1),source_ok=_h2hn.notna().any() and _h2hd.notna().any() and _cf_same.notna().any(),min_n=20)
+
+    # Rivalry / matchup history / revenge.
+    riv=tfirst("Rivalry_Flag","Is_Rivalry","Context_Rivalry_Flag")
+    if has("Rivalry_Flag","Is_Rivalry","Context_Rivalry_Flag"):
+        rv=nfirst("Rivalry_Flag","Is_Rivalry","Context_Rivalry_Flag")
+        add("RIVALRY","RIVALRY",rv.eq(1),source_ok=True,min_n=20)
+        add("RIVALRY_FAVORITE","RIVALRY",rv.eq(1)&sp.lt(0),source_ok=True,min_n=20)
+        add("RIVALRY_DOG","RIVALRY",rv.eq(1)&sp.gt(0),source_ok=True,min_n=20)
+        add("RIVALRY_HOME_FAVORITE","RIVALRY",rv.eq(1)&is_home.eq(1)&sp.lt(0),source_ok=True,min_n=20)
+        _h2hw=nfirst("H2H_Consecutive_Wins_Prior","H2H_Consecutive_Wins_Prior_Research")
+        add("RIVALRY_H2H_WIN_STREAK_3PLUS","RIVALRY",rv.eq(1)&_h2hw.ge(3),source_ok=_h2hw.notna().any(),min_n=20)
+    rev=nfirst("Revenge_Flag","Opp_Revenge_Flag_CurrentOrPriorSeason")
+    add("REVENGE","MATCHUP_HISTORY",rev.eq(1),source_ok=has("Revenge_Flag","Opp_Revenge_Flag_CurrentOrPriorSeason"),min_n=20)
+    h2hd=nfirst("Days_Since_Last_Matchup","Days_Since_Last_Matchup_System","H2H2_Days_Since")
+    add("RECENT_H2H_730D","MATCHUP_HISTORY",h2hd.le(730)&h2hd.notna(),source_ok=has("Days_Since_Last_Matchup","Days_Since_Last_Matchup_System","H2H2_Days_Since"),min_n=20)
+    h2hm=nfirst("Last_Matchup_Margin","Last_Matchup_SU_Margin_System","H2H2_Prior_Margin_Current_Orientation")
+    add("PRIOR_H2H_LOSS","MATCHUP_HISTORY",h2hm.lt(0),source_ok=has("Last_Matchup_Margin","Last_Matchup_SU_Margin_System","H2H2_Prior_Margin_Current_Orientation"),min_n=20)
+    add("PRIOR_H2H_WIN","MATCHUP_HISTORY",h2hm.gt(0),source_ok=has("Last_Matchup_Margin","Last_Matchup_SU_Margin_System","H2H2_Prior_Margin_Current_Orientation"),min_n=20)
+    meetings=nfirst("H2H2_Prior_Meetings","H2H_Prior_Meetings_Research")
+    add("H2H_2_PLUS_MEETINGS","MATCHUP_HISTORY",meetings.ge(2),source_ok=has("H2H2_Prior_Meetings","H2H_Prior_Meetings_Research"),min_n=20)
+    depth=nfirst("Revenge_Depth","H2H_Meetings_Since_Last_Win")
+    add("REVENGE_DEPTH_2_PLUS","MATCHUP_HISTORY",depth.ge(2),source_ok=has("Revenge_Depth"),min_n=20)
+    add("H2H_3_PLUS_SINCE_WIN","MATCHUP_HISTORY",nfirst("H2H_Meetings_Since_Last_Win").ge(3),source_ok=has("H2H_Meetings_Since_Last_Win"),min_n=20)
+    last_loss=nfirst("H2H_Last_Loss_Margin")
+    add("H2H_LAST_LOSS_14_PLUS","MATCHUP_HISTORY",last_loss.le(-14),source_ok=has("H2H_Last_Loss_Margin"),min_n=20)
+    add("H2H_LAST_LOSS_7_PLUS","MATCHUP_HISTORY",last_loss.le(-7),source_ok=has("H2H_Last_Loss_Margin"),min_n=20)
+    # Road-side mirror. Same MATCHUP_HISTORY family, therefore correlated variants
+    # cannot become multiple independent votes.
+    ore=nfirst("Opp_Revenge_Flag")
+    add("OPP_REVENGE","MATCHUP_HISTORY",ore.eq(1),source_ok=has("Opp_Revenge_Flag"),min_n=20)
+    oh2hm=nfirst("Opp_Last_Matchup_Margin")
+    add("OPP_PRIOR_H2H_LOSS","MATCHUP_HISTORY",oh2hm.lt(0),source_ok=has("Opp_Last_Matchup_Margin"),min_n=20)
+    add("OPP_PRIOR_H2H_WIN","MATCHUP_HISTORY",oh2hm.gt(0),source_ok=has("Opp_Last_Matchup_Margin"),min_n=20)
+    add("OPP_H2H_LAST_LOSS_7_PLUS","MATCHUP_HISTORY",nfirst("Opp_H2H_Last_Loss_Margin").le(-7),source_ok=has("Opp_H2H_Last_Loss_Margin"),min_n=20)
+    add("OPP_REVENGE_DEPTH_2_PLUS","MATCHUP_HISTORY",nfirst("Opp_Revenge_Depth").ge(2),source_ok=has("Opp_Revenge_Depth"),min_n=20)
+    add("SAME_SEASON_REMATCH","MATCHUP_HISTORY",nfirst("Same_Season_Rematch").eq(1),source_ok=has("Same_Season_Rematch"),min_n=20)
+    add("TEAM_H2H_ROLE_FLIP","MATCHUP_HISTORY",nfirst("Prior_H2H_Home_Road_Flip").eq(1),source_ok=has("Prior_H2H_Home_Road_Flip"),min_n=20)
+    add("OPP_H2H_ROLE_FLIP","MATCHUP_HISTORY",nfirst("Opp_Prior_H2H_Home_Road_Flip").eq(1),source_ok=has("Opp_Prior_H2H_Home_Road_Flip"),min_n=20)
+
+    # Model-state / market-relative disagreement regimes. Historical values are OOF.
+    stat_edge=nfirst("_V1355_STAT_EDGE_POINTS")
+    add("STAT_EDGE_2_PLUS","MODEL_STATE",stat_edge.ge(2),source_ok=has("_V1355_STAT_EDGE_POINTS"))
+    add("STAT_EDGE_2_MINUS","MODEL_STATE",stat_edge.le(-2),source_ok=has("_V1355_STAT_EDGE_POINTS"))
+    add("STAT_EDGE_ABS_4_PLUS","MODEL_STATE",stat_edge.abs().ge(4),source_ok=has("_V1355_STAT_EDGE_POINTS"))
+    h2h_gap=nfirst("_V1355_H2H_STAT_MINUS_MARKET")
+    add("H2H_STAT_OVER_MARKET_5P","MODEL_STATE",h2h_gap.ge(.05),source_ok=has("_V1355_H2H_STAT_MINUS_MARKET"))
+    add("H2H_STAT_UNDER_MARKET_5P","MODEL_STATE",h2h_gap.le(-.05),source_ok=has("_V1355_H2H_STAT_MINUS_MARKET"))
+    total_gap=nfirst("_V1355_TOTAL_EDGE_POINTS")
+    add("TOTAL_MODEL_OVER_4","MODEL_STATE",total_gap.ge(4),source_ok=has("_V1355_TOTAL_EDGE_POINTS"))
+    add("TOTAL_MODEL_UNDER_4","MODEL_STATE",total_gap.le(-4),source_ok=has("_V1355_TOTAL_EDGE_POINTS"))
+
+    # One-game prior state and magnitude.
+    psu=nfirst("Pregame_Prev_SU_Margin","Prev_SU_Margin","Context_Prev_SU_Margin")
+    if not psu.notna().any() and prev_pf.notna().any() and prev_pa.notna().any(): psu=prev_pf-prev_pa
+    pats=nfirst("Pregame_Prev_ATS_Margin","Prev_ATS_Margin","Prev_ATS_Cover_Margin","Context_Prev_ATS_Margin")
+    add("OFF_SU_WIN","PRIOR_RESULT",psu.gt(0),source_ok=has("Pregame_Prev_SU_Margin","Prev_SU_Margin","Context_Prev_SU_Margin"))
+    add("OFF_SU_LOSS","PRIOR_RESULT",psu.lt(0),source_ok=has("Pregame_Prev_SU_Margin","Prev_SU_Margin","Context_Prev_SU_Margin"))
+    for t in (7,14,21,28):
+        add(f"OFF_SU_WIN_{t}_PLUS","PRIOR_MARGIN_MAGNITUDE",psu.ge(t),source_ok=has("Pregame_Prev_SU_Margin","Prev_SU_Margin","Context_Prev_SU_Margin"))
+        add(f"OFF_SU_LOSS_{t}_PLUS","PRIOR_MARGIN_MAGNITUDE",psu.le(-t),source_ok=has("Pregame_Prev_SU_Margin","Prev_SU_Margin","Context_Prev_SU_Margin"))
+    for t in (7,14):
+        add(f"OFF_ATS_COVER_{t}_PLUS","PRIOR_ATS_MAGNITUDE",pats.ge(t),source_ok=has("Pregame_Prev_ATS_Margin","Prev_ATS_Margin","Prev_ATS_Cover_Margin","Context_Prev_ATS_Margin"))
+        add(f"OFF_ATS_MISS_{t}_PLUS","PRIOR_ATS_MAGNITUDE",pats.le(-t),source_ok=has("Pregame_Prev_ATS_Margin","Prev_ATS_Margin","Prev_ATS_Cover_Margin","Context_Prev_ATS_Margin"))
+    add("ATS_LOSS_STREAK_2","ATS_FORM",nfirst("ATS_Loss_Streak_Prior").ge(2),source_ok=has("ATS_Loss_Streak_Prior"))
+    add("ATS_WIN_STREAK_2","ATS_FORM",nfirst("ATS_Win_Streak_Prior").ge(2),source_ok=has("ATS_Win_Streak_Prior"))
+    add("SU_WIN_STREAK_2","SU_FORM",nfirst("Current_Win_Streak_Prior","Core_Win_Streak_Prior").ge(2),source_ok=has("Current_Win_Streak_Prior","Core_Win_Streak_Prior"))
+    add("SU_LOSS_STREAK_2","SU_FORM",nfirst("Current_Loss_Streak_Prior","Core_Loss_Streak_Prior").ge(2),source_ok=has("Current_Loss_Streak_Prior","Core_Loss_Streak_Prior"))
+
+    # V2.31 objective deep-context completion. Every field below is reconstructed
+    # chronologically from completed team-side games and therefore represents
+    # pregame information only. These are source-neutral Miner concepts; the
+    # observed expert selections only motivated which vocabulary to expose.
+    _tprev_yard=nfirst("Team_RQ_Prev_Yardage_Margin"); _oprev_yard=nfirst("Opp_RQ_Prev_Yardage_Margin")
+    _tprev_ypp=nfirst("Team_RQ_Prev_YPP_Margin"); _oprev_ypp=nfirst("Opp_RQ_Prev_YPP_Margin")
+    _tprev_fd=nfirst("Team_RQ_Prev_First_Down_Margin"); _oprev_fd=nfirst("Opp_RQ_Prev_First_Down_Margin")
+    _tprev_to=nfirst("Team_RQ_Prev_Turnover_Margin"); _oprev_to=nfirst("Opp_RQ_Prev_Turnover_Margin")
+    _tprev_nonoff=nfirst("Team_RQ_Prev_NonOffensive_TD_Margin"); _oprev_nonoff=nfirst("Opp_RQ_Prev_NonOffensive_TD_Margin")
+    _tdw=nfirst("Team_RQ_Prev_Deceptive_Win_Score"); _odw=nfirst("Opp_RQ_Prev_Deceptive_Win_Score")
+    _tdl=nfirst("Team_RQ_Prev_Deceptive_Loss_Score"); _odl=nfirst("Opp_RQ_Prev_Deceptive_Loss_Score")
+    _twa=nfirst("Team_RQ_Prev_Win_Assistance_Score"); _owa=nfirst("Opp_RQ_Prev_Win_Assistance_Score")
+    _tla=nfirst("Team_RQ_Prev_Loss_Adversity_Score"); _ola=nfirst("Opp_RQ_Prev_Loss_Adversity_Score")
+    _opsu=nfirst("Opp_Prev_SU_Margin","Opp_Pregame_Prev_SU_Margin","Context_Opp_Prev_SU_Margin")
+    _rq_src=_tprev_ypp.notna().any(); _orq_src=_oprev_ypp.notna().any()
+    add("TEAM_OFF_WIN_NEG_YARDS","RESULT_QUALITY_REGRESSION",psu.gt(0)&_tprev_yard.lt(0),source_ok=_tprev_yard.notna().any(),min_n=20)
+    add("TEAM_OFF_WIN_NEG_YPP","RESULT_QUALITY_REGRESSION",psu.gt(0)&_tprev_ypp.lt(0),source_ok=_rq_src,min_n=20)
+    add("TEAM_OFF_WIN_NEG_FIRST_DOWNS","RESULT_QUALITY_REGRESSION",psu.gt(0)&_tprev_fd.lt(0),source_ok=_tprev_fd.notna().any(),min_n=20)
+    add("TEAM_OFF_WIN_TURNOVER_EDGE_2PLUS","RESULT_QUALITY_REGRESSION",psu.gt(0)&_tprev_to.ge(2),source_ok=_tprev_to.notna().any(),min_n=20)
+    add("TEAM_OFF_WIN_NONOFF_TD_EDGE","RESULT_QUALITY_REGRESSION",psu.gt(0)&_tprev_nonoff.ge(1),source_ok=_tprev_nonoff.notna().any(),min_n=20)
+    add("TEAM_OFF_DECEPTIVE_WIN_2PLUS","RESULT_QUALITY_REGRESSION",psu.gt(0)&_tdw.ge(2),source_ok=_tdw.notna().any(),min_n=20)
+    add("TEAM_OFF_RESULT_OVERPERFORMANCE","RESULT_QUALITY_REGRESSION",psu.gt(0)&(_tdw.ge(2)|_twa.ge(1)),source_ok=_tdw.notna().any() or _twa.notna().any(),min_n=20)
+    add("TEAM_OFF_LOSS_POS_YARDS","RESULT_QUALITY_REGRESSION",psu.lt(0)&_tprev_yard.gt(0),source_ok=_tprev_yard.notna().any(),min_n=20)
+    add("TEAM_OFF_LOSS_POS_YPP","RESULT_QUALITY_REGRESSION",psu.lt(0)&_tprev_ypp.gt(0),source_ok=_rq_src,min_n=20)
+    add("TEAM_OFF_DECEPTIVE_LOSS_2PLUS","RESULT_QUALITY_REGRESSION",psu.lt(0)&_tdl.ge(2),source_ok=_tdl.notna().any(),min_n=20)
+    add("TEAM_OFF_RESULT_UNDERPERFORMANCE","RESULT_QUALITY_REGRESSION",psu.lt(0)&(_tdl.ge(2)|_tla.ge(1)),source_ok=_tdl.notna().any() or _tla.notna().any(),min_n=20)
+    add("OPP_OFF_WIN_NEG_YARDS","RESULT_QUALITY_REGRESSION",_opsu.gt(0)&_oprev_yard.lt(0),source_ok=_oprev_yard.notna().any(),min_n=20)
+    add("OPP_OFF_WIN_NEG_YPP","RESULT_QUALITY_REGRESSION",_opsu.gt(0)&_oprev_ypp.lt(0),source_ok=_orq_src,min_n=20)
+    add("OPP_OFF_WIN_TURNOVER_EDGE_2PLUS","RESULT_QUALITY_REGRESSION",_opsu.gt(0)&_oprev_to.ge(2),source_ok=_oprev_to.notna().any(),min_n=20)
+    add("OPP_OFF_DECEPTIVE_WIN_2PLUS","RESULT_QUALITY_REGRESSION",_opsu.gt(0)&_odw.ge(2),source_ok=_odw.notna().any(),min_n=20)
+    add("OPP_OFF_RESULT_OVERPERFORMANCE","RESULT_QUALITY_REGRESSION",_opsu.gt(0)&(_odw.ge(2)|_owa.ge(1)),source_ok=_odw.notna().any() or _owa.notna().any(),min_n=20)
+    add("OPP_OFF_LOSS_POS_YPP","RESULT_QUALITY_REGRESSION",_opsu.lt(0)&_oprev_ypp.gt(0),source_ok=_orq_src,min_n=20)
+    add("OPP_OFF_DECEPTIVE_LOSS_2PLUS","RESULT_QUALITY_REGRESSION",_opsu.lt(0)&_odl.ge(2),source_ok=_odl.notna().any(),min_n=20)
+    add("OPP_OFF_RESULT_UNDERPERFORMANCE","RESULT_QUALITY_REGRESSION",_opsu.lt(0)&(_odl.ge(2)|_ola.ge(1)),source_ok=_odl.notna().any() or _ola.notna().any(),min_n=20)
+
+    # Schedule/resume quality. SOS uses only the quality known about each prior
+    # opponent at the time that prior game was played. Opp-adjusted Net YPP adds
+    # that opponent's pregame Net YPP to the team's game Net YPP, then rolls it.
+    _tgames=nfirst("Team_Deep_Game_Count_Prior","Team_Game_Number_Prior"); _ogames=nfirst("Opp_Deep_Game_Count_Prior","Opp_Game_Number_Prior")
+    _twp=nfirst("Team_WinPct_Prior","Team_Deep_WinPct_Prior"); _owp=nfirst("Opp_WinPct_Prior","Opp_Deep_WinPct_Prior")
+    _tsos=nfirst("Team_CTX_SOS_WinPct"); _osos=nfirst("Opp_CTX_SOS_WinPct")
+    _tsos_ypp=nfirst("Team_CTX_SOS_NetYPP"); _osos_ypp=nfirst("Opp_CTX_SOS_NetYPP")
+    _tadj=nfirst("Team_CTX_OppAdj_NetYPP"); _oadj=nfirst("Opp_CTX_OppAdj_NetYPP")
+    _sos_src=_tsos.notna().any() and _osos.notna().any(); _adj_src=_tadj.notna().any() and _oadj.notna().any()
+    add("TEAM_SOS_STRONG_550_PLUS","SCHEDULE_RESUME_QUALITY",_tgames.ge(3)&_tsos.ge(.55),source_ok=_tsos.notna().any(),min_n=20)
+    add("TEAM_SOS_WEAK_450_MINUS","SCHEDULE_RESUME_QUALITY",_tgames.ge(3)&_tsos.le(.45),source_ok=_tsos.notna().any(),min_n=20)
+    add("OPP_SOS_STRONG_550_PLUS","SCHEDULE_RESUME_QUALITY",_ogames.ge(3)&_osos.ge(.55),source_ok=_osos.notna().any(),min_n=20)
+    add("OPP_SOS_WEAK_450_MINUS","SCHEDULE_RESUME_QUALITY",_ogames.ge(3)&_osos.le(.45),source_ok=_osos.notna().any(),min_n=20)
+    add("TEAM_SOS_ADV_10P","SCHEDULE_RESUME_QUALITY",_tgames.ge(3)&_ogames.ge(3)&(_tsos-_osos).ge(.10),source_ok=_sos_src,min_n=20)
+    add("OPP_SOS_ADV_10P","SCHEDULE_RESUME_QUALITY",_tgames.ge(3)&_ogames.ge(3)&(_osos-_tsos).ge(.10),source_ok=_sos_src,min_n=20)
+    add("TEAM_OPPADJ_NETYPP_POS_050","SCHEDULE_RESUME_QUALITY",_tgames.ge(3)&_tadj.ge(.50),source_ok=_tadj.notna().any(),min_n=20)
+    add("TEAM_OPPADJ_NETYPP_NEG_050","SCHEDULE_RESUME_QUALITY",_tgames.ge(3)&_tadj.le(-.50),source_ok=_tadj.notna().any(),min_n=20)
+    add("OPP_OPPADJ_NETYPP_POS_050","SCHEDULE_RESUME_QUALITY",_ogames.ge(3)&_oadj.ge(.50),source_ok=_oadj.notna().any(),min_n=20)
+    add("OPP_OPPADJ_NETYPP_NEG_050","SCHEDULE_RESUME_QUALITY",_ogames.ge(3)&_oadj.le(-.50),source_ok=_oadj.notna().any(),min_n=20)
+    add("TEAM_OPPADJ_NETYPP_ADV_075","SCHEDULE_RESUME_QUALITY",_tgames.ge(3)&_ogames.ge(3)&(_tadj-_oadj).ge(.75),source_ok=_adj_src,min_n=20)
+    add("OPP_OPPADJ_NETYPP_ADV_075","SCHEDULE_RESUME_QUALITY",_tgames.ge(3)&_ogames.ge(3)&(_oadj-_tadj).ge(.75),source_ok=_adj_src,min_n=20)
+    add("TEAM_STRONG_RECORD_WEAK_SOS","SCHEDULE_RESUME_QUALITY",_tgames.ge(4)&_twp.ge(.75)&_tsos.le(.45),source_ok=_twp.notna().any() and _tsos.notna().any(),min_n=20)
+    add("OPP_STRONG_RECORD_WEAK_SOS","SCHEDULE_RESUME_QUALITY",_ogames.ge(4)&_owp.ge(.75)&_osos.le(.45),source_ok=_owp.notna().any() and _osos.notna().any(),min_n=20)
+    add("TEAM_STRONG_RECORD_WEAK_UNDERLYING","SCHEDULE_RESUME_QUALITY",_tgames.ge(4)&_twp.ge(.75)&_tadj.le(0),source_ok=_twp.notna().any() and _tadj.notna().any(),min_n=20)
+    add("OPP_STRONG_RECORD_WEAK_UNDERLYING","SCHEDULE_RESUME_QUALITY",_ogames.ge(4)&_owp.ge(.75)&_oadj.le(0),source_ok=_owp.notna().any() and _oadj.notna().any(),min_n=20)
+
+    # Recent form versus the team's own season-to-date baseline. This is not a
+    # generic trend duplicate: it asks whether the last 3/5 materially diverge
+    # from the prior season baseline entering the current game.
+    def _recent_atoms(prefix,label,games_prior):
+        sypp=nfirst(f"{prefix}_CTX_Season_Off_YPP"); rypp=nfirst(f"{prefix}_CTX_Recent3_Off_YPP")
+        sdypp=nfirst(f"{prefix}_CTX_Season_Def_YPP_Allowed"); rdypp=nfirst(f"{prefix}_CTX_Recent3_Def_YPP_Allowed")
+        snet=nfirst(f"{prefix}_CTX_Season_Net_YPP"); rnet=nfirst(f"{prefix}_CTX_Recent3_Net_YPP"); r5net=nfirst(f"{prefix}_CTX_Recent5_Net_YPP")
+        srush=nfirst(f"{prefix}_CTX_Season_Rush_YPA"); rrush=nfirst(f"{prefix}_CTX_Recent3_Rush_YPA")
+        spass=nfirst(f"{prefix}_CTX_Season_Pass_YPA"); rpass=nfirst(f"{prefix}_CTX_Recent3_Pass_YPA")
+        sppg=nfirst(f"{prefix}_CTX_Season_Off_PPG"); rppg=nfirst(f"{prefix}_CTX_Recent3_Off_PPG")
+        ok=games_prior.ge(3)
+        add(f"{label}_RECENT3_OFF_YPP_UP_050","RECENT_VS_SEASON",ok&(rypp-sypp).ge(.50),source_ok=rypp.notna().any() and sypp.notna().any(),min_n=20)
+        add(f"{label}_RECENT3_OFF_YPP_DOWN_050","RECENT_VS_SEASON",ok&(rypp-sypp).le(-.50),source_ok=rypp.notna().any() and sypp.notna().any(),min_n=20)
+        add(f"{label}_RECENT3_NET_YPP_UP_075","RECENT_VS_SEASON",ok&(rnet-snet).ge(.75),source_ok=rnet.notna().any() and snet.notna().any(),min_n=20)
+        add(f"{label}_RECENT3_NET_YPP_DOWN_075","RECENT_VS_SEASON",ok&(rnet-snet).le(-.75),source_ok=rnet.notna().any() and snet.notna().any(),min_n=20)
+        add(f"{label}_RECENT3_DEF_YPP_IMPROVED_050","RECENT_VS_SEASON",ok&(rdypp-sdypp).le(-.50),source_ok=rdypp.notna().any() and sdypp.notna().any(),min_n=20)
+        add(f"{label}_RECENT3_DEF_YPP_WORSE_050","RECENT_VS_SEASON",ok&(rdypp-sdypp).ge(.50),source_ok=rdypp.notna().any() and sdypp.notna().any(),min_n=20)
+        add(f"{label}_RECENT3_RUSH_YPA_UP_075","RECENT_VS_SEASON",ok&(rrush-srush).ge(.75),source_ok=rrush.notna().any() and srush.notna().any(),min_n=20)
+        add(f"{label}_RECENT3_PASS_YPA_UP_100","RECENT_VS_SEASON",ok&(rpass-spass).ge(1.0),source_ok=rpass.notna().any() and spass.notna().any(),min_n=20)
+        add(f"{label}_RECENT3_PPG_UP_7","RECENT_VS_SEASON",ok&(rppg-sppg).ge(7.0),source_ok=rppg.notna().any() and sppg.notna().any(),min_n=20)
+        add(f"{label}_RECENT3_AND5_NET_YPP_UP","RECENT_VS_SEASON",games_prior.ge(5)&(rnet-snet).ge(.50)&(r5net-snet).ge(.50),source_ok=r5net.notna().any() and rnet.notna().any() and snet.notna().any(),min_n=20)
+        add(f"{label}_RECENT3_AND5_NET_YPP_DOWN","RECENT_VS_SEASON",games_prior.ge(5)&(rnet-snet).le(-.50)&(r5net-snet).le(-.50),source_ok=r5net.notna().any() and rnet.notna().any() and snet.notna().any(),min_n=20)
+    _recent_atoms("Team","TEAM",_tgames); _recent_atoms("Opp","OPP",_ogames)
+
+    # Offense-vs-defense matchup differentials. The values are season-to-date
+    # priors, so no current-game box-score information can enter the condition.
+    _trush=nfirst("Team_CTX_Season_Rush_YPA"); _orush=nfirst("Opp_CTX_Season_Rush_YPA")
+    _tdefrush=nfirst("Team_CTX_Season_Def_Rush_YPA_Allowed"); _odefrush=nfirst("Opp_CTX_Season_Def_Rush_YPA_Allowed")
+    _tpass=nfirst("Team_CTX_Season_Pass_YPA"); _opass=nfirst("Opp_CTX_Season_Pass_YPA")
+    _tdefpass=nfirst("Team_CTX_Season_Def_Pass_YPA_Allowed"); _odefpass=nfirst("Opp_CTX_Season_Def_Pass_YPA_Allowed")
+    _typp=nfirst("Team_CTX_Season_Off_YPP"); _oypp=nfirst("Opp_CTX_Season_Off_YPP")
+    _tdefypp=nfirst("Team_CTX_Season_Def_YPP_Allowed"); _odefypp=nfirst("Opp_CTX_Season_Def_YPP_Allowed")
+    _tppg=nfirst("Team_CTX_Season_Off_PPG"); _oppg=nfirst("Opp_CTX_Season_Off_PPG")
+    _tdefppg=nfirst("Team_CTX_Season_Def_PPG"); _odefppg=nfirst("Opp_CTX_Season_Def_PPG")
+    _trush_edge=_trush-_odefrush; _orush_edge=_orush-_tdefrush
+    _tpass_edge=_tpass-_odefpass; _opass_edge=_opass-_tdefpass
+    _typp_edge=_typp-_odefypp; _oypp_edge=_oypp-_tdefypp
+    _tscore_edge=_tppg-_odefppg; _oscore_edge=_oppg-_tdefppg
+    _tcomp=pd.concat([_trush_edge.ge(.75),_tpass_edge.ge(1.0),_typp_edge.ge(.50),_tscore_edge.ge(5.0)],axis=1).sum(axis=1)
+    _ocomp=pd.concat([_orush_edge.ge(.75),_opass_edge.ge(1.0),_oypp_edge.ge(.50),_oscore_edge.ge(5.0)],axis=1).sum(axis=1)
+    _match_src=_typp.notna().any() and _odefypp.notna().any(); _omatch_src=_oypp.notna().any() and _tdefypp.notna().any()
+    add("TEAM_RUSH_MATCHUP_EDGE_075PLUS","MATCHUP_DIFFERENTIAL",_tgames.ge(3)&_ogames.ge(3)&_trush_edge.ge(.75),source_ok=_trush.notna().any() and _odefrush.notna().any(),min_n=20)
+    add("TEAM_PASS_MATCHUP_EDGE_100PLUS","MATCHUP_DIFFERENTIAL",_tgames.ge(3)&_ogames.ge(3)&_tpass_edge.ge(1.0),source_ok=_tpass.notna().any() and _odefpass.notna().any(),min_n=20)
+    add("TEAM_YPP_MATCHUP_EDGE_050PLUS","MATCHUP_DIFFERENTIAL",_tgames.ge(3)&_ogames.ge(3)&_typp_edge.ge(.50),source_ok=_match_src,min_n=20)
+    add("TEAM_SCORING_MATCHUP_EDGE_5PLUS","MATCHUP_DIFFERENTIAL",_tgames.ge(3)&_ogames.ge(3)&_tscore_edge.ge(5.0),source_ok=_tppg.notna().any() and _odefppg.notna().any(),min_n=20)
+    add("TEAM_MULTI_MATCHUP_EDGE_2PLUS","MATCHUP_DIFFERENTIAL",_tgames.ge(3)&_ogames.ge(3)&_tcomp.ge(2),source_ok=_match_src,min_n=20)
+    add("TEAM_MULTI_MATCHUP_EDGE_3PLUS","MATCHUP_DIFFERENTIAL",_tgames.ge(3)&_ogames.ge(3)&_tcomp.ge(3),source_ok=_match_src,min_n=20)
+    add("OPP_RUSH_MATCHUP_EDGE_075PLUS","MATCHUP_DIFFERENTIAL",_tgames.ge(3)&_ogames.ge(3)&_orush_edge.ge(.75),source_ok=_orush.notna().any() and _tdefrush.notna().any(),min_n=20)
+    add("OPP_PASS_MATCHUP_EDGE_100PLUS","MATCHUP_DIFFERENTIAL",_tgames.ge(3)&_ogames.ge(3)&_opass_edge.ge(1.0),source_ok=_opass.notna().any() and _tdefpass.notna().any(),min_n=20)
+    add("OPP_YPP_MATCHUP_EDGE_050PLUS","MATCHUP_DIFFERENTIAL",_tgames.ge(3)&_ogames.ge(3)&_oypp_edge.ge(.50),source_ok=_omatch_src,min_n=20)
+    add("OPP_SCORING_MATCHUP_EDGE_5PLUS","MATCHUP_DIFFERENTIAL",_tgames.ge(3)&_ogames.ge(3)&_oscore_edge.ge(5.0),source_ok=_oppg.notna().any() and _tdefppg.notna().any(),min_n=20)
+    add("OPP_MULTI_MATCHUP_EDGE_2PLUS","MATCHUP_DIFFERENTIAL",_tgames.ge(3)&_ogames.ge(3)&_ocomp.ge(2),source_ok=_omatch_src,min_n=20)
+    add("OPP_MULTI_MATCHUP_EDGE_3PLUS","MATCHUP_DIFFERENTIAL",_tgames.ge(3)&_ogames.ge(3)&_ocomp.ge(3),source_ok=_omatch_src,min_n=20)
+    add("TEAM_MATCHUP_EDGE_OVER_OPP_2PLUS","MATCHUP_DIFFERENTIAL",_tgames.ge(3)&_ogames.ge(3)&(_tcomp-_ocomp).ge(2),source_ok=_match_src and _omatch_src,min_n=20)
+    add("OPP_MATCHUP_EDGE_OVER_TEAM_2PLUS","MATCHUP_DIFFERENTIAL",_tgames.ge(3)&_ogames.ge(3)&(_ocomp-_tcomp).ge(2),source_ok=_match_src and _omatch_src,min_n=20)
+    _tsack_allow=nfirst("Team_CTX_Season_Sack_Allowed_Rate"); _osack_allow=nfirst("Opp_CTX_Season_Sack_Allowed_Rate")
+    _tdef_sack=nfirst("Team_CTX_Season_Def_Sack_Rate"); _odef_sack=nfirst("Opp_CTX_Season_Def_Sack_Rate")
+    add("TEAM_PASS_PROTECTION_STRESS","MATCHUP_DIFFERENTIAL",_tgames.ge(3)&_ogames.ge(3)&_tsack_allow.ge(.07)&_odef_sack.ge(.07),source_ok=_tsack_allow.notna().any() and _odef_sack.notna().any(),min_n=20)
+    add("OPP_PASS_PROTECTION_STRESS","MATCHUP_DIFFERENTIAL",_tgames.ge(3)&_ogames.ge(3)&_osack_allow.ge(.07)&_tdef_sack.ge(.07),source_ok=_osack_allow.notna().any() and _tdef_sack.notna().any(),min_n=20)
+
+    # V2.26 generic expert-observation vocabulary. These features were added
+    # because observed expert cards exposed missing concepts, but the rules are
+    # completely source-neutral and must independently validate historically.
+    _prev_score_src=bool(prev_pf.notna().any() and prev_pa.notna().any())
+    add("OFF_SHUTOUT_LOSS","OBS_PRIOR_SCORING_EXTREME",prev_pf.eq(0)&prev_pa.gt(0),desc="off a straight-up loss while scoring zero",source_ok=_prev_score_src,min_n=15)
+    add("OFF_SCORED_7_OR_LESS","OBS_PRIOR_POINTS_FOR",prev_pf.le(7)&prev_pf.notna(),desc="scored <=7 in previous game",source_ok=prev_pf.notna().any(),min_n=20)
+    add("OFF_SCORED_35_PLUS","OBS_PRIOR_POINTS_FOR",prev_pf.ge(35),desc="scored >=35 in previous game",source_ok=prev_pf.notna().any(),min_n=20)
+    add("OFF_ALLOWED_35_PLUS","OBS_PRIOR_POINTS_ALLOWED",prev_pa.ge(35),desc="allowed >=35 in previous game",source_ok=prev_pa.notna().any(),min_n=20)
+    add("OFF_ALLOWED_42_PLUS","OBS_PRIOR_POINTS_ALLOWED",prev_pa.ge(42),desc="allowed >=42 in previous game",source_ok=prev_pa.notna().any(),min_n=20)
+    if market=="spreads":
+        add("TEAM_ATS_WINPCT_LE_250","OBS_ATS_SEASON_STATE",team_ats_pct_prior.le(.25)&team_ats_pct_prior.notna(),desc="prior-season-to-date ATS cover rate <=25%",source_ok=team_ats_pct_prior.notna().any(),min_n=20)
+        add("TEAM_ATS_WINPCT_LE_400","OBS_ATS_SEASON_STATE",team_ats_pct_prior.le(.40)&team_ats_pct_prior.notna(),desc="prior-season-to-date ATS cover rate <=40%",source_ok=team_ats_pct_prior.notna().any(),min_n=20)
+
+    # Horizon-symmetric SU / ATS sequences (oldest -> newest in the atom name).
+    def sign_series(kind,lag):
+        if kind=="SU":
+            if lag==1: return nfirst("Prev_SU_Margin","Pregame_Prev_SU_Margin","Context_Prev_SU_Margin")
+            return nfirst(f"Prev{lag}_SU_Margin")
+        if lag==1: return nfirst("Prev_ATS_Margin","Prev_ATS_Cover_Margin","Pregame_Prev_ATS_Margin","Context_Prev_ATS_Margin")
+        return nfirst(f"Prev{lag}_ATS_Margin",f"Prev{lag}_ATS_Cover_Margin")
+    for kind,fam in (("SU","SU_SEQUENCE"),("ATS","ATS_SEQUENCE")):
+        v1=sign_series(kind,1); ok1=v1.notna()
+        add(f"{kind}_SEQ1_W",fam,ok1&v1.gt(0),source_ok=bool(ok1.any()) or (for_live and any(c in g.columns for c in (["Prev_SU_Margin","Pregame_Prev_SU_Margin"] if kind=="SU" else ["Prev_ATS_Margin","Prev_ATS_Cover_Margin","Pregame_Prev_ATS_Margin"]))))
+        add(f"{kind}_SEQ1_L",fam,ok1&v1.lt(0),source_ok=bool(ok1.any()) or (for_live and any(c in g.columns for c in (["Prev_SU_Margin","Pregame_Prev_SU_Margin"] if kind=="SU" else ["Prev_ATS_Margin","Prev_ATS_Cover_Margin","Pregame_Prev_ATS_Margin"]))))
+        v2=sign_series(kind,2); ok2=ok1&v2.notna()
+        for a in "WL":
+            for b in "WL":
+                m=ok2 & (v2.gt(0) if a=="W" else v2.lt(0)) & (v1.gt(0) if b=="W" else v1.lt(0))
+                add(f"{kind}_SEQ2_{a}{b}",fam,m,source_ok=bool(v2.notna().any()))
+        v3=sign_series(kind,3); ok3=ok2&v3.notna()
+        for a in "WL":
+            for b in "WL":
+                for c in "WL":
+                    m=ok3 & (v3.gt(0) if a=="W" else v3.lt(0)) & (v2.gt(0) if b=="W" else v2.lt(0)) & (v1.gt(0) if c=="W" else v1.lt(0))
+                    add(f"{kind}_SEQ3_{a}{b}{c}",fam,m,source_ok=bool(v3.notna().any()))
+
+    # Trend direction from the same exact 1/2/3-game margins.
+    p1=nfirst("Prev_ATS_Margin","Prev_ATS_Cover_Margin","Pregame_Prev_ATS_Margin"); p2=nfirst("Prev2_ATS_Margin","Prev2_ATS_Cover_Margin"); p3=nfirst("Prev3_ATS_Margin","Prev3_ATS_Cover_Margin")
+    add("ATS_MARGIN_IMPROVING_2","ATS_TREND",p1.gt(p2)&p1.notna()&p2.notna(),source_ok=has("Prev2_ATS_Margin","Prev2_ATS_Cover_Margin"))
+    add("ATS_MARGIN_WORSENING_2","ATS_TREND",p1.lt(p2)&p1.notna()&p2.notna(),source_ok=has("Prev2_ATS_Margin","Prev2_ATS_Cover_Margin"))
+    add("ATS_MARGIN_IMPROVING_3","ATS_TREND",p1.gt(p2)&p2.gt(p3)&p3.notna(),source_ok=has("Prev3_ATS_Margin","Prev3_ATS_Cover_Margin"))
+    add("ATS_MARGIN_WORSENING_3","ATS_TREND",p1.lt(p2)&p2.lt(p3)&p3.notna(),source_ok=has("Prev3_ATS_Margin","Prev3_ATS_Cover_Margin"))
+
+    # Opponent prior state and quality.
+    opsu=nfirst("Context_Opp_Prev_SU_Margin","Opp_Pregame_Prev_SU_Margin","Opp_Prev_SU_Margin")
+    if not opsu.notna().any() and opp_prev_pf.notna().any() and opp_prev_pa.notna().any(): opsu=opp_prev_pf-opp_prev_pa
+    opats=nfirst("Context_Opp_Prev_ATS_Margin","Opp_Pregame_Prev_ATS_Margin")
+    add("OPP_OFF_SU_WIN","OPP_PRIOR_SU1",opsu.gt(0),source_ok=has("Context_Opp_Prev_SU_Margin","Opp_Pregame_Prev_SU_Margin","Opp_Prev_SU_Margin"))
+    add("OPP_OFF_SU_LOSS","OPP_PRIOR_SU1",opsu.lt(0),source_ok=has("Context_Opp_Prev_SU_Margin","Opp_Pregame_Prev_SU_Margin","Opp_Prev_SU_Margin"))
+    add("OPP_OFF_ATS_WIN","OPP_PRIOR_ATS1",opats.gt(0),source_ok=has("Context_Opp_Prev_ATS_Margin","Opp_Pregame_Prev_ATS_Margin"))
+    add("OPP_OFF_ATS_LOSS","OPP_PRIOR_ATS1",opats.lt(0),source_ok=has("Context_Opp_Prev_ATS_Margin","Opp_Pregame_Prev_ATS_Margin"))
+    _opp_prev_dog=nfirst("Opp_Prev_Is_ML_Dog")
+    _opp_prev_fav=nfirst("Opp_Prev_Is_ML_Favorite")
+    if not _opp_prev_dog.notna().any() and _opp_prev_fav.notna().any(): _opp_prev_dog=1-_opp_prev_fav
+    if not _opp_prev_dog.notna().any() and derived_opp_prev_dog.notna().any(): _opp_prev_dog=derived_opp_prev_dog
+    add("OPP_OFF_UPSET_WIN","OBS_PRIOR_UPSET_STATE",opsu.gt(0)&_opp_prev_dog.eq(1),desc="opponent won previous game straight up as an underdog",source_ok=bool(opsu.notna().any() and _opp_prev_dog.notna().any()),min_n=20)
+    if market=="totals":
+        add("BOTH_OFF_SU_LOSS","OBS_DUAL_PRIOR_RESULT",psu.lt(0)&opsu.lt(0),desc="both teams enter off straight-up losses",source_ok=bool(psu.notna().any() and opsu.notna().any()),min_n=20)
+        add("EITHER_OFF_SCORED_35_PLUS","OBS_PRIOR_POINTS_FOR",prev_pf.ge(35)|opp_prev_pf.ge(35),desc="either team scored >=35 in its prior game",source_ok=bool(prev_pf.notna().any() or opp_prev_pf.notna().any()),min_n=20)
+        add("EITHER_OFF_ALLOWED_35_PLUS","OBS_PRIOR_POINTS_ALLOWED",prev_pa.ge(35)|opp_prev_pa.ge(35),desc="either team allowed >=35 in its prior game",source_ok=bool(prev_pa.notna().any() or opp_prev_pa.notna().any()),min_n=20)
+        add("BOTH_OFF_ALLOWED_28_PLUS","OBS_PRIOR_POINTS_ALLOWED",prev_pa.ge(28)&opp_prev_pa.ge(28),desc="both teams allowed >=28 in prior game",source_ok=bool(prev_pa.notna().any() and opp_prev_pa.notna().any()),min_n=20)
+    twp=nfirst("Team_WinPct_Prior","Core_Team_WinPct_Prior","WinPct_Prior_System","HC_WinPct_Prior")
+    owp=nfirst("Opp_WinPct_Prior","Core_Opp_WinPct_Prior","Opp_WinPct_Prior_System","HC_Opp_WinPct_Prior")
+    for nm,ser,fam,ok in (("TEAM",twp,"TEAM_STATE",has("Team_WinPct_Prior","Core_Team_WinPct_Prior","WinPct_Prior_System","HC_WinPct_Prior")),("OPP",owp,"OPP_STATE",has("Opp_WinPct_Prior","Core_Opp_WinPct_Prior","Opp_WinPct_Prior_System","HC_Opp_WinPct_Prior"))):
+        add(f"{nm}_WINPCT_LE_400",fam,ser.le(.400),source_ok=ok)
+        add(f"{nm}_WINPCT_LE_500",fam,ser.le(.500),source_ok=ok)
+        if nm=="OPP": add("OPP_WINPCT_GE_500",fam,ser.ge(.500),source_ok=ok,min_n=20)
+        add(f"{nm}_WINPCT_GE_600",fam,ser.ge(.600),source_ok=ok)
+
+    # V2.23 SEASON_RECORD_STATE. Every condition is pregame. `game_no` is
+    # completed games prior, `twp` is prior win percentage, and ATS loss streak
+    # is explicitly prior. ATS_COVERLESS means every prior graded ATS result was
+    # a loss; a prior push intentionally fails this exact 0-X ATS definition.
+    if market=="spreads":
+        _prior_games=game_no
+        _record_src=has("Team_Game_Number_Prior","Game_Number_Prior","Context_Team_Games_Prior")
+        _su_src=_record_src and has("Team_WinPct_Prior","Core_Team_WinPct_Prior","WinPct_Prior_System","HC_WinPct_Prior")
+        _ats_loss=nfirst("ATS_Loss_Streak_Prior")
+        _ats_src=_record_src and has("ATS_Loss_Streak_Prior")
+        _su_winless=_prior_games.ge(1)&twp.eq(0)
+        _ats_coverless=_prior_games.ge(1)&_ats_loss.ge(_prior_games)
+        add("SU_WINLESS_PRIOR","SEASON_RECORD_STATE",_su_winless,desc="home-oriented team has zero SU wins entering game",source_ok=_su_src,min_n=20)
+        add("ATS_COVERLESS_PRIOR","SEASON_RECORD_STATE",_ats_coverless,desc="home-oriented team has zero ATS covers; every prior graded ATS game was a loss",source_ok=_ats_src,min_n=20)
+        add("SU_AND_ATS_WINLESS_PRIOR","SEASON_RECORD_STATE",_su_winless&_ats_coverless,desc="home-oriented team has zero SU wins and zero ATS covers entering game",source_ok=_su_src and _ats_src,min_n=20)
+        for _n in (2,3,4):
+            add(f"SU_WINLESS_AFTER_{_n}_PLUS","SEASON_RECORD_STATE",_su_winless&_prior_games.ge(_n),desc=f"home-oriented team SU winless after {_n}+ completed games",source_ok=_su_src,min_n=20)
+            add(f"ATS_COVERLESS_AFTER_{_n}_PLUS","SEASON_RECORD_STATE",_ats_coverless&_prior_games.ge(_n),desc=f"home-oriented team ATS coverless after {_n}+ completed games",source_ok=_ats_src,min_n=20)
+            add(f"SU_AND_ATS_WINLESS_AFTER_{_n}_PLUS","SEASON_RECORD_STATE",_su_winless&_ats_coverless&_prior_games.ge(_n),desc=f"home-oriented team SU and ATS winless after {_n}+ completed games",source_ok=_su_src and _ats_src,min_n=20)
+
+        # The Miner frame is HOME-oriented, so every state concept also needs an
+        # opponent mirror to represent a ROAD-side team (for example a winless
+        # road underdog). These are the same SEASON_RECORD_STATE family and can
+        # never stack as independent votes.
+        _opp_prior_games=nfirst("Opp_Game_Number_Prior","Context_Opp_Games_Prior")
+        _opp_record_src=has("Opp_Game_Number_Prior","Context_Opp_Games_Prior")
+        _opp_su_src=_opp_record_src and has("Opp_WinPct_Prior","Core_Opp_WinPct_Prior","Opp_WinPct_Prior_System","HC_Opp_WinPct_Prior")
+        _opp_ats_loss=nfirst("Opp_ATS_Loss_Streak_Prior")
+        _opp_ats_src=_opp_record_src and has("Opp_ATS_Loss_Streak_Prior")
+        _opp_su_winless=_opp_prior_games.ge(1)&owp.eq(0)
+        _opp_ats_coverless=_opp_prior_games.ge(1)&_opp_ats_loss.ge(_opp_prior_games)
+        add("OPP_SU_WINLESS_PRIOR","SEASON_RECORD_STATE",_opp_su_winless,desc="road-side opponent has zero SU wins entering game",source_ok=_opp_su_src,min_n=20)
+        add("OPP_ATS_COVERLESS_PRIOR","SEASON_RECORD_STATE",_opp_ats_coverless,desc="road-side opponent has zero ATS covers entering game",source_ok=_opp_ats_src,min_n=20)
+        add("OPP_SU_AND_ATS_WINLESS_PRIOR","SEASON_RECORD_STATE",_opp_su_winless&_opp_ats_coverless,desc="road-side opponent has zero SU wins and zero ATS covers entering game",source_ok=_opp_su_src and _opp_ats_src,min_n=20)
+        for _n in (2,3,4):
+            add(f"OPP_SU_WINLESS_AFTER_{_n}_PLUS","SEASON_RECORD_STATE",_opp_su_winless&_opp_prior_games.ge(_n),desc=f"road-side opponent SU winless after {_n}+ completed games",source_ok=_opp_su_src,min_n=20)
+            add(f"OPP_ATS_COVERLESS_AFTER_{_n}_PLUS","SEASON_RECORD_STATE",_opp_ats_coverless&_opp_prior_games.ge(_n),desc=f"road-side opponent ATS coverless after {_n}+ completed games",source_ok=_opp_ats_src,min_n=20)
+            add(f"OPP_SU_AND_ATS_WINLESS_AFTER_{_n}_PLUS","SEASON_RECORD_STATE",_opp_su_winless&_opp_ats_coverless&_opp_prior_games.ge(_n),desc=f"road-side opponent SU and ATS winless after {_n}+ completed games",source_ok=_opp_su_src and _opp_ats_src,min_n=20)
+        add("OPP_HAS_SU_WIN","OPP_STATE",owp.gt(0),desc="opponent has at least one prior SU win",source_ok=has("Opp_WinPct_Prior","Core_Opp_WinPct_Prior","Opp_WinPct_Prior_System","HC_Opp_WinPct_Prior"),min_n=20)
+
+    # Role-change / team-price memory.
+    prev_dog=nfirst("Prev_Is_ML_Dog")
+    prev_fav=nfirst("Prev_Is_ML_Favorite")
+    if not prev_fav.notna().any() and prev_dog.notna().any(): prev_fav=1-prev_dog
+    add("PRIOR_DOG","ROLE_CHANGE",prev_dog.eq(1),source_ok=has("Prev_Is_ML_Dog"))
+    add("PRIOR_FAVORITE","ROLE_CHANGE",prev_fav.eq(1),source_ok=has("Prev_Is_ML_Favorite","Prev_Is_ML_Dog"))
+    add("ROLE_FLIP_FAVORITE_TO_DOG","ROLE_CHANGE",prev_fav.eq(1)&sp.gt(0),source_ok=has("Prev_Is_ML_Favorite","Prev_Is_ML_Dog") and has("Consensus_Open_Spread","Opening_Spread"))
+    add("ROLE_FLIP_DOG_TO_FAVORITE","ROLE_CHANGE",prev_dog.eq(1)&sp.lt(0),source_ok=has("Prev_Is_ML_Dog") and has("Consensus_Open_Spread","Opening_Spread"))
+
+
+    # V2.24 ROLE_TRANSITION_BOUNCEBACK. This is the generic pregame state prompted
+    # by the observed high-rated bounceback dog example, not a hard-coded team/pick.
+    # Core idea: a team that was HOME FAVORITE, LOST SU, and is now a ROAD DOG.
+    # Winning-team / both-winning / +5..+7.5 variants are alternatives inside the
+    # SAME family so they can never stack as independent votes.
+    _prev_home=nfirst("Prev_Is_Home","Pregame_Prev_Is_Home","Context_Prev_Is_Home")
+    if (not _prev_home.notna().any()) and (not for_live) and has("Is_Home") and any(c in g.columns for c in ("Team_Norm","Team")):
+        try:
+            _team=tfirst("Team_Norm","Team")
+            _season=nfirst("Season")
+            _date=pd.to_datetime(g.get("Game_Date",g.get("Game_Start",pd.Series(pd.NaT,index=g.index))),errors="coerce",utc=True)
+            _tmp=pd.DataFrame({"idx":np.arange(len(g)),"team":_team,"season":_season,"date":_date,"home":pd.to_numeric(g.get("Is_Home"),errors="coerce")})
+            _tmp=_tmp.sort_values(["team","season","date","idx"],kind="stable")
+            _tmp["prev_home"]=_tmp.groupby(["team","season"],sort=False,dropna=False)["home"].shift(1)
+            _ph=np.full(len(g),np.nan,float); _ph[_tmp["idx"].to_numpy(int)]=pd.to_numeric(_tmp["prev_home"],errors="coerce").to_numpy(float)
+            _prev_home=pd.Series(_ph,index=g.index,dtype=float)
+        except Exception:
+            pass
+    _opp_prev_home=nfirst("Opp_Prev_Is_Home","Opp_Pregame_Prev_Is_Home","Context_Opp_Prev_Is_Home")
+    if (not _opp_prev_home.notna().any()) and (not for_live) and _prev_home.notna().any() and any(c in g.columns for c in ("Opponent_Norm","Opponent")):
+        try:
+            _team=tfirst("Team_Norm","Team"); _opp=tfirst("Opponent_Norm","Opponent"); _season=nfirst("Season")
+            _date=pd.to_datetime(g.get("Game_Date",g.get("Game_Start",pd.Series(pd.NaT,index=g.index))),errors="coerce",utc=True)
+            _lookup={}
+            for _i in range(len(g)):
+                _k=(str(_season.iloc[_i]),str(_date.iloc[_i]),str(_team.iloc[_i]))
+                _v=_prev_home.iloc[_i]
+                if pd.notna(_v): _lookup[_k]=float(_v)
+            _ov=[]
+            for _i in range(len(g)):
+                _ov.append(_lookup.get((str(_season.iloc[_i]),str(_date.iloc[_i]),str(_opp.iloc[_i])),np.nan))
+            _opp_prev_home=pd.Series(_ov,index=g.index,dtype=float)
+        except Exception:
+            pass
+    _opp_prev_fav=nfirst("Opp_Prev_Is_ML_Favorite")
+    _opp_prev_dog=nfirst("Opp_Prev_Is_ML_Dog")
+    if not _opp_prev_fav.notna().any() and _opp_prev_dog.notna().any(): _opp_prev_fav=1-_opp_prev_dog
+    _team_bounce=(is_home.eq(0)&sp.gt(0)&_prev_home.eq(1)&prev_fav.eq(1)&psu.lt(0))
+    # On a home-oriented row, the opponent is the road dog iff the home spread is negative.
+    _opp_bounce=(is_home.eq(1)&sp.lt(0)&_opp_prev_home.eq(1)&_opp_prev_fav.eq(1)&opsu.lt(0))
+    _bh_src=bool((_prev_home.notna().any() or for_live) and has("Prev_Is_ML_Favorite","Prev_Is_ML_Dog") and has("Pregame_Prev_SU_Margin","Prev_SU_Margin","Context_Prev_SU_Margin"))
+    _obh_src=bool((_opp_prev_home.notna().any() or for_live) and has("Opp_Prev_Is_ML_Favorite","Opp_Prev_Is_ML_Dog") and has("Context_Opp_Prev_SU_Margin","Opp_Pregame_Prev_SU_Margin","Opp_Prev_SU_Margin"))
+    add("BOUNCEBACK_HOME_FAV_UPSET_TO_ROAD_DOG","ROLE_TRANSITION_BOUNCEBACK",_team_bounce,desc="road dog after SU upset loss as home favorite",source_ok=_bh_src,min_n=20)
+    add("BOUNCEBACK_WINNING_TEAM","ROLE_TRANSITION_BOUNCEBACK",_team_bounce&twp.ge(.500),desc="winning team road dog after SU upset loss as home favorite",source_ok=_bh_src,min_n=20)
+    add("BOUNCEBACK_BOTH_WINNING_TEAMS","ROLE_TRANSITION_BOUNCEBACK",_team_bounce&twp.ge(.500)&owp.ge(.500),desc="winning road dog vs winning opponent after home-favorite upset loss",source_ok=_bh_src,min_n=20)
+    add("BOUNCEBACK_WINNING_TEAM_DOG_5_TO_7P5","ROLE_TRANSITION_BOUNCEBACK",_team_bounce&twp.ge(.500)&sp.between(5.0,7.5),desc="winning bounceback road dog from +5 through +7.5",source_ok=_bh_src,min_n=15)
+    add("OPP_BOUNCEBACK_HOME_FAV_UPSET_TO_ROAD_DOG","ROLE_TRANSITION_BOUNCEBACK",_opp_bounce,desc="opponent is road dog after SU upset loss as home favorite",source_ok=_obh_src,min_n=20)
+    add("OPP_BOUNCEBACK_WINNING_TEAM","ROLE_TRANSITION_BOUNCEBACK",_opp_bounce&owp.ge(.500),desc="opponent is winning road dog after home-favorite upset loss",source_ok=_obh_src,min_n=20)
+    add("OPP_BOUNCEBACK_BOTH_WINNING_TEAMS","ROLE_TRANSITION_BOUNCEBACK",_opp_bounce&owp.ge(.500)&twp.ge(.500),desc="opponent winning road dog vs winning team after home-favorite upset loss",source_ok=_obh_src,min_n=20)
+    add("OPP_BOUNCEBACK_WINNING_TEAM_DOG_5_TO_7P5","ROLE_TRANSITION_BOUNCEBACK",_opp_bounce&owp.ge(.500)&(-sp).between(5.0,7.5),desc="opponent winning bounceback road dog from +5 through +7.5",source_ok=_obh_src,min_n=15)
+    for c,name in (("Pathi_FB_Usually_Dog_Now_Favorite","ROLE_FLIP_DOG_TO_FAV_HISTORY"),("Pathi_FB_Usually_Favorite_Now_Dog","ROLE_FLIP_FAV_TO_DOG_HISTORY")):
+        add(name,"ROLE_HISTORY",nfirst(c).eq(1),source_ok=has(c))
+    role_shift=nfirst("Role_Price_Shift")
+    add("ROLE_PRICE_SHIFT_POS","ROLE_HISTORY",role_shift.ge(2),source_ok=has("Role_Price_Shift"))
+    add("ROLE_PRICE_SHIFT_NEG","ROLE_HISTORY",role_shift.le(-2),source_ok=has("Role_Price_Shift"))
+    price_z=nfirst("ML_Price_ZScore_vs_TeamHistory")
+    add("ML_PRICE_Z_1P5_HIGH","ROLE_HISTORY",price_z.ge(1.5),source_ok=has("ML_Price_ZScore_vs_TeamHistory"))
+    add("ML_PRICE_Z_1P5_LOW","ROLE_HISTORY",price_z.le(-1.5),source_ok=has("ML_Price_ZScore_vs_TeamHistory"))
+
+    # Market path / sharp-soft / key crossing.
+    for mins in (30,60,120):
+        c=f"Line_Move_{mins}m"; mv=nfirst(c)
+        add(f"LINE_MOVE_{mins}M_POS","MARKET_PATH",mv.ge(.5),source_ok=has(c))
+        add(f"LINE_MOVE_{mins}M_NEG","MARKET_PATH",mv.le(-.5),source_ok=has(c))
+    mfo=nfirst("Line_Move_From_Open")
+    add("LINE_FROM_OPEN_2_PLUS","MARKET_PATH",mfo.ge(2),source_ok=has("Line_Move_From_Open"))
+    add("LINE_FROM_OPEN_2_MINUS","MARKET_PATH",mfo.le(-2),source_ok=has("Line_Move_From_Open"))
+    revs=nfirst("Direction_Changes_Count")
+    add("MARKET_REVERSAL_2_PLUS","MARKET_PATH",revs.ge(2),source_ok=has("Direction_Changes_Count"))
+    sm=nfirst("Sharp_Book_Move_60m")
+    add("SHARP_MOVE_60_POS","SHARP_SOFT",sm.ge(.5),source_ok=has("Sharp_Book_Move_60m"))
+    add("SHARP_MOVE_60_NEG","SHARP_SOFT",sm.le(-.5),source_ok=has("Sharp_Book_Move_60m"))
+    div=nfirst("Sharp_Soft_Divergence")
+    add("SHARP_SOFT_DIV_POS","SHARP_SOFT",div.ge(.5),source_ok=has("Sharp_Soft_Divergence"))
+    add("SHARP_SOFT_DIV_NEG","SHARP_SOFT",div.le(-.5),source_ok=has("Sharp_Soft_Divergence"))
+    cons=nfirst("Sharp_Consensus_Direction")
+    add("SHARP_CONSENSUS_POS","SHARP_SOFT",cons.ge(.5),source_ok=has("Sharp_Consensus_Direction"))
+    add("SHARP_CONSENSUS_NEG","SHARP_SOFT",cons.le(-.5),source_ok=has("Sharp_Consensus_Direction"))
+    for key in (3,7,10,14):
+        c=f"Crossed_Key_{key}_Last60m"; add(f"KEY_{key}_CROSSED_60M","KEY_NUMBER",nfirst(c).eq(1),source_ok=has(c),min_n=20)
+    for c,name in (("Key_Cross_Confirmed_By_Sharp_Books","KEY_CROSS_SHARP_CONFIRMED"),("Key_Cross_Reversed","KEY_CROSS_REVERSED"),("Key_Cross_Persistence","KEY_CROSS_PERSISTENT")):
+        add(name,"KEY_NUMBER",nfirst(c).ge(1),source_ok=has(c),min_n=20)
+
+    # V2.5 Expert/Model Atom Bridge. These are hypotheses for the existing Miner,
+    # not a new model. Pathi/Big Al flags are deterministic pregame rules. CORE
+    # and specialist states are season-forward OOF fields published by the protected
+    # CORE challenger and are research-only until a like-for-like live bridge exists.
+    _mkt=str(market or "").lower().strip()
+    if _mkt in {"", "spreads"}:
+        pathi_cols=[
+            "Pathi_FB_Dog_Hook_Above_3","Pathi_FB_Dog_Hook_Above_7","Pathi_FB_Dog_Hook_Above_10",
+            "Pathi_FB_Dog_10_Plus","Pathi_FB_Dog_0_to_3","Pathi_FB_Dog_3_to_3_5","Pathi_FB_Dog_3_5_to_6_5",
+            "Pathi_FB_Dog_On_7","Pathi_FB_Dog_Above_7","Pathi_FB_Dog_Below_Key_3","Pathi_FB_Dog_Below_Key_7",
+            "Pathi_FB_Favorite_Below_Key_3","Pathi_FB_Favorite_Below_Key_7","Pathi_FB_Favorite_Below_Key_10",
+            "Pathi_FB_Favorite_Laying_Hook_3","Pathi_FB_Favorite_Laying_Hook_7",
+            "Pathi_FB_Dog_TotalSpread_Gap_LE10","Pathi_FB_Dog_Moved_Below_Key_3","Pathi_FB_Dog_Moved_Above_Key_3",
+            "Pathi_FB_Dog_Moved_Below_Key_7","Pathi_FB_Dog_Moved_Above_Key_7","Pathi_FB_Dog_Moved_Below_Key_10",
+            "Pathi_FB_Dog_Moved_Above_Key_10","Pathi_FB_Crossed_Key_Toward_Team","Pathi_FB_Crossed_Key_Away_From_Team",
+            "Pathi_FB_Usually_Dog_Now_Favorite","Pathi_FB_Usually_Favorite_Now_Dog",
+        ]
+        # Feed base Big Al hypotheses, not hand-tightened children. The Miner can
+        # add ROAD/conference/spread/timing atoms itself and lineage can then judge
+        # whether the child genuinely improves the published parent.
+        bigal_cols=[
+            "BigAl_CF1_Week2Home42Win","BigAl_CF2_LateSeasonRevengeDog",
+            "BigAl_CF3_Fade19PlusFavoriteUpsetLoss",
+        ]
+        p_masks=[]; b_masks=[]
+        _pathi_candidates=list(pathi_cols)+[c+"__ROAD_SIDE" for c in pathi_cols if has(c+"__ROAD_SIDE")]
+        _bigal_candidates=list(bigal_cols)+[c+"__ROAD_SIDE" for c in bigal_cols if has(c+"__ROAD_SIDE")]
+        for c in _pathi_candidates:
+            if has(c):
+                mm=pd.to_numeric(nfirst(c),errors="coerce").fillna(0).eq(1).astype(bool); p_masks.append(mm)
+                add("EXPERT_"+re.sub(r"[^A-Z0-9]+","_",c.upper())[:58],"EXPERT_PATHI",mm,desc=f"Pathi atom: {c}",min_n=20,source_ok=True)
+        for c in _bigal_candidates:
+            if has(c):
+                mm=pd.to_numeric(nfirst(c),errors="coerce").fillna(0).eq(1).astype(bool); b_masks.append(mm)
+                add("EXPERT_"+re.sub(r"[^A-Z0-9]+","_",c.upper())[:58],"EXPERT_BIGAL",mm,desc=f"Big Al atom: {c}",min_n=10,source_ok=True)
+        if p_masks:
+            psum=sum(x.fillna(False).astype(bool).astype("int8") for x in p_masks)
+            add("EXPERT_PATHI_ANY","EXPERT_PATHI",psum.ge(1),desc="Any directional Pathi atom",min_n=20,source_ok=True)
+            add("EXPERT_PATHI_MULTI_2PLUS","EXPERT_PATHI",psum.ge(2),desc="Two or more directional Pathi atoms",min_n=20,source_ok=True)
+        if b_masks:
+            bsum=sum(x.fillna(False).astype(bool).astype("int8") for x in b_masks)
+            add("EXPERT_BIGAL_ANY","EXPERT_BIGAL",bsum.ge(1),desc="Any Big Al NCAAF atom",min_n=10,source_ok=True)
+
+        # Market-journey context is distinct from a directional Pathi recommendation.
+        for c,nm in (("Pathi_FB_Moved_Through_Key","KEY_JOURNEY_THROUGH"),("Pathi_FB_Moved_Onto_Key","KEY_JOURNEY_ONTO"),("Pathi_FB_Moved_Off_Key","KEY_JOURNEY_OFF")):
+            add(nm,"MARKET_KEY_JOURNEY",nfirst(c).eq(1),source_ok=has(c),min_n=20)
+        kval=nfirst("Pathi_FB_Key_Value_Change")
+        add("KEY_VALUE_IMPROVED","MARKET_KEY_VALUE",kval.gt(0),source_ok=has("Pathi_FB_Key_Value_Change"),min_n=20)
+        add("KEY_VALUE_WORSENED","MARKET_KEY_VALUE",kval.lt(0),source_ok=has("Pathi_FB_Key_Value_Change"),min_n=20)
+
+        core=nfirst("_V29_CORE_INCUMBENT_EDGE_POINTS")
+        if has("_V29_CORE_INCUMBENT_EDGE_POINTS"):
+            add("CORE_OOF_EDGE_TEAM_2PLUS","RESEARCH_CORE_STATE",core.ge(2),desc="Incumbent CORE OOF edge >= +2",min_n=30)
+            add("CORE_OOF_EDGE_TEAM_4PLUS","RESEARCH_CORE_STATE",core.ge(4),desc="Incumbent CORE OOF edge >= +4",min_n=30)
+            add("CORE_OOF_EDGE_OPP_2PLUS","RESEARCH_CORE_STATE",core.le(-2),desc="Incumbent CORE OOF edge <= -2",min_n=30)
+            add("CORE_OOF_EDGE_ABS_4PLUS","RESEARCH_CORE_STATE",core.abs().ge(4),desc="Incumbent CORE OOF absolute edge >= 4",min_n=30)
+
+        # External fixed-weight Prediction Tracker metamodel. These states are
+        # independent external intelligence. A derived Miner mechanism remains
+        # zero-authority until it independently clears the same frozen system gate
+        # as every other mechanism; source identity alone neither grants nor blocks it.
+        meta_edge=nfirst("_V210_PT_META_EDGE_POINTS")
+        if has("_V210_PT_META_EDGE_POINTS"):
+            add("META_PT_EDGE_TEAM_2PLUS","EXTERNAL_RATINGS_FAMILY",meta_edge.ge(2),desc="Prediction Tracker five-system metamodel edge >= +2",min_n=30)
+            add("META_PT_EDGE_TEAM_3PLUS","EXTERNAL_RATINGS_FAMILY",meta_edge.ge(3),desc="Prediction Tracker five-system metamodel edge >= +3",min_n=30)
+            add("META_PT_EDGE_OPP_2PLUS","EXTERNAL_RATINGS_FAMILY",meta_edge.le(-2),desc="Prediction Tracker five-system metamodel edge <= -2",min_n=30)
+            add("META_PT_EDGE_OPP_3PLUS","EXTERNAL_RATINGS_FAMILY",meta_edge.le(-3),desc="Prediction Tracker five-system metamodel edge <= -3",min_n=30)
+            add("META_PT_EDGE_ABS_4PLUS","EXTERNAL_RATINGS_FAMILY",meta_edge.abs().ge(4),desc="Prediction Tracker metamodel absolute edge >= 4",min_n=30)
+            if has("_V29_CORE_INCUMBENT_EDGE_POINTS"):
+                good=meta_edge.notna()&core.notna()
+                add("META_PT_CORE_STRONG_AGREE","EXTERNAL_RATINGS_FAMILY",good&(meta_edge.abs().ge(2))&(core.abs().ge(2))&(np.sign(meta_edge)==np.sign(core)),desc="External metamodel and CORE both >=2 points same direction",min_n=30)
+                add("META_PT_CORE_STRONG_CONFLICT","EXTERNAL_RATINGS_FAMILY",good&(meta_edge.abs().ge(2))&(core.abs().ge(2))&(np.sign(meta_edge)!=np.sign(core)),desc="External metamodel and CORE both >=2 points opposite direction",min_n=30)
+                add("META_PT_CORE_GAP_4PLUS","EXTERNAL_RATINGS_FAMILY",good&(meta_edge-core).abs().ge(4),desc="External metamodel differs from CORE edge by >=4 points",min_n=30)
+
+        # Preserve the five component ratings as diagnostics/research atoms instead
+        # of reducing the external family to one weighted average.  They remain one
+        # correlated EXTERNAL family for authority purposes; five agreements are not
+        # five independent Bet Authority votes.
+        for _k in PT_PUBLISHED_WEIGHTS:
+            _ec=f"_V212_PT_{_k}_EDGE_POINTS"
+            if has(_ec):
+                _ee=nfirst(_ec); _slug=re.sub(r"[^A-Z0-9]+","_",_k.upper())
+                add(f"META_PT_{_slug}_TEAM_2PLUS","EXTERNAL_RATINGS_FAMILY",_ee.ge(2),desc=f"{_k} external edge >= +2",min_n=30)
+                add(f"META_PT_{_slug}_OPP_2PLUS","EXTERNAL_RATINGS_FAMILY",_ee.le(-2),desc=f"{_k} external edge <= -2",min_n=30)
+                if has("_V29_CORE_INCUMBENT_EDGE_POINTS"):
+                    _good=_ee.notna()&core.notna()&(_ee.abs().ge(2))&(core.abs().ge(2))
+                    add(f"META_PT_{_slug}_CORE_AGREE", "EXTERNAL_RATINGS_FAMILY", _good&(np.sign(_ee)==np.sign(core)), desc=f"{_k} and CORE strong agreement", min_n=30)
+                    add(f"META_PT_{_slug}_CORE_CONFLICT", "EXTERNAL_RATINGS_FAMILY", _good&(np.sign(_ee)!=np.sign(core)), desc=f"{_k} and CORE strong conflict", min_n=30)
+        _ta=nfirst("_V212_PT_COMPONENT_TEAM_AGREE_COUNT"); _oa=nfirst("_V212_PT_COMPONENT_OPP_AGREE_COUNT"); _ds=nfirst("_V212_PT_COMPONENT_STD")
+        _avail=nfirst("_V217_PT_COMPONENT_AVAILABLE_COUNT") if has("_V217_PT_COMPONENT_AVAILABLE_COUNT") else nfirst("_V210_PT_META_SYSTEM_COUNT")
+        _all5=_avail.eq(5)
+        if has("_V212_PT_COMPONENT_TEAM_AGREE_COUNT"):
+            add("META_PT_COMPONENTS_5_OF_5_TEAM","EXTERNAL_RATINGS_FAMILY",_all5&_ta.ge(5),desc="All five available external systems favor team vs market",min_n=30)
+            add("META_PT_COMPONENTS_4PLUS_TEAM","EXTERNAL_RATINGS_FAMILY",_all5&_ta.ge(4),desc="At least four of five external systems favor team vs market; full five-system coverage required",min_n=30)
+        if has("_V212_PT_COMPONENT_OPP_AGREE_COUNT"):
+            add("META_PT_COMPONENTS_5_OF_5_OPP","EXTERNAL_RATINGS_FAMILY",_all5&_oa.ge(5),desc="All five available external systems favor opponent vs market",min_n=30)
+            add("META_PT_COMPONENTS_4PLUS_OPP","EXTERNAL_RATINGS_FAMILY",_all5&_oa.ge(4),desc="At least four of five external systems favor opponent vs market; full five-system coverage required",min_n=30)
+        if has("_V212_PT_COMPONENT_STD"):
+            add("META_PT_LOW_DISPERSION_LE3","EXTERNAL_RATINGS_FAMILY",_all5&_ds.le(3)&_ds.notna(),desc="Five-system margin dispersion <=3 points; full five-system coverage required",min_n=30)
+            add("META_PT_HIGH_DISPERSION_GE6","EXTERNAL_RATINGS_FAMILY",_all5&_ds.ge(6),desc="Five-system margin dispersion >=6 points; full five-system coverage required",min_n=30)
+
+        # V2.18: full Prediction Tracker index universe. Every exact source-native
+        # predictor gets a directional edge atom, while all indices remain ONE
+        # correlated external family. The Miner can therefore combine one external
+        # signal with Pathi/Big Al/CORE/specialists, but cannot stack many correlated
+        # rating systems as if they were independent authority votes.
+        _ptidx_cols=sorted([
+            c for c in g.columns
+            if str(c).startswith("_V218_PTIDX_") and str(c).endswith("_EDGE_POINTS")
+            and str(c) not in {
+                "_V218_PTIDX_MEAN_EDGE_POINTS",
+                "_V218_PTIDX_MEDIAN_EDGE_POINTS",
+                "_V218_PTIDX_CLUSTER_MEDIAN_EDGE_POINTS",
+            }
+        ])
+        for _c in _ptidx_cols:
+            _ee=nfirst(_c)
+            _slug=str(_c)[len("_V218_PTIDX_"):-len("_EDGE_POINTS")]
+            add(f"PTIDX_{_slug}_TEAM_2PLUS","EXTERNAL_RATINGS_FAMILY",_ee.ge(2),
+                desc=f"Prediction Tracker {_slug} edge >= +2",min_n=30)
+            add(f"PTIDX_{_slug}_OPP_2PLUS","EXTERNAL_RATINGS_FAMILY",_ee.le(-2),
+                desc=f"Prediction Tracker {_slug} edge <= -2",min_n=30)
+
+        _idx_n=nfirst("_V218_PTIDX_AVAILABLE_COUNT")
+        _idx_med=nfirst("_V218_PTIDX_MEDIAN_EDGE_POINTS")
+        _idx_mean=nfirst("_V218_PTIDX_MEAN_EDGE_POINTS")
+        _idx_tf=nfirst("_V218_PTIDX_TEAM_AGREE_FRAC")
+        _idx_of=nfirst("_V218_PTIDX_OPP_AGREE_FRAC")
+        _idx_stf=nfirst("_V218_PTIDX_STRONG_TEAM_FRAC")
+        _idx_sof=nfirst("_V218_PTIDX_STRONG_OPP_FRAC")
+        _idx_std=nfirst("_V218_PTIDX_STD")
+        _idx_iqr=nfirst("_V218_PTIDX_IQR")
+        _cl_n=nfirst("_V218_PTIDX_CLUSTER_COUNT")
+        _cl_med=nfirst("_V218_PTIDX_CLUSTER_MEDIAN_EDGE_POINTS")
+        _cl_tf=nfirst("_V218_PTIDX_CLUSTER_TEAM_AGREE_FRAC")
+        _cl_of=nfirst("_V218_PTIDX_CLUSTER_OPP_AGREE_FRAC")
+        _enough=_idx_n.ge(8)
+        _cl_enough=_cl_n.ge(8)
+
+        if has("_V218_PTIDX_MEDIAN_EDGE_POINTS"):
+            add("PT_ALL_MEDIAN_EDGE_TEAM_2PLUS","EXTERNAL_RATINGS_FAMILY",_enough&_idx_med.ge(2),desc="All-index median edge >= +2 with >=8 available systems",min_n=30)
+            add("PT_ALL_MEDIAN_EDGE_TEAM_3PLUS","EXTERNAL_RATINGS_FAMILY",_enough&_idx_med.ge(3),desc="All-index median edge >= +3 with >=8 available systems",min_n=30)
+            add("PT_ALL_MEDIAN_EDGE_OPP_2PLUS","EXTERNAL_RATINGS_FAMILY",_enough&_idx_med.le(-2),desc="All-index median edge <= -2 with >=8 available systems",min_n=30)
+            add("PT_ALL_MEDIAN_EDGE_OPP_3PLUS","EXTERNAL_RATINGS_FAMILY",_enough&_idx_med.le(-3),desc="All-index median edge <= -3 with >=8 available systems",min_n=30)
+        if has("_V218_PTIDX_MEAN_EDGE_POINTS"):
+            add("PT_ALL_MEAN_EDGE_TEAM_2PLUS","EXTERNAL_RATINGS_FAMILY",_enough&_idx_mean.ge(2),desc="All-index mean edge >= +2 with >=8 available systems",min_n=30)
+            add("PT_ALL_MEAN_EDGE_OPP_2PLUS","EXTERNAL_RATINGS_FAMILY",_enough&_idx_mean.le(-2),desc="All-index mean edge <= -2 with >=8 available systems",min_n=30)
+        if has("_V218_PTIDX_TEAM_AGREE_FRAC"):
+            for _pct,_cut in ((65,.65),(75,.75),(85,.85)):
+                add(f"PT_ALL_CONSENSUS_TEAM_{_pct}","EXTERNAL_RATINGS_FAMILY",_enough&_idx_tf.ge(_cut),desc=f">={_pct}% of available external indices favor team vs market",min_n=30)
+        if has("_V218_PTIDX_OPP_AGREE_FRAC"):
+            for _pct,_cut in ((65,.65),(75,.75),(85,.85)):
+                add(f"PT_ALL_CONSENSUS_OPP_{_pct}","EXTERNAL_RATINGS_FAMILY",_enough&_idx_of.ge(_cut),desc=f">={_pct}% of available external indices favor opponent vs market",min_n=30)
+        if has("_V218_PTIDX_STRONG_TEAM_FRAC"):
+            add("PT_ALL_STRONG_EDGE_TEAM_65","EXTERNAL_RATINGS_FAMILY",_enough&_idx_stf.ge(.65),desc=">=65% of available external indices have team edge >=2",min_n=30)
+        if has("_V218_PTIDX_STRONG_OPP_FRAC"):
+            add("PT_ALL_STRONG_EDGE_OPP_65","EXTERNAL_RATINGS_FAMILY",_enough&_idx_sof.ge(.65),desc=">=65% of available external indices have opponent edge >=2",min_n=30)
+        if has("_V218_PTIDX_STD"):
+            add("PT_ALL_LOW_DISPERSION_LE3","EXTERNAL_RATINGS_FAMILY",_enough&_idx_std.le(3)&_idx_std.notna(),desc="All-index prediction dispersion <=3 points",min_n=30)
+            add("PT_ALL_HIGH_DISPERSION_GE6","EXTERNAL_RATINGS_FAMILY",_enough&_idx_std.ge(6),desc="All-index prediction dispersion >=6 points",min_n=30)
+        if has("_V218_PTIDX_IQR"):
+            add("PT_ALL_IQR_LE4","EXTERNAL_RATINGS_FAMILY",_enough&_idx_iqr.le(4)&_idx_iqr.notna(),desc="All-index interquartile range <=4 points",min_n=30)
+            add("PT_ALL_IQR_GE8","EXTERNAL_RATINGS_FAMILY",_enough&_idx_iqr.ge(8),desc="All-index interquartile range >=8 points",min_n=30)
+
+        # Source-cluster balanced consensus: Sagarin/Pi/regression/Payne variants
+        # receive one cluster vote each, avoiding accidental over-weighting.
+        if has("_V218_PTIDX_CLUSTER_MEDIAN_EDGE_POINTS"):
+            add("PT_CLUSTER_MEDIAN_TEAM_2PLUS","EXTERNAL_RATINGS_FAMILY",_cl_enough&_cl_med.ge(2),desc="Source-cluster balanced median edge >= +2",min_n=30)
+            add("PT_CLUSTER_MEDIAN_OPP_2PLUS","EXTERNAL_RATINGS_FAMILY",_cl_enough&_cl_med.le(-2),desc="Source-cluster balanced median edge <= -2",min_n=30)
+        if has("_V218_PTIDX_CLUSTER_TEAM_AGREE_FRAC"):
+            add("PT_CLUSTER_CONSENSUS_TEAM_70","EXTERNAL_RATINGS_FAMILY",_cl_enough&_cl_tf.ge(.70),desc=">=70% of external source clusters favor team",min_n=30)
+        if has("_V218_PTIDX_CLUSTER_OPP_AGREE_FRAC"):
+            add("PT_CLUSTER_CONSENSUS_OPP_70","EXTERNAL_RATINGS_FAMILY",_cl_enough&_cl_of.ge(.70),desc=">=70% of external source clusters favor opponent",min_n=30)
+
+        # V2.18.2: broad consensus with every frozen META constituent source
+        # removed. Prefer these when asking whether "the rest of Prediction
+        # Tracker" independently agrees with the fixed five-system META.
+        _exn=nfirst("_V2182_PT_EXMETA_AVAILABLE_COUNT")
+        _exmed=nfirst("_V2182_PT_EXMETA_MEDIAN_EDGE_POINTS")
+        _exmean=nfirst("_V2182_PT_EXMETA_MEAN_EDGE_POINTS")
+        _extf=nfirst("_V2182_PT_EXMETA_TEAM_AGREE_FRAC")
+        _exof=nfirst("_V2182_PT_EXMETA_OPP_AGREE_FRAC")
+        _exstf=nfirst("_V2182_PT_EXMETA_STRONG_TEAM_FRAC")
+        _exsof=nfirst("_V2182_PT_EXMETA_STRONG_OPP_FRAC")
+        _exstd=nfirst("_V2182_PT_EXMETA_STD")
+        _exiqr=nfirst("_V2182_PT_EXMETA_IQR")
+        _excln=nfirst("_V2182_PT_EXMETA_CLUSTER_COUNT")
+        _exclmed=nfirst("_V2182_PT_EXMETA_CLUSTER_MEDIAN_EDGE_POINTS")
+        _excltf=nfirst("_V2182_PT_EXMETA_CLUSTER_TEAM_AGREE_FRAC")
+        _exclof=nfirst("_V2182_PT_EXMETA_CLUSTER_OPP_AGREE_FRAC")
+        _ex_enough=_exn.ge(8)
+        _excl_enough=_excln.ge(8)
+
+        if has("_V2182_PT_EXMETA_MEDIAN_EDGE_POINTS"):
+            add("PT_EXMETA_MEDIAN_EDGE_TEAM_2PLUS","EXTERNAL_RATINGS_FAMILY",_ex_enough&_exmed.ge(2),desc="META-source-out median external edge >= +2",min_n=30)
+            add("PT_EXMETA_MEDIAN_EDGE_OPP_2PLUS","EXTERNAL_RATINGS_FAMILY",_ex_enough&_exmed.le(-2),desc="META-source-out median external edge <= -2",min_n=30)
+        if has("_V2182_PT_EXMETA_MEAN_EDGE_POINTS"):
+            add("PT_EXMETA_MEAN_EDGE_TEAM_2PLUS","EXTERNAL_RATINGS_FAMILY",_ex_enough&_exmean.ge(2),desc="META-source-out mean external edge >= +2",min_n=30)
+            add("PT_EXMETA_MEAN_EDGE_OPP_2PLUS","EXTERNAL_RATINGS_FAMILY",_ex_enough&_exmean.le(-2),desc="META-source-out mean external edge <= -2",min_n=30)
+        if has("_V2182_PT_EXMETA_TEAM_AGREE_FRAC"):
+            for _pct,_cut in ((65,.65),(75,.75),(85,.85)):
+                add(f"PT_EXMETA_CONSENSUS_TEAM_{_pct}","EXTERNAL_RATINGS_FAMILY",_ex_enough&_extf.ge(_cut),desc=f">={_pct}% of META-source-out indices favor team",min_n=30)
+        if has("_V2182_PT_EXMETA_OPP_AGREE_FRAC"):
+            for _pct,_cut in ((65,.65),(75,.75),(85,.85)):
+                add(f"PT_EXMETA_CONSENSUS_OPP_{_pct}","EXTERNAL_RATINGS_FAMILY",_ex_enough&_exof.ge(_cut),desc=f">={_pct}% of META-source-out indices favor opponent",min_n=30)
+        if has("_V2182_PT_EXMETA_STRONG_TEAM_FRAC"):
+            add("PT_EXMETA_STRONG_EDGE_TEAM_65","EXTERNAL_RATINGS_FAMILY",_ex_enough&_exstf.ge(.65),desc=">=65% of META-source-out indices have team edge >=2",min_n=30)
+        if has("_V2182_PT_EXMETA_STRONG_OPP_FRAC"):
+            add("PT_EXMETA_STRONG_EDGE_OPP_65","EXTERNAL_RATINGS_FAMILY",_ex_enough&_exsof.ge(.65),desc=">=65% of META-source-out indices have opponent edge >=2",min_n=30)
+        if has("_V2182_PT_EXMETA_STD"):
+            add("PT_EXMETA_LOW_DISPERSION_LE3","EXTERNAL_RATINGS_FAMILY",_ex_enough&_exstd.le(3)&_exstd.notna(),desc="META-source-out prediction dispersion <=3",min_n=30)
+            add("PT_EXMETA_HIGH_DISPERSION_GE6","EXTERNAL_RATINGS_FAMILY",_ex_enough&_exstd.ge(6),desc="META-source-out prediction dispersion >=6",min_n=30)
+        if has("_V2182_PT_EXMETA_IQR"):
+            add("PT_EXMETA_IQR_LE4","EXTERNAL_RATINGS_FAMILY",_ex_enough&_exiqr.le(4)&_exiqr.notna(),desc="META-source-out prediction IQR <=4",min_n=30)
+        if has("_V2182_PT_EXMETA_CLUSTER_MEDIAN_EDGE_POINTS"):
+            add("PT_EXMETA_CLUSTER_MEDIAN_TEAM_2PLUS","EXTERNAL_RATINGS_FAMILY",_excl_enough&_exclmed.ge(2),desc="META-source-out cluster-balanced median edge >= +2",min_n=30)
+            add("PT_EXMETA_CLUSTER_MEDIAN_OPP_2PLUS","EXTERNAL_RATINGS_FAMILY",_excl_enough&_exclmed.le(-2),desc="META-source-out cluster-balanced median edge <= -2",min_n=30)
+        if has("_V2182_PT_EXMETA_CLUSTER_TEAM_AGREE_FRAC"):
+            add("PT_EXMETA_CLUSTER_CONSENSUS_TEAM_70","EXTERNAL_RATINGS_FAMILY",_excl_enough&_excltf.ge(.70),desc=">=70% of META-source-out external clusters favor team",min_n=30)
+        if has("_V2182_PT_EXMETA_CLUSTER_OPP_AGREE_FRAC"):
+            add("PT_EXMETA_CLUSTER_CONSENSUS_OPP_70","EXTERNAL_RATINGS_FAMILY",_excl_enough&_exclof.ge(.70),desc=">=70% of META-source-out external clusters favor opponent",min_n=30)
+
+        # Prediction Tracker's own aggregate lineavg/linemedian are retained as
+        # separate diagnostics but still part of the same correlated family.
+        _ptavg=nfirst("_V218_PT_TRACKER_AVG_EDGE_POINTS")
+        _ptmed=nfirst("_V218_PT_TRACKER_MEDIAN_EDGE_POINTS")
+        if has("_V218_PT_TRACKER_AVG_EDGE_POINTS"):
+            add("PT_TRACKER_AVG_TEAM_2PLUS","EXTERNAL_RATINGS_FAMILY",_ptavg.ge(2),desc="Prediction Tracker published average edge >= +2",min_n=30)
+            add("PT_TRACKER_AVG_OPP_2PLUS","EXTERNAL_RATINGS_FAMILY",_ptavg.le(-2),desc="Prediction Tracker published average edge <= -2",min_n=30)
+        if has("_V218_PT_TRACKER_MEDIAN_EDGE_POINTS"):
+            add("PT_TRACKER_MEDIAN_TEAM_2PLUS","EXTERNAL_RATINGS_FAMILY",_ptmed.ge(2),desc="Prediction Tracker published median edge >= +2",min_n=30)
+            add("PT_TRACKER_MEDIAN_OPP_2PLUS","EXTERNAL_RATINGS_FAMILY",_ptmed.le(-2),desc="Prediction Tracker published median edge <= -2",min_n=30)
+
+        spec_edge_cols=[c for c in g.columns if str(c).startswith("_V29_SPEC_") and str(c).endswith("_EDGE_POINTS")]
+        for c in sorted(spec_edge_cols):
+            slug=str(c)[len("_V29_SPEC_"):-len("_EDGE_POINTS")]
+            se=nfirst(c); divc=f"_V29_SPEC_{slug}_DIVERGENCE_FROM_CORE"; cutc=f"_V29_SPEC_{slug}_DIVERGENCE_CUT"
+            fam="RESEARCH_SPECIALIST_"+slug[:28]
+            add(f"SPEC_{slug}_EDGE_TEAM_2PLUS",fam,se.ge(2),desc=f"{slug} specialist OOF edge >= +2",min_n=30)
+            add(f"SPEC_{slug}_EDGE_OPP_2PLUS",fam,se.le(-2),desc=f"{slug} specialist OOF edge <= -2",min_n=30)
+            if has("_V29_CORE_INCUMBENT_EDGE_POINTS"):
+                good=core.notna()&se.notna()
+                add(f"SPEC_{slug}_CORE_STRONG_AGREE",fam,good&(core.abs().ge(2))&(se.abs().ge(2))&(np.sign(core)==np.sign(se)),desc=f"{slug} and CORE strong agreement",min_n=30)
+                add(f"SPEC_{slug}_CORE_STRONG_CONFLICT",fam,good&(core.abs().ge(2))&(se.abs().ge(2))&(np.sign(core)!=np.sign(se)),desc=f"{slug} and CORE strong conflict",min_n=30)
+            if has(divc,cutc):
+                dv=nfirst(divc); dc=nfirst(cutc)
+                add(f"SPEC_{slug}_CORE_DIVERGENCE",fam,dv.ge(dc)&dc.notna(),desc=f"{slug} discovery-frozen divergence from CORE",min_n=30)
+
+    # Conference identity / pairs, rivalry and team-specific memory.
+    conf=tfirst("Conference","Team_Conference","Conference_Norm","Context_Conference")
+    oppconf=tfirst("Opponent_Conference","Opp_Conference","Opponent_Conference_Norm","Context_Opp_Conference")
+    if conf.ne("").any():
+        vc=conf.value_counts()
+        for v,cnt in vc.items():
+            if v and v not in {"UNKNOWN"} and (for_live or cnt>=80):
+                add("CONF_"+re.sub(r"[^A-Z0-9]+","_",v)[:28],"CONFERENCE",conf.eq(v),f"Conference={v}",source_ok=True)
+    if conf.ne("").any() and oppconf.ne("").any():
+        add("SAME_CONFERENCE","CONFERENCE_PAIR",conf.eq(oppconf)&conf.ne(""),source_ok=True)
+        pairs=conf+"__VS__"+oppconf; vc=pairs.value_counts()
+        for v,cnt in vc.items():
+            if "__VS__" in v and "UNKNOWN" not in v and (for_live or cnt>=60):
+                add("CONFPAIR_"+re.sub(r"[^A-Z0-9]+","_",v)[:36],"CONFERENCE_PAIR",pairs.eq(v),v.replace("__VS__"," vs "),source_ok=True)
+    coach=tfirst("Head_Coach","Coach","Team_Head_Coach")
+    if coach.ne("").any():
+        for v,cnt in coach.value_counts().items():
+            if v and (for_live or cnt>=40): add("COACH_"+re.sub(r"[^A-Z0-9]+","_",v)[:32],"COACH_ERA",coach.eq(v),f"Coach={v}",source_ok=True)
+    team=tfirst("Team_Norm","Team","Home_Team_Norm","Home_Team")
+    if team.ne("").any():
+        for v,cnt in team.value_counts().items():
+            if v and (for_live or cnt>=35): add("TEAM_"+re.sub(r"[^A-Z0-9]+","_",v)[:32],"TEAM_SPECIFIC",team.eq(v),f"Team={v}",source_ok=True)
+
+    subdiv=tfirst("Opponent_Subdivision","Opp_Subdivision","Context_Opp_Subdivision")
+    add("VS_FCS","OPPONENT_CLASS",subdiv.str.contains("FCS",na=False),source_ok=has("Opponent_Subdivision","Opp_Subdivision","Context_Opp_Subdivision"),min_n=20)
+    return atoms
+
+def _sys_norm_market(v):
+    s = str(v or "").lower().strip()
+    if s in {"spread", "spreads", "ats"}:
+        return "spreads"
+    if s in {"total", "totals", "ou", "o/u", "overunder"}:
+        return "totals"
+    if s in {"h2h", "ml", "moneyline", "money_line", "headtohead"}:
+        return "h2h"
+    return s
+
+def add_pathi_football_key_features(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Eric Pathi-style NFL/NCAAF football market-structure features.
+
+    These are deterministic engineering features based on Pathi's public emphasis
+    on line making, key numbers, price/value and football underdog roles. They do
+    not claim that Pathi published these exact formulas/weights.
+
+    Existing Crossed_Key_3/7 and Dist_to_3/7 names are intentionally overridden
+    for NFL/NCAAF spreads with sign-aware logic so favorite moves through -3/-7
+    are treated the same way as dog moves through +3/+7.
+    """
+    if df is None or df.empty:
+        return df.copy() if df is not None else df
+
+    out = df.copy()
+    idx = out.index
+
+    def _num_candidates(*names):
+        s = pd.Series(np.nan, index=idx, dtype="float64")
+        for name in names:
+            if name in out.columns:
+                _cand = pd.to_numeric(out[name], errors="coerce")
+                s = s.where(s.notna(), _cand)
+        return s
+
+    sport = out.get("Sport", out.get("Sport_Norm", pd.Series("", index=idx))).astype(str).str.upper().str.strip()
+    market_raw = out.get("Market", out.get("Market_Norm", pd.Series("", index=idx))).astype(str).str.lower().str.strip()
+    market = market_raw.map(lambda x: _sys_norm_market(x) if '_sys_norm_market' in globals() else ({'spread':'spreads','total':'totals','ml':'h2h','moneyline':'h2h'}.get(x,x)))
+    cur = _num_candidates("Value", "Spread_Value")
+    opn = _num_candidates("Opening_Spread", "First_Line_Value", "Open_Value", "Opening_Line")
+
+    fb_spread = sport.isin(["NFL", "NCAAF"]) & market.eq("spreads") & cur.notna()
+    has_open = fb_spread & opn.notna()
+    abs_cur = cur.abs()
+    abs_opn = opn.abs()
+    is_dog = fb_spread & cur.gt(0)
+    is_fav = fb_spread & cur.lt(0)
+
+    # Exact half-point spread position for NFL/NCAAF.  This mirrors the
+    # BigQuery feature view but is generated here too so training/serving do
+    # not depend on the view being the only source.  Examples:
+    # -3.5 -> -7, -3 -> -6, -2.5 -> -5, +2.5 -> 5, +3 -> 6, +3.5 -> 7.
+    _fb_key_pos = np.full(len(out), -999, dtype=np.int16)
+    _fb_mask_arr = fb_spread.to_numpy(dtype=bool, copy=False) & np.isfinite(cur.to_numpy(dtype=float, copy=False))
+    if _fb_mask_arr.any():
+        _fb_key_pos[_fb_mask_arr] = np.rint(
+            cur.to_numpy(dtype=float, copy=False)[_fb_mask_arr] * 2.0
+        ).astype(np.int16)
+    out["Football_Key_Position_Bucket"] = pd.Series(_fb_key_pos, index=idx, dtype="int16")
+
+    # Existing + extended generic key columns.
+    for key in (3, 7, 10, 14):
+        cross_col = f"Crossed_Key_{key}"
+        dist_col = f"Dist_to_{key}"
+        if cross_col not in out.columns:
+            out[cross_col] = np.int8(0)
+        if dist_col not in out.columns:
+            out[dist_col] = np.nan
+
+        strict_cross = has_open & ((abs_opn - float(key)) * (abs_cur - float(key)) < 0)
+        touch_cross = has_open & (
+            (np.isclose(abs_opn, float(key), atol=1e-9) & ~np.isclose(abs_cur, float(key), atol=1e-9)) |
+            (np.isclose(abs_cur, float(key), atol=1e-9) & ~np.isclose(abs_opn, float(key), atol=1e-9))
+        )
+        out.loc[fb_spread, cross_col] = (strict_cross | touch_cross).loc[fb_spread].astype("int8")
+        out.loc[fb_spread, dist_col] = (abs_cur.loc[fb_spread] - float(key)).abs().astype("float32")
+
+        out[f"Pathi_FB_On_Key_{key}"] = (fb_spread & np.isclose(abs_cur, float(key), atol=1e-9)).astype("int8")
+
+    crossed_any = pd.Series(False, index=idx)
+    strict_any = pd.Series(False, index=idx)
+    onto_any = pd.Series(False, index=idx)
+    off_any = pd.Series(False, index=idx)
+    for key in (3.0, 7.0, 10.0, 14.0):
+        crossed_any |= has_open & (
+            ((abs_opn-key)*(abs_cur-key) < 0) |
+            (np.isclose(abs_opn,key,atol=1e-9) & ~np.isclose(abs_cur,key,atol=1e-9)) |
+            (np.isclose(abs_cur,key,atol=1e-9) & ~np.isclose(abs_opn,key,atol=1e-9))
+        )
+        strict_any |= has_open & ((abs_opn-key)*(abs_cur-key) < 0)
+        onto_any |= has_open & np.isclose(abs_cur,key,atol=1e-9) & ~np.isclose(abs_opn,key,atol=1e-9)
+        off_any |= has_open & np.isclose(abs_opn,key,atol=1e-9) & ~np.isclose(abs_cur,key,atol=1e-9)
+
+    # With the selected team's spread, lower number = market movement toward that team:
+    # favorite -3 -> -4 and dog +4 -> +3.
+    toward = has_open & cur.lt(opn)
+    away = has_open & cur.gt(opn)
+    out["Pathi_FB_Crossed_Key_Toward_Team"] = (crossed_any & toward).astype("int8")
+    out["Pathi_FB_Crossed_Key_Away_From_Team"] = (crossed_any & away).astype("int8")
+    out["Pathi_FB_Moved_Onto_Key"] = onto_any.astype("int8")
+    out["Pathi_FB_Moved_Off_Key"] = off_any.astype("int8")
+    out["Pathi_FB_Moved_Through_Key"] = strict_any.astype("int8")
+
+    # Hook / protected-number flags. Ranges intentionally allow quarter-point feeds.
+    for key in (3.0, 7.0, 10.0):
+        k = str(int(key))
+        out[f"Pathi_FB_Dog_Hook_Above_{k}"] = (is_dog & cur.gt(key) & cur.lt(key + 1.0)).astype("int8")
+        out[f"Pathi_FB_Favorite_Below_Key_{k}"] = (is_fav & abs_cur.lt(key) & abs_cur.gt(key - 1.0)).astype("int8")
+    for key in (3.0, 7.0):
+        k = str(int(key))
+        out[f"Pathi_FB_Dog_Below_Key_{k}"] = (is_dog & cur.lt(key) & cur.gt(key - 1.0)).astype("int8")
+        out[f"Pathi_FB_Favorite_Laying_Hook_{k}"] = (is_fav & abs_cur.gt(key) & abs_cur.lt(key + 1.0)).astype("int8")
+
+    # Dog bands: explicit rather than assuming one unpublished Pathi cutoff.
+    out["Pathi_FB_Dog_0_to_3"] = (is_dog & cur.gt(0) & cur.lt(3.0)).astype("int8")
+    out["Pathi_FB_Dog_3_to_3_5"] = (is_dog & cur.ge(3.0) & cur.le(3.5)).astype("int8")
+    out["Pathi_FB_Dog_3_5_to_6_5"] = (is_dog & cur.gt(3.5) & cur.le(6.5)).astype("int8")
+    out["Pathi_FB_Dog_On_7"] = (is_dog & np.isclose(cur, 7.0, atol=1e-9)).astype("int8")
+    out["Pathi_FB_Dog_Above_7"] = (is_dog & cur.gt(7.0) & cur.lt(10.0)).astype("int8")
+    out["Pathi_FB_Dog_10_Plus"] = (is_dog & cur.ge(10.0)).astype("int8")
+
+    # User-provided Pathi football system (2026-09-11): if the underdog spread
+    # is within 10 points of the game total, play the dog. Prefer current/current
+    # lines; when only opening total exists, pair it with opening spread.
+    _cur_total = _num_candidates("Current_Total", "Total_Value", "Total_Game")
+    _open_total = _num_candidates("Opening_Total", "TOT_Open", "Open_Total")
+    _system_total = _cur_total.combine_first(_open_total)
+    _system_spread = cur.where(_cur_total.notna(), opn.where(_open_total.notna(), cur))
+    _total_spread_gap = _system_total - _system_spread.abs()
+    _gap_ready = fb_spread & _system_total.notna() & _system_spread.notna() & _total_spread_gap.ge(0)
+    out["Pathi_FB_TotalSpread_Gap"] = _total_spread_gap.where(_gap_ready).astype("float32")
+    out["Pathi_FB_Dog_Implied_Team_Total"] = (_total_spread_gap / 2.0).where(_gap_ready & is_dog).astype("float32")
+    out["Pathi_FB_Dog_TotalSpread_Gap_LE10_DataReady"] = _gap_ready.astype("int8")
+    out["Pathi_FB_Dog_TotalSpread_Gap_LE10"] = (_gap_ready & is_dog & _total_spread_gap.le(10.0)).astype("int8")
+
+    # Engineering score for the value of the CURRENT number around 3/7/10/14.
+    # Positive = favorable side of nearest key; negative = unfavorable side.
+    # 3 and 7 receive larger weights because they are materially more important in NFL pricing.
+    key_weights = np.asarray([4.0, 3.0, 1.5, 1.0], dtype=np.float32)
+    key_nums = np.asarray([3.0, 7.0, 10.0, 14.0], dtype=np.float32)
+    def _key_value(series):
+        vals = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float32, copy=False)
+        ans = np.full(vals.shape, np.nan, dtype=np.float32)
+        finite = np.isfinite(vals)
+        if not finite.any():
+            return pd.Series(ans, index=idx, dtype="float32")
+        ax = np.abs(vals[finite])
+        dist = np.abs(ax[:, None] - key_nums[None, :])
+        nearest_i = np.argmin(dist, axis=1)
+        nearest = key_nums[nearest_i]
+        delta = ax - nearest
+        w = key_weights[nearest_i]
+        xv = vals[finite]
+        res = np.zeros_like(xv, dtype=np.float32)
+        near = np.abs(delta) <= 1.0
+        on = near & (np.abs(delta) < 1e-6)
+        dog = near & ~on & (xv > 0)
+        fav = near & ~on & (xv < 0)
+        res[on] = 0.25 * w[on]
+        res[dog] = np.where(delta[dog] > 0, w[dog], -w[dog])
+        res[fav] = np.where(delta[fav] < 0, w[fav], -w[fav])
+        ans[finite] = res
+        return pd.Series(ans, index=idx, dtype="float32")
+
+    cur_val = _key_value(cur).where(fb_spread)
+    open_val = _key_value(opn).where(has_open)
+    out["Pathi_FB_Current_Key_Value"] = cur_val.astype("float32")
+    out["Pathi_FB_Opening_Key_Value"] = open_val.astype("float32")
+    out["Pathi_FB_Key_Value_Score"] = out["Pathi_FB_Current_Key_Value"]
+    out["Pathi_FB_Key_Value_Change"] = (cur_val - open_val).astype("float32")
+    out["Pathi_FB_Key_Value_Lost_From_Open"] = (open_val - cur_val).clip(lower=0).astype("float32")
+    out["Pathi_FB_Key_DataReady"] = has_open.astype("int8")
+
+    # Regime interactions become available after team/game state is attached.
+    post = _num_candidates("Pathi_FB_Is_Postseason", "Is_Postseason", "Is_Playoffs").fillna(0).gt(0.5)
+    reg = _num_candidates("Pathi_FB_Is_Regular_Season", "Is_Regular_Season").fillna(0).gt(0.5)
+    out["Pathi_FB_Is_Postseason"] = (fb_spread & post).astype("int8")
+    out["Pathi_FB_Is_Regular_Season"] = (fb_spread & reg).astype("int8")
+    out["Pathi_FB_Key3_x_Postseason"] = (out["Pathi_FB_On_Key_3"].eq(1) & post & fb_spread).astype("int8")
+    out["Pathi_FB_Key7_x_Postseason"] = (out["Pathi_FB_On_Key_7"].eq(1) & post & fb_spread).astype("int8")
+    out["Pathi_FB_Dog_x_Postseason"] = (is_dog & post).astype("int8")
+    out["Pathi_FB_Favorite_x_Postseason"] = (is_fav & post).astype("int8")
+    out["Pathi_FB_LineMoveToward_x_Postseason"] = (toward & post).astype("int8")
+
+    # For non-football / non-spread rows these are structural non-signals, not missing calculations.
+    return out
+
+
+# V55_CONSOLIDATED_FROZEN_ATOM_DEPENDENCIES_20261130
+from typing import Iterable
+PT_STABLE_FIVE_SHADOW_SOURCES = {
+    "PI_RATE_BIAS": "PI_RATE_BIAS",
+    "KEEPER": "KEEPER",
+    "ESPN_FPI": "ESPN_FPI",
+    "MASSEY": "ptidx__linemassey",
+    "SAGARIN_PREDICTOR": "ptidx__linesagpred",
+}
+
+PT_STABLE_FIVE_MIN_AVAILABLE = 3
+
+PT_STABLE_FIVE_SHADOW_CONTRACT = "FIVE_SOURCE_EQUAL_WEIGHT_SHADOW_MIN3_SOURCE_20261013"
+
+PT_SYSTEM_HEADER_ALIASES = {
+    "DOKTER": ("Dokter", "Dokter Entropy", "linedokter"),
+    "PI_RATE_BIAS": ("Pi-Ratings Bias", "Pi Ratings Bias", "Pi-Rating Bias", "Pi Rate Bias", "linepibias"),
+    "KEEPER": ("Keeper", "Keeper Ratings", "linekeep"),
+    "ESPN_FPI": ("ESPN FPI", "FPI", "lineespn", "linefpi"),
+    "PIGSKIN_INDEX": ("Pigskin Index", "Pigskin", "linepig"),
+}
+
+PT_INDEX_RESERVED_HEADERS = {"line", "lineopen", "lineavg", "linemedian", "linestd"}
+
+PT_INDEX_CANONICAL_HEADER_ALIASES = {
+    # Same provider, renamed by Prediction Tracker across seasons.
+    "lineespn": "linefpi",
+    "linemass": "linemassey",
+    "linebill": "linebillings",
+}
+
+PT_INDEX_DISPLAY_NAMES = {
+    "linehow": "Howell",
+    "linedokter": "Dokter",
+    "linebihl": "Bihl System",
+    "linemidweek": "Midweek",
+    "linekeep": "Keeper",
+    "linecong": "Congrove Computer Rankings",
+    "linebillings": "Billingsley",
+    "lineharville": "David Harville",
+    "linebig200": "Big 200",
+    "linepve": "PvE Sports Ratings",
+    "linepiratings": "Pi-Ratings",
+    "linepimean": "Pi-Ratings Mean",
+    "linepibias": "Pi-Ratings Bias",
+    "linefei": "FEI Projections",
+    "linerwp": "Laffaye RWP",
+    "linemassey": "Massey Ratings",
+    "lineclean": "Cleanup Hitter",
+    "linecraig": "Craig",
+    "linedonchess": "Donchess",
+    "linesag": "Sagarin",
+    "linesagpred": "Sagarin Predictor",
+    "linesaggm": "Sagarin GM",
+    "linesagr": "Sagarin Recent",
+    "linenewbury": "Max Newbury",
+    "lineversus": "Versus Sports Simulator",
+    "linedwig": "Dwiggins",
+    "linefpi": "ESPN FPI",
+    "linetalis": "Talisman Red",
+    "linecfp": "CFP",
+    "linepig": "Pigskin Index",
+    "linefidler": "Fidler Book",
+    "linedial": "Odds Dial",
+    "linel2": "Least Squares",
+    "linepfz": "PerformanZ Ratings",
+    "linemoore": "Sonny Moore",
+    "lineelo": "Beck Elo",
+    "linelaz": "Laz Index",
+    "linekam": "Edward Kambour",
+    "linel2hf": "Least Squares w/HFA",
+    "linekerns": "Stephen Kerns",
+    "lineteamrank": "TeamRankings",
+    "linefluker": "Slate Fluker",
+    "linelog": "Logistic Regression",
+    "linecons": "Massey Consensus",
+    "lineloud": "Loudsound",
+    "linecurry": "Daniel Curry Index",
+    "linedunk": "Dunkel Index",
+    "linewayward": "Waywardtrends",
+    "linedoi": "Director of Information",
+    "lineborn": "Born",
+    "lineca": "Computer Adjusted Line",
+    # Historical/source-retired IDs preserved by exact source header.
+    "linepayne": "Payne Power Ratings",
+    "linepaynep": "Payne Power Ratings P",
+    "linepaynewl": "Payne Power Ratings W/L",
+    "linefox": "Fox",
+    "linepugh": "Pugh",
+    "linecather": "Cather",
+    "lineargh": "ARGH",
+}
+
+PT_INDEX_SOURCE_CLUSTERS = {
+    "SAGARIN": {"linesag", "linesagpred", "linesaggm", "linesagr"},
+    "PI_RATINGS": {"linepiratings", "linepimean", "linepibias"},
+    "REGRESSION": {"linel2", "linel2hf", "linelog"},
+    "PAYNE": {"linepayne", "linepaynep", "linepaynewl"},
+}
+
+PT_META_CONSTITUENT_INDEX_IDS = frozenset({
+    "linedokter",
+    "linepibias",
+    "linekeep",
+    "linefpi",   # lineespn canonicalizes to linefpi
+    "linepig",
+})
+
+def _pt_index_canonical_header(x: Any) -> str:
+    k=str(x).strip().lower()
+    return PT_INDEX_CANONICAL_HEADER_ALIASES.get(k,k)
+
+def _pt_index_display_name(canon: str) -> str:
+    return PT_INDEX_DISPLAY_NAMES.get(str(canon), str(canon))
+
+def _pt_index_source_cluster(canon: str) -> str:
+    c=str(canon)
+    for cluster,members in PT_INDEX_SOURCE_CLUSTERS.items():
+        if c in members:
+            return cluster
+    # Every other provider is its own source cluster. This prevents Sagarin/Pi
+    # variants from receiving multiple consensus votes while retaining all systems.
+    return c.upper()
+
+PT_EXTERNAL_CONSENSUS_MIN_CLUSTERS = 8
+
+PT_EXTERNAL_CONSENSUS_CONTRACT = "META_SOURCE_CLUSTER_OUT_CLUSTER_BALANCED_MEDIAN_MIN8"
+
+def _pt_attach_current_external_consensus_fields(out: pd.DataFrame) -> pd.DataFrame:
+    """Attach a current-board consensus independent of the frozen five-system META."""
+    x=out.copy()
+    idx_cols=[str(c) for c in x.columns if str(c).startswith("ptidx__")]
+    meta_clusters={_pt_index_source_cluster(k) for k in PT_META_CONSTITUENT_INDEX_IDS}
+    eligible=[]
+    cluster_to_cols={}
+    for c in idx_cols:
+        canon=str(c)[len("ptidx__"):]
+        cluster=_pt_index_source_cluster(canon)
+        if cluster in meta_clusters:
+            continue
+        eligible.append(c)
+        cluster_to_cols.setdefault(cluster,[]).append(c)
+
+    n=len(x)
+    raw_index_count=np.zeros(n,dtype=float)
+    if eligible:
+        _raw=np.column_stack([pd.to_numeric(x[c],errors="coerce").to_numpy(float) for c in eligible])
+        raw_index_count=np.isfinite(_raw).sum(axis=1).astype(float)
+
+    cluster_names=sorted(cluster_to_cols)
+    cluster_mat=np.full((n,len(cluster_names)),np.nan,dtype=float)
+    for j,cluster in enumerate(cluster_names):
+        cols=cluster_to_cols[cluster]
+        vals=np.column_stack([pd.to_numeric(x[c],errors="coerce").to_numpy(float) for c in cols])
+        for i in range(n):
+            v=vals[i,np.isfinite(vals[i])]
+            if v.size:
+                cluster_mat[i,j]=float(np.median(v))
+
+    cluster_count=np.isfinite(cluster_mat).sum(axis=1).astype(float) if cluster_mat.size else np.zeros(n,dtype=float)
+    consensus=np.full(n,np.nan,dtype=float)
+    dispersion=np.full(n,np.nan,dtype=float)
+    iqr=np.full(n,np.nan,dtype=float)
+    for i in range(n):
+        v=cluster_mat[i,np.isfinite(cluster_mat[i])] if cluster_mat.size else np.asarray([],dtype=float)
+        if v.size>=PT_EXTERNAL_CONSENSUS_MIN_CLUSTERS:
+            consensus[i]=float(np.median(v))
+            if v.size>=2:
+                dispersion[i]=float(np.std(v))
+                iqr[i]=float(np.percentile(v,75)-np.percentile(v,25))
+
+    x["external_consensus_home_margin"]=consensus
+    x["external_consensus_index_count"]=raw_index_count
+    x["external_consensus_cluster_count"]=cluster_count
+    x["external_consensus_cluster_std"]=dispersion
+    x["external_consensus_cluster_iqr"]=iqr
+    x["external_consensus_status"]=np.where(np.isfinite(consensus),"READY","INSUFFICIENT_CLUSTERS")
+    x["external_consensus_contract"]=PT_EXTERNAL_CONSENSUS_CONTRACT
+    return x
+
+PT_IDENTITY_HEADER_ALIASES = {
+    "HOME": ("Home", "Home Team", "HomeTeam"),
+    "AWAY": ("Road", "Away", "Visitor", "Visiting Team", "Visitor Team", "Away Team"),
+}
+
+PT_CURRENT_SEASON = 2026
+
+def _pt_col_key(x: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(x).lower()).strip()
+
+def _pt_team_key(x: Any) -> str:
+    s=_pt_col_key(x)
+    # Conservative school-name normalization. Mascots are intentionally not
+    # stripped; fuzzy matching below maps short external school names to the
+    # longer canonical team names used by the historical frame.
+    repl={
+        "st":"state","mich":"michigan","fla":"florida","car":"carolina",
+        "ill":"illinois","ind":"indiana","mass":"massachusetts","miss":"mississippi",
+        "mo":"missouri","tenn":"tennessee","tex":"texas","va":"virginia",
+        "wash":"washington","wis":"wisconsin","conn":"connecticut","colo":"colorado",
+        "ark":"arkansas","cal":"california","la":"louisiana","neb":"nebraska",
+    }
+    toks=[]
+    for t in s.split(): toks.append(repl.get(t,t))
+    s=" ".join(toks)
+    # Common tracker spellings. Replace WHOLE tokens/phrases only.
+    # Plain str.replace("n illinois", ...) corrupts "northern illinois" into
+    # "northernorthern illinois"; similarly "southern miss" corrupts
+    # "southern mississippi". Replays must preserve real school identity.
+    substitutions=(
+        (r"n c state", "north carolina state"),
+        (r"nc state", "north carolina state"),
+        (r"s c state", "south carolina state"),
+        (r"sc state", "south carolina state"),
+        (r"e michigan", "eastern michigan"),
+        (r"w michigan", "western michigan"),
+        (r"c michigan", "central michigan"),
+        (r"n illinois", "northern illinois"),
+        (r"s mississippi", "southern mississippi"),
+        (r"southern miss", "southern mississippi"),
+    )
+    for source, dest in substitutions:
+        s=re.sub(r"(?<![a-z0-9])"+source+r"(?![a-z0-9])",dest,s)
+    return re.sub(r"\s+"," ",s).strip()
+
+def _pt_find_col(cols: Iterable[str], aliases: Iterable[str]) -> str | None:
+    """Legacy/general resolver for non-system convenience fields only.
+
+    System identity must use _pt_resolve_strict_col; this helper may use a
+    contained match for generic fields such as opening line/date.
+    """
+    keyed={str(c):_pt_col_key(c) for c in cols}
+    aa=[_pt_col_key(x) for x in aliases]
+    for c,k in keyed.items():
+        if k in aa: return c
+    for a in aa:
+        if len(a)<3: continue
+        hits=[c for c,k in keyed.items() if a in k]
+        if len(hits)==1: return hits[0]
+    return None
+
+def _pt_resolve_strict_col(cols: Iterable[str], aliases: Iterable[str]) -> tuple[str | None,list[str]]:
+    """Resolve a column only by an exact normalized header identity.
+
+    Returns (unique_match, all_matches).  More than one match is ambiguous and
+    therefore fails closed.  No position, substring, or fuzzy fallback exists.
+    """
+    alias_keys={_pt_col_key(x) for x in aliases}
+    hits=[str(c) for c in cols if _pt_col_key(c) in alias_keys]
+    uniq=[]
+    for c in hits:
+        if c not in uniq: uniq.append(c)
+    return (uniq[0] if len(uniq)==1 else None),uniq
+
+def _pt_read_csv_frame(raw: bytes) -> tuple[pd.DataFrame | None,list[str]]:
+    errs=[]
+    for kwargs in (
+        {"engine":"python","on_bad_lines":"skip"},
+        {"engine":"python","on_bad_lines":"skip","encoding":"latin1"},
+    ):
+        try:
+            df=pd.read_csv(io.BytesIO(raw),**kwargs)
+            if not df.empty: return df.dropna(axis=1,how="all").copy(),errs
+        except Exception as e:
+            errs.append(f"{type(e).__name__}:{e}")
+    return None,errs
+
+def _pt_numeric(s: pd.Series) -> pd.Series:
+    if s is None: return pd.Series(dtype=float)
+    return pd.to_numeric(s.astype(str).str.replace(r"[^0-9+\-.]","",regex=True).replace({"":"nan",".":"nan","-":"nan","+":"nan"}),errors="coerce")
+
+def _pt_parse_csv(raw: bytes, season: int, *, verified_header_map: dict[str,str] | None=None, source_context: str="CSV", log_func=print) -> tuple[pd.DataFrame, dict[str,Any]]:
+    """Parse Prediction Tracker without positional system assumptions.
+
+    Home/Road and all five benchmark systems are resolved by exact header name.
+    Prediction Tracker source-native CSV IDs are accepted only through the
+    explicit exact-header whitelist above. No positional/fuzzy inference is used.
+    """
+    df,errs=_pt_read_csv_frame(raw)
+    if df is None or df.empty:
+        return pd.DataFrame(),{"status":"PARSE_FAIL","season":int(season),"errors":errs}
+    cols=list(map(str,df.columns))
+    log_func(f"[NCAAF-PT-HEADER] season={int(season)} source={source_context} columns={json.dumps(cols,separators=(',',':'))}")
+
+    home,home_hits=_pt_resolve_strict_col(cols,PT_IDENTITY_HEADER_ALIASES["HOME"])
+    away,away_hits=_pt_resolve_strict_col(cols,PT_IDENTITY_HEADER_ALIASES["AWAY"])
+    if home is None or away is None:
+        diag={"status":"IDENTITY_COLUMNS_MISSING","season":int(season),"columns":cols,"home_hits":home_hits,"away_hits":away_hits}
+        log_func(f"[NCAAF-PT-COLUMN-MAP] season={int(season)} source={source_context} status=FAIL identity=HOME:{home_hits},AWAY:{away_hits} authority=0")
+        return pd.DataFrame(),diag
+
+    verified_header_map=verified_header_map or {}
+    syscols={}; ambiguity={}; resolution={}
+    for canon,aliases in PT_SYSTEM_HEADER_ALIASES.items():
+        exact,exact_hits=_pt_resolve_strict_col(cols,aliases)
+        manifest_col=str(verified_header_map.get(canon,"") or "")
+        manifest_match=manifest_col if manifest_col in cols else None
+        candidates=[]
+        if exact: candidates.append((exact,"EXACT_HEADER"))
+        if manifest_match and manifest_match not in [x[0] for x in candidates]: candidates.append((manifest_match,"VERIFIED_MANIFEST"))
+        if len(candidates)==1:
+            syscols[canon]=candidates[0][0]; resolution[canon]=candidates[0][1]
+        elif len(candidates)>1 and len({x[0] for x in candidates})==1:
+            syscols[canon]=candidates[0][0]; resolution[canon]="EXACT_AND_MANIFEST"
+        elif len(candidates)>1:
+            syscols[canon]=None; ambiguity[canon]=[x[0] for x in candidates]; resolution[canon]="AMBIGUOUS"
+        else:
+            syscols[canon]=None; resolution[canon]="MISSING"
+    reverse={}
+    for canon,col in syscols.items():
+        if col: reverse.setdefault(col,[]).append(canon)
+    duplicate_assign={c:v for c,v in reverse.items() if len(v)>1}
+    if duplicate_assign:
+        for c,canons in duplicate_assign.items():
+            for canon in canons:
+                syscols[canon]=None; resolution[canon]="DUPLICATE_SOURCE_COLUMN"; ambiguity[canon]=[c]
+
+    missing=[k for k,v in syscols.items() if v is None]
+    legacy_map_status="FULL_FIVE_VERIFIED" if not missing and not ambiguity else "INCOMPLETE_LEGACY_BENCHMARK"
+    map_status=legacy_map_status if int(season)<int(PT_CURRENT_SEASON) else "CURRENT_FIVE_PENDING_INDEX"
+    log_func(
+        f"[NCAAF-PT-COLUMN-MAP] season={int(season)} source={source_context} status={map_status} "
+        f"DOKTER={syscols.get('DOKTER')} PI_RATE_BIAS={syscols.get('PI_RATE_BIAS')} KEEPER={syscols.get('KEEPER')} "
+        f"ESPN_FPI={syscols.get('ESPN_FPI')} PIGSKIN_INDEX={syscols.get('PIGSKIN_INDEX')} "
+        f"legacy_optional_missing={missing if int(season)>=int(PT_CURRENT_SEASON) else []} "
+        f"legacy_missing={missing if int(season)<int(PT_CURRENT_SEASON) else []} "
+        f"ambiguous={ambiguity} resolution={resolution} authority=0"
+    )
+
+    line_col=_pt_find_col(cols,["line","updated line","current line","spread"])
+    open_col=_pt_find_col(cols,["lineopen","line open","opening line","open line","opening"])
+    avg_col=_pt_find_col(cols,["lineavg","prediction avg","prediction average","system average","average prediction"])
+    med_col=_pt_find_col(cols,["linemedian","prediction median","median prediction"])
+    std_col=_pt_find_col(cols,["linestd","prediction std","prediction standard deviation","system std"])
+    date_col=_pt_find_col(cols,["date","game date","gamedate"])
+    out=pd.DataFrame(index=df.index)
+    out["season"]=int(season)
+    out["home_raw"]=df[home].astype(str).str.strip()
+    out["away_raw"]=df[away].astype(str).str.strip()
+    out["home_key"]=out["home_raw"].map(_pt_team_key)
+    out["away_key"]=out["away_raw"].map(_pt_team_key)
+    out["game_date"]=pd.to_datetime(df[date_col],errors="coerce").dt.strftime("%Y-%m-%d") if date_col else ""
+    out["tracker_line_home"]=_pt_numeric(df[line_col]) if line_col else np.nan
+    out["tracker_open_home"]=_pt_numeric(df[open_col]) if open_col else np.nan
+    out["prediction_avg_home"]=_pt_numeric(df[avg_col]) if avg_col else np.nan
+    out["prediction_median_home"]=_pt_numeric(df[med_col]) if med_col else np.nan
+    out["prediction_std_home"]=_pt_numeric(df[std_col]) if std_col else np.nan
+    for k,c in syscols.items(): out[k]=_pt_numeric(df[c]) if c else np.nan
+
+    # Preserve the full source-native Prediction Tracker predictor universe.
+    # Only exact `line*` fields are eligible, with market/aggregate line fields
+    # explicitly excluded. No positional or fuzzy system identity is introduced.
+    _idx_sources={}; _idx_alias_conflicts={}
+    for _raw in cols:
+        _rk=str(_raw).strip().lower()
+        if not _rk.startswith("line") or _rk in PT_INDEX_RESERVED_HEADERS:
+            continue
+        _canon=_pt_index_canonical_header(_rk)
+        _oc=f"ptidx__{_canon}"
+        _vv=_pt_numeric(df[_raw])
+        _idx_sources.setdefault(_canon,[]).append(str(_raw))
+        if _oc not in out.columns:
+            out[_oc]=_vv
+        else:
+            _prev=pd.to_numeric(out[_oc],errors="coerce")
+            _new=pd.to_numeric(_vv,errors="coerce")
+            _ov=_prev.notna()&_new.notna()
+            if _ov.any():
+                _bad=(_prev[_ov]-_new[_ov]).abs().gt(.011)
+                if bool(_bad.any()):
+                    _idx_alias_conflicts[_canon]=int(_bad.sum())
+            out[_oc]=_prev.where(_prev.notna(),_new)
+
+    out=_pt_attach_current_external_consensus_fields(out)
+    _ext_ready=int(pd.to_numeric(out["external_consensus_home_margin"] if "external_consensus_home_margin" in out.columns else pd.Series(np.nan,index=out.index,dtype=float),errors="coerce").notna().sum())
+    _ext_clusters=pd.to_numeric(out.get("external_consensus_cluster_count"),errors="coerce")
+    log_func(
+        f"[NCAAF-PT-EXTERNAL-CONSENSUS] season={int(season)} source={source_context} "
+        f"ready_rows={_ext_ready}/{len(out)} min_clusters={PT_EXTERNAL_CONSENSUS_MIN_CLUSTERS} "
+        f"median_cluster_count={float(_ext_clusters.median()) if len(_ext_clusters) else 0.0:.1f} "
+        f"contract={PT_EXTERNAL_CONSENSUS_CONTRACT} production_authority=0"
+    )
+
+    # Research-only prospective five-source challenger. Historical five-source
+    # META and its fixed weights remain unchanged, with full-five fail closed.
+    # Identity is source-native; old "linemass" and "lineespn" renames have
+    # already been canonically merged into ptidx__linemassey / ESPN_FPI.
+    shadow_values=np.column_stack([
+        pd.to_numeric(out[src_col],errors="coerce").to_numpy(float)
+        if src_col in out.columns else np.full(len(out),np.nan,dtype=float)
+        for src_col in PT_STABLE_FIVE_SHADOW_SOURCES.values()
+    ])
+    shadow_available=np.isfinite(shadow_values)
+    shadow_count=shadow_available.sum(axis=1)
+    shadow_margin=np.full(len(out),np.nan,dtype=float)
+    shadow_ok=shadow_count>=PT_STABLE_FIVE_MIN_AVAILABLE
+    if shadow_ok.any():
+        shadow_margin[shadow_ok]=np.nanmean(shadow_values[shadow_ok],axis=1)
+    out["pt_stable5_shadow_margin_home"]=shadow_margin
+    out["pt_stable5_shadow_source_count"]=shadow_count.astype(int)
+    out["pt_stable5_shadow_full_five"]=(shadow_count==5).astype(int)
+    out["pt_stable5_shadow_min3"]=(shadow_count>=3).astype(int)
+    out["pt_stable5_shadow_status"]=np.where(shadow_count==5,"FULL_FIVE",
+        np.where(shadow_ok,"PARTIAL_3_OR_4","INSUFFICIENT_LT3"))
+    shadow_source_coverage={
+        k:int(shadow_available[:,i].sum()) for i,k in enumerate(PT_STABLE_FIVE_SHADOW_SOURCES)
+    }
+    log_func("[NCAAF-PT-STABLE5-SHADOW] "+json.dumps({
+        "season":int(season),"source":source_context,"contract":PT_STABLE_FIVE_SHADOW_CONTRACT,
+        "source_rows":int(len(out)),"source_coverage":shadow_source_coverage,
+        "full_five_rows":int((shadow_count==5).sum()),
+        "partial_3_or_4_rows":int(((shadow_count>=3)&(shadow_count<5)).sum()),
+        "insufficient_rows":int((shadow_count<3).sum()),
+        "production_authority":0,"automatic_promotion":False,
+    },sort_keys=True))
+
+    vals=np.column_stack([pd.to_numeric(out[k],errors="coerce").to_numpy(float) for k in PT_PUBLISHED_WEIGHTS])
+    w=np.asarray([PT_PUBLISHED_WEIGHTS[k] for k in PT_PUBLISHED_WEIGHTS],dtype=float)
+    legacy_full=np.isfinite(vals).all(axis=1) if legacy_map_status=="FULL_FIVE_VERIFIED" else np.zeros(len(out),dtype=bool)
+    legacy_meta=np.full(len(out),np.nan,dtype=float)
+    if legacy_full.any(): legacy_meta[legacy_full]=vals[legacy_full]@w
+
+    current_cols=dict(PT_STABLE_FIVE_SHADOW_SOURCES)
+    current_missing_headers=[k for k,c in current_cols.items() if c not in out.columns]
+    current_contract="CURRENT_FIVE_VERIFIED" if not current_missing_headers else "CURRENT_FIVE_INCOMPLETE"
+    current_full=(shadow_count==5) if current_contract=="CURRENT_FIVE_VERIFIED" else np.zeros(len(out),dtype=bool)
+    current_meta=np.full(len(out),np.nan,dtype=float)
+    if np.any(current_full): current_meta[current_full]=shadow_margin[current_full]
+
+    if int(season)>=int(PT_CURRENT_SEASON):
+        meta=current_meta
+        component_count=shadow_count.astype(int)
+        map_status=current_contract
+        active_weights={k:0.2 for k in current_cols}
+        active_sources=current_cols
+        log_func("[NCAAF-PT-CURRENT-CONTRACT] "+json.dumps({
+            "season":int(season),"source":source_context,"status":current_contract,
+            "sources":list(current_cols),"source_columns":current_cols,
+            "missing_headers":current_missing_headers,
+            "full_five_rows":int(np.sum(current_full)),
+            "partial_3_or_4_rows":int(np.sum((shadow_count>=3)&(shadow_count<5))),
+            "pigskin_required":False,
+            "legacy_pigskin_available":bool(syscols.get("PIGSKIN_INDEX")),
+            "production_authority":0,"automatic_promotion":False,
+        },sort_keys=True))
+    else:
+        meta=legacy_meta
+        component_count=np.isfinite(vals).sum(axis=1).astype(int)
+        map_status=legacy_map_status
+        active_weights=dict(PT_PUBLISHED_WEIGHTS)
+        active_sources={k:syscols.get(k) for k in PT_PUBLISHED_WEIGHTS}
+
+    out["meta_margin_home"]=meta
+    out["meta_system_count"]=component_count
+    out["pt_header_contract"]=map_status
+    bad=out["home_key"].isin({"","home","home team"})|out["away_key"].isin({"","road","away","visitor","visitor team"})
+    out=out.loc[~bad].reset_index(drop=True)
+    out["source_row"]=np.arange(len(out),dtype=int)
+    _component_counts=pd.to_numeric(out["meta_system_count"],errors="coerce").fillna(0).astype(int)
+    _idx_cols=[c for c in out.columns if str(c).startswith("ptidx__")]
+    _idx_populated=[c for c in _idx_cols if pd.to_numeric(out[c],errors="coerce").notna().any()]
+    _idx_any=(out[_idx_cols].apply(pd.to_numeric,errors="coerce").notna().any(axis=1) if _idx_cols else pd.Series(False,index=out.index))
+    log_func(
+        f"[NCAAF-PT-INDEX-UNIVERSE] season={int(season)} source={source_context} "
+        f"canonical_indices={len(_idx_cols)} populated_indices={len(_idx_populated)} "
+        f"rows_with_any_index={int(_idx_any.sum())}/{len(out)} alias_conflicts={_idx_alias_conflicts} authority=0"
+    )
+    return out,{
+        "status":"PASS","season":int(season),"rows":int(len(out)),
+        "any_component_rows":int((_component_counts>0).sum()),
+        "partial_component_rows":int(((_component_counts>0)&(_component_counts<5)).sum()),
+        "full_five_rows":int(np.isfinite(out["meta_margin_home"]).sum()),
+        "metamodel_status":map_status,"system_columns":syscols,"system_column_resolution":resolution,
+        "missing_systems":current_missing_headers if int(season)>=int(PT_CURRENT_SEASON) else missing,
+        "ambiguous_systems":ambiguity,"legacy_metamodel_status":legacy_map_status,"legacy_missing_systems":missing,
+        "current_system_columns":current_cols,"current_missing_systems":current_missing_headers,"pigskin_required_current":False,
+        "home_column":home,"away_column":away,"date_column":date_col,"line_column":line_col,"open_line_column":open_col,
+        "prediction_avg_column":avg_col,"prediction_median_column":med_col,"prediction_std_column":std_col,
+        "weights":active_weights,"weight_sum":float(sum(active_weights.values())),"active_sources":active_sources,
+        "stable5_challenger":{"contract":PT_STABLE_FIVE_SHADOW_CONTRACT,
+            "sources":list(PT_STABLE_FIVE_SHADOW_SOURCES),
+            "source_coverage":shadow_source_coverage,
+            "min_sources":PT_STABLE_FIVE_MIN_AVAILABLE,
+            "full_five_rows":int((shadow_count==5).sum()),
+            "partial_rows":int(((shadow_count>=3)&(shadow_count<5)).sum()),
+            "source_weighting":"EQUAL_AVAILABLE_SOURCES",
+            "production_authority":0,"automatic_promotion":False},
+        "index_columns":{k:v for k,v in sorted(_idx_sources.items())},
+        "index_display_names":{k:_pt_index_display_name(k) for k in sorted(_idx_sources)},
+        "index_alias_conflicts":_idx_alias_conflicts,
+        "external_consensus_contract":PT_EXTERNAL_CONSENSUS_CONTRACT,
+        "external_consensus_ready_rows":int(pd.to_numeric(out["external_consensus_home_margin"] if "external_consensus_home_margin" in out.columns else pd.Series(np.nan,index=out.index,dtype=float),errors="coerce").notna().sum()),
+        "external_consensus_min_clusters":PT_EXTERNAL_CONSENSUS_MIN_CLUSTERS,
+        "raw_headers":cols,"source_context":source_context,
+    }
+
+_V230_RIVALRY_PAIRS = {
+    tuple(sorted(x)) for x in [
+        ("alabama","auburn"),("alabama","tennessee"),("army","navy"),("air force","army"),("air force","navy"),
+        ("ohio state","michigan"),("michigan","michigan state"),("minnesota","wisconsin"),("iowa","iowa state"),("iowa","minnesota"),("iowa","wisconsin"),("iowa","nebraska"),
+        ("oklahoma","texas"),("oklahoma","oklahoma state"),("texas","texas a&m"),("baylor","tcu"),("tcu","smu"),("kansas","kansas state"),("kansas","missouri"),
+        ("georgia","florida"),("georgia","auburn"),("georgia","georgia tech"),("ole miss","mississippi state"),("tennessee","vanderbilt"),("kentucky","louisville"),
+        ("clemson","south carolina"),("florida","florida state"),("florida state","miami fl"),("duke","north carolina"),("north carolina","north carolina state"),("virginia","virginia tech"),("pittsburgh","west virginia"),
+        ("usc","ucla"),("usc","notre dame"),("california","stanford"),("oregon","oregon state"),("washington","washington state"),("arizona","arizona state"),("colorado","colorado state"),("utah","byu"),
+        ("boise state","fresno state"),("colorado state","wyoming"),("cincinnati","miami oh"),("memphis","uab"),("appalachian state","georgia southern"),("louisiana","louisiana monroe"),
+        ("houston","rice"),("utep","new mexico state"),("utsa","texas state"),("fresno state","san jose state"),("nevada","unlv"),("hawaii","fresno state"),
+        ("notre dame","navy"),("notre dame","purdue"),("purdue","indiana"),("illinois","northwestern"),("maryland","west virginia"),("syracuse","pittsburgh"),
+    ]
+}
+
+_V230_TEAM_ENDPOINT_ALIASES = {
+    "usc":("usc","southern california"),"ucla":("ucla",),"byu":("byu","brigham young"),"tcu":("tcu","texas christian"),
+    "smu":("smu","southern methodist"),"uab":("uab","alabama birmingham"),"utep":("utep","texas el paso"),"utsa":("utsa","texas san antonio"),
+    "miami fl":("miami hurricanes","miami fl","miami florida"),"miami oh":("miami redhawks","miami ohio","miami oh"),
+    "north carolina state":("north carolina state","nc state"),"louisiana monroe":("louisiana monroe","ul monroe","ulm"),
+    "appalachian state":("appalachian state","app state"),"texas a&m":("texas a m","texas am"),
+}
+
+def _v230_name(v: Any) -> str:
+    return re.sub(r"[^a-z0-9]+"," ",str(v or "").lower()).strip()
+
+def _v230_school_match(team_name: Any, endpoint: str) -> bool:
+    t=_v230_name(team_name); ep=_v230_name(endpoint)
+    if not t or not ep: return False
+    opts=_V230_TEAM_ENDPOINT_ALIASES.get(endpoint,(endpoint,))
+    for o in opts:
+        q=_v230_name(o)
+        if t==q or t.startswith(q+" "): return True
+    return False
+
+def _v230_is_rivalry(team: Any, opp: Any) -> bool:
+    for a,b in _V230_RIVALRY_PAIRS:
+        if (_v230_school_match(team,a) and _v230_school_match(opp,b)) or (_v230_school_match(team,b) and _v230_school_match(opp,a)):
+            return True
+    return False
+
+
+# V55_CONSOLIDATED_EXPERT_RULE_KERNEL_20261130 (verbatim shared calculations)
+SHARP_BOOKS_FOR_LIMITS = ['pinnacle']
+
+SHARP_BOOKS = SHARP_BOOKS_FOR_LIMITS + ['betus','mybookieag','smarkets','betfair_ex_eu','betfair_ex_uk','betfair_ex_au','lowvig','betonlineag','matchbook','sport888' ]
+
+PATHI_BIGAL_ADDITIONAL_MODEL_FEATURES = ['Role_Price_Shift', 'Current_ImpliedProb_vs_Last10_Avg', 'Current_ImpliedProb_vs_Last10_Median', 'ML_Price_ZScore_vs_TeamHistory', 'Team_ML_ROI_Season', 'Team_Fav_ROI_Season', 'Team_Dog_ROI_Season', 'Team_Fav_ROI_Last10', 'Team_Dog_ROI_Last10', 'H2H_Consecutive_Losses_Prior', 'H2H_Consecutive_Wins_Prior', 'Revenge_Depth', 'H2H_Last_Loss_Margin', 'H2H_Meetings_Since_Last_Win', 'Prev_ATS_Margin', 'Prev2_ATS_Margin', 'Prev3_ATS_Margin', 'ATS_Margin_Max_Last3', 'ATS_Margin_Min_Last3', 'ATS_Margin_Mean_Last3', 'System_Side_Consensus_Count', 'System_Side_Conflict_Count', 'System_Net_Signal', 'System_Consensus_Ratio', 'Line_Move_30m', 'Line_Move_60m', 'Line_Move_120m', 'Line_Move_Last30m', 'Line_Move_Last60m', 'Line_Move_From_Open', 'Line_Move_Velocity_60m', 'Line_Move_Velocity_120m', 'Direction_Changes_Count', 'Max_Line_Seen', 'Min_Line_Seen', 'Current_vs_Best_Line', 'Current_vs_Worst_Line', 'Sharp_Book_Move_30m', 'Sharp_Book_Move_60m', 'Sharp_Move_Before_Market', 'Sharp_Lead_Time_Minutes', 'Sharp_Soft_Divergence', 'Sharp_Consensus_Direction', 'Crossed_Key_3_Last60m', 'Crossed_Key_7_Last60m', 'Crossed_Key_10_Last60m', 'Crossed_Key_14_Last60m', 'Minutes_Since_Key_Cross', 'Key_Cross_Confirmed_By_Sharp_Books', 'Key_Cross_Reversed', 'Key_Cross_Persistence']
+
+BIGAL_RETIRED_FEATURE_TOKENS = (
+    "postseason", "playoff", "finals", "champ", "elimination",
+    "eliminated", "series", "finalhome", "final_home",
+)
+
+BIGAL_RETIRED_FEATURE_EXACT = {
+    "bigal_nfl1_hometightener",
+    "bigal_nba3_winpct572_tightener",
+    "bigal_nba4_notoffsuatsloss_tightener",
+}
+
+def _is_retired_bigal_feature_name(name: str) -> bool:
+    c = str(name or "").lower().replace("-", "_")
+    return c in BIGAL_RETIRED_FEATURE_EXACT or any(tok in c for tok in BIGAL_RETIRED_FEATURE_TOKENS)
+
+PATHI_WEAK_TEAM_MAX_WIN_PCT = 0.55
+
+PATHI_PRIOR_DOG_RATE_MIN = 0.60
+
+def _sys_float64_series(values, index) -> pd.Series:
+    """Normalize nullable pandas numerics/booleans to plain float64 + np.nan.
+
+    BigQuery DataFrames frequently use pandas nullable Int64/Float64/boolean
+    extension dtypes. Comparisons on those dtypes can produce pd.NA, and a later
+    .astype("int8") then raises "cannot convert NA to integer". System rules are
+    deterministic 0/1 flags, so missing inputs must remain np.nan until the
+    DataReady/rule expression explicitly resolves them.
+    """
+    if isinstance(values, pd.Series):
+        numeric = pd.to_numeric(values, errors="coerce")
+        try:
+            arr = numeric.to_numpy(dtype=np.float64, na_value=np.nan)
+        except TypeError:
+            arr = np.asarray(numeric.astype("float64"), dtype=np.float64)
+        return pd.Series(arr, index=index, dtype="float64")
+
+    numeric = pd.to_numeric(pd.Series(values, index=index), errors="coerce")
+    try:
+        arr = numeric.to_numpy(dtype=np.float64, na_value=np.nan)
+    except TypeError:
+        arr = np.asarray(numeric.astype("float64"), dtype=np.float64)
+    return pd.Series(arr, index=index, dtype="float64")
+
+def _sys_normalize_nullable_numeric_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy with nullable numeric/boolean extension dtypes flattened.
+
+    BigQuery commonly yields pandas Int64/Float64/boolean extension columns.
+    Those columns propagate pd.NA through comparisons, which can later make a
+    deterministic ``.astype("int8")`` fail.  The Pathi/Big Al state builder
+    is numeric/boolean by contract, so extension numerics are normalized to
+    plain float64 + np.nan before any rule expressions are evaluated.
+    Text/datetime/category columns are left untouched.
+    """
+    if df is None or df.empty:
+        return df.copy() if isinstance(df, pd.DataFrame) else df
+    out = df.copy()
+    for c in out.columns:
+        s = out[c]
+        try:
+            is_ext = pd.api.types.is_extension_array_dtype(s.dtype)
+            is_num = pd.api.types.is_numeric_dtype(s.dtype) or pd.api.types.is_bool_dtype(s.dtype)
+        except Exception:
+            is_ext = False
+            is_num = False
+        if is_ext and is_num:
+            out[c] = _sys_float64_series(s, out.index)
+    return out
+
+def _sys_int_flag(values, index, dtype="int8") -> pd.Series:
+    """NA/inf-safe deterministic integer flag/count conversion."""
+    x = _sys_float64_series(values, index).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    arr = np.rint(x.to_numpy(dtype=np.float64, na_value=np.nan))
+    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    return pd.Series(arr, index=index).astype(dtype)
+
+def _sys_num_series(df: pd.DataFrame, *names, default=np.nan) -> pd.Series:
+    for name in names:
+        if name in df.columns:
+            return _sys_float64_series(df[name], df.index)
+    return pd.Series(default, index=df.index, dtype="float64")
+
+def _sys_bool_series(df: pd.DataFrame, *names, default=np.nan) -> pd.Series:
+    for name in names:
+        if name in df.columns:
+            s = df[name]
+            if pd.api.types.is_bool_dtype(s) or pd.api.types.is_numeric_dtype(s):
+                return _sys_float64_series(s, df.index)
+            t = s.astype("string").str.lower().str.strip()
+            out = pd.Series(np.nan, index=df.index, dtype="float64")
+            out[t.isin(["1", "true", "yes", "y", "t"])] = 1.0
+            out[t.isin(["0", "false", "no", "n", "f"])] = 0.0
+            return out
+    return pd.Series(default, index=df.index, dtype="float64")
+
+def _sys_amer_prob(s):
+    """Convert American odds to implied probability for Series or scalar input.
+
+    Several live paths use ``DataFrame.get`` for optional opening-odds columns.
+    When neither opening column exists, pandas returns a scalar/None rather than
+    a Series.  Preserve Series indexes when present, but safely return a scalar
+    float/NaN for scalar inputs so callers can broadcast it to their row index.
+    """
+    if isinstance(s, pd.Series):
+        x = pd.to_numeric(s, errors="coerce")
+        xv = x.to_numpy(dtype="float64", na_value=np.nan)
+        p = np.full(len(xv), np.nan, dtype="float64")
+        pos = xv > 0
+        neg = xv < 0
+        p[pos] = 100.0 / (xv[pos] + 100.0)
+        p[neg] = (-xv[neg]) / ((-xv[neg]) + 100.0)
+        return pd.Series(p, index=s.index, dtype="float64")
+
+    # Optional columns can be absent entirely, producing None / np.nan scalars.
+    try:
+        x = pd.to_numeric(s, errors="coerce")
+    except Exception:
+        return np.nan
+    try:
+        if pd.isna(x):
+            return np.nan
+    except (TypeError, ValueError):
+        # Array-like non-Series input: normalize through a temporary Series.
+        tmp = pd.Series(s)
+        return _sys_amer_prob(tmp)
+
+    x = float(x)
+    if x > 0:
+        return float(100.0 / (x + 100.0))
+    if x < 0:
+        return float((-x) / ((-x) + 100.0))
+    return np.nan
+
+def _sys_consecutive_prior(g: pd.DataFrame, col: str, grp_cols: list[str]) -> pd.Series:
+    """Count consecutive TRUE results immediately before each row, leakage-safe.
+
+    pandas ``GroupBy.indices`` returns *positional* row locations, not index
+    labels.  Training slices can retain a sparse/non-RangeIndex, so using
+    ``.loc`` with those positions can raise KeyError.  Work positionally in
+    NumPy and restore the original index only on the returned Series.
+    """
+    if g is None or g.empty:
+        return pd.Series(index=getattr(g, "index", None), dtype="int16")
+
+    prev = g.groupby(grp_cols, sort=False, dropna=False)[col].shift(1)
+    prev_vals = prev.fillna(False).astype(bool).to_numpy(copy=False)
+    out_vals = np.zeros(len(g), dtype=np.int16)
+
+    for positions in g.groupby(grp_cols, sort=False, dropna=False).indices.values():
+        pos = np.asarray(positions, dtype=np.intp)
+        vals = prev_vals[pos]
+        run = 0
+        for j, v in enumerate(vals):
+            run = (run + 1) if bool(v) else 0
+            out_vals[pos[j]] = run
+
+    return pd.Series(out_vals, index=g.index, dtype="int16")
+
+def _sys_pick_market_rows(df: pd.DataFrame, market: str) -> pd.DataFrame:
+    """One representative row per game/outcome, sharp-book-first and latest."""
+    if df is None or df.empty:
+        return pd.DataFrame()
+    d = df[df["Market"].eq(market)].copy()
+    if d.empty:
+        return d
+    d["__sharp"] = d.get("Bookmaker", "").astype(str).str.lower().isin(set(SHARP_BOOKS)).astype(int)
+    if "Snapshot_Timestamp" in d.columns:
+        d["Snapshot_Timestamp"] = pd.to_datetime(d["Snapshot_Timestamp"], errors="coerce", utc=True)
+        d = d.sort_values(["__sharp", "Snapshot_Timestamp"], ascending=[False, False])
+    else:
+        d = d.sort_values(["__sharp"], ascending=[False])
+    d = d.drop_duplicates(["Game_Key", "Outcome_Norm"], keep="first")
+    return d.drop(columns=["__sharp"], errors="ignore")
+
+def build_pathi_bigal_team_game_state(df_in: pd.DataFrame) -> pd.DataFrame:
+    """
+    Build leakage-safe team/game state from historical or historical+upcoming rows.
+
+    The output is one row per (Sport, Game_Key, Team) and contains:
+      * exact consecutive SU/ATS streaks BEFORE the game
+      * previous 1/2/3 game results, scores, ATS margins, roles and prices
+      * current ML/spread/total roles and opening/current prices
+      * opponent mirrors of the prior-state fields
+      * H2H meeting state and schedule-density fields
+      * deterministic Pathi and Big Al rule flags
+
+    Rows without a completed score can be appended for upcoming games. Their prior
+    state remains leakage-safe because all historical calculations use shift(1).
+    """
+    if df_in is None or df_in.empty:
+        return pd.DataFrame(columns=["Sport", "Game_Key", "Team"])
+
+    d = df_in.copy()
+    d.columns = [str(c).strip() for c in d.columns]
+    # V12.0.2: flatten nullable BigQuery numerics before any rule/state math.
+    d = _sys_normalize_nullable_numeric_frame(d)
+
+    required = ["Game_Key", "Market", "Outcome"]
+    if any(c not in d.columns for c in required):
+        return pd.DataFrame(columns=["Sport", "Game_Key", "Team"])
+
+    d["Sport"] = d.get("Sport", "").astype(str).str.upper().str.strip()
+    d["Game_Key"] = d["Game_Key"].astype(str).str.lower().str.strip()
+    d["Market"] = d["Market"].astype(str).map(_sys_norm_market)
+    d["Outcome_Norm"] = d["Outcome"].astype(str).str.lower().str.strip()
+    d["Home_Team_Norm"] = d.get("Home_Team_Norm", d.get("Home_Team", "")).astype(str).str.lower().str.strip()
+    d["Away_Team_Norm"] = d.get("Away_Team_Norm", d.get("Away_Team", "")).astype(str).str.lower().str.strip()
+    d["Game_Start"] = pd.to_datetime(d.get("Game_Start"), errors="coerce", utc=True)
+    if "Snapshot_Timestamp" in d.columns:
+        d["Snapshot_Timestamp"] = pd.to_datetime(d["Snapshot_Timestamp"], errors="coerce", utc=True)
+
+    # Normalize outcome aliases to actual team names when the source uses home/away.
+    d["Outcome_Team"] = np.where(
+        d["Outcome_Norm"].eq("home"), d["Home_Team_Norm"],
+        np.where(d["Outcome_Norm"].eq("away"), d["Away_Team_Norm"], d["Outcome_Norm"])
+    )
+
+    # ------------------------------------------------------------------
+    # Game-level scaffold + optional metadata.
+    # ------------------------------------------------------------------
+    score_home = _sys_num_series(d, "Score_Home_Score", "Home_Score", "Score_Home")
+    score_away = _sys_num_series(d, "Score_Away_Score", "Away_Score", "Score_Away")
+    d["__Score_Home"] = score_home
+    d["__Score_Away"] = score_away
+
+    meta_candidates = [
+        "Week", "Week_Number", "Game_Week", "Season", "Season_Type", "Game_Type",
+        "Is_Preseason", "Is_Postseason", "Is_Playoffs", "Is_Regular_Season", "Is_Finals",
+        "Is_Conference_Game", "Home_Conference", "Away_Conference",
+    "Season_Stage", "Tournament_Type", "Round_Name",
+    "Is_Cup", "Is_PlayIn", "Is_Bowl", "Is_Conference_Tournament", "Is_Neutral_Site",
+    "Is_Division_Game", "Home_Division", "Away_Division",
+    "Home_Subdivision", "Away_Subdivision", "Home_League_Group", "Away_League_Group",
+    "Regular_Season_Final_Week",
+        "Home_Is_Defending_Champion", "Away_Is_Defending_Champion",
+        "Home_Prior_Season_Playoff", "Away_Prior_Season_Playoff",
+        "Home_Is_Final_Home_Game", "Away_Is_Final_Home_Game", "Is_Final_Home_Game",
+        "Home_Eliminated_With_Loss", "Away_Eliminated_With_Loss",
+        "Home_Would_Be_Eliminated_With_Loss", "Away_Would_Be_Eliminated_With_Loss",
+        "Series_Game_Number", "Home_Series_Wins", "Away_Series_Wins",
+        "Revenge_Flag",
+    ]
+    game_cols = ["Sport", "Game_Key", "Game_Start", "Home_Team_Norm", "Away_Team_Norm", "__Score_Home", "__Score_Away"]
+    game_cols += [c for c in meta_candidates if c in d.columns and c not in game_cols]
+    games = (
+        d[game_cols]
+        .sort_values("Game_Start")
+        .drop_duplicates("Game_Key", keep="last")
+        .copy()
+    )
+    games["Season"] = _sys_num_series(games, "Season", default=np.nan).replace([np.inf, -np.inf], np.nan)
+    # Sport-aware season fallback. Calendar-year grouping breaks NBA/NCAAB and
+    # January NFL/NCAAF games when an explicit Season field is unavailable.
+    _yr = games["Game_Start"].dt.year.astype("float64")
+    _mo = games["Game_Start"].dt.month.astype("float64")
+    _sp = games["Sport"].astype(str).str.upper()
+    _season_fallback = _yr.copy()
+    _season_fallback = np.where(_sp.isin(["NBA", "NCAAB", "NHL"]) & _mo.le(6), _yr - 1, _season_fallback)
+    _season_fallback = np.where(_sp.isin(["NFL", "NCAAF"]) & _mo.le(3), _yr - 1, _season_fallback)
+    _season_safe = games["Season"].fillna(pd.Series(_season_fallback, index=games.index)).replace([np.inf, -np.inf], np.nan)
+    games["Season"] = _sys_float64_series(_season_safe.round(), games.index)
+    games["Week_Number"] = _sys_num_series(games, "Week_Number", "Week", "Game_Week")
+
+    # Combine all stage descriptors.  Explicit Boolean fields always win; text is
+    # only a fallback.  The BigQuery season calendar should populate the exact
+    # flags because boundary months (NBA/NCAAB April, WNBA September, etc.) overlap.
+    _stage_parts = []
+    for _c in ("Season_Type", "Game_Type", "Season_Stage", "Tournament_Type", "Round_Name"):
+        if _c in games.columns:
+            _stage_parts.append(games[_c].astype("string").fillna(""))
+    if _stage_parts:
+        stage_text = pd.concat(_stage_parts, axis=1).agg(" ".join, axis=1).str.lower()
+    else:
+        stage_text = pd.Series("", index=games.index, dtype="string")
+
+    games["Is_Preseason"] = _sys_bool_series(games, "Is_Preseason")
+    games["Is_Postseason"] = _sys_bool_series(games, "Is_Postseason", "Is_Playoffs")
+    games["Is_Regular_Season"] = _sys_bool_series(games, "Is_Regular_Season")
+    games["Is_Finals"] = _sys_bool_series(games, "Is_Finals")
+    games["Is_Cup"] = _sys_bool_series(games, "Is_Cup")
+    games["Is_PlayIn"] = _sys_bool_series(games, "Is_PlayIn")
+    games["Is_Bowl"] = _sys_bool_series(games, "Is_Bowl")
+    games["Is_Conference_Tournament"] = _sys_bool_series(games, "Is_Conference_Tournament")
+    games["Is_Neutral_Site"] = _sys_bool_series(games, "Is_Neutral_Site")
+
+    games.loc[games["Is_Preseason"].isna(), "Is_Preseason"] = stage_text.str.contains("preseason|exhibition", regex=True, na=False).astype(float)
+    games.loc[games["Is_Cup"].isna(), "Is_Cup"] = stage_text.str.contains(r"\bcup\b", regex=True, na=False).astype(float)
+    games.loc[games["Is_PlayIn"].isna(), "Is_PlayIn"] = stage_text.str.contains("play[- ]?in", regex=True, na=False).astype(float)
+    games.loc[games["Is_Bowl"].isna(), "Is_Bowl"] = stage_text.str.contains(r"\bbowl\b|\bcfp\b", regex=True, na=False).astype(float)
+    games.loc[games["Is_Conference_Tournament"].isna(), "Is_Conference_Tournament"] = stage_text.str.contains("conference tournament", regex=False, na=False).astype(float)
+    games.loc[games["Is_Finals"].isna(), "Is_Finals"] = stage_text.str.contains(r"\bfinals\b|championship series", regex=True, na=False).astype(float)
+
+    _post_from_text = (
+        stage_text.str.contains("playoff|postseason|play[- ]?in|conference tournament", regex=True, na=False)
+        | games["Is_Bowl"].fillna(0).eq(1)
+    )
+    games.loc[games["Is_Postseason"].isna(), "Is_Postseason"] = _post_from_text.astype(float)
+    games.loc[games["Is_Regular_Season"].isna(), "Is_Regular_Season"] = (
+        (games["Is_Preseason"].fillna(0) == 0) &
+        (games["Is_Postseason"].fillna(0) == 0)
+    ).astype(float)
+
+    # Conference/division/subdivision can be supplied explicitly or inferred from
+    # the team-season reference table exposed through the Big Al context view.
+    games["Is_Conference_Game"] = _sys_bool_series(games, "Is_Conference_Game")
+    if "Home_Conference" in games.columns and "Away_Conference" in games.columns:
+        hc = games["Home_Conference"].astype("string").fillna("").str.lower().str.strip()
+        ac = games["Away_Conference"].astype("string").fillna("").str.lower().str.strip()
+        inf = hc.ne("") & ac.ne("") & hc.ne("nan") & ac.ne("nan")
+        games.loc[games["Is_Conference_Game"].isna() & inf, "Is_Conference_Game"] = hc.eq(ac).astype(float)
+
+    games["Is_Division_Game"] = _sys_bool_series(games, "Is_Division_Game")
+    if "Home_Division" in games.columns and "Away_Division" in games.columns:
+        hd = games["Home_Division"].astype("string").fillna("").str.lower().str.strip()
+        ad = games["Away_Division"].astype("string").fillna("").str.lower().str.strip()
+        infd = hd.ne("") & ad.ne("") & hd.ne("nan") & ad.ne("nan")
+        games.loc[games["Is_Division_Game"].isna() & infd, "Is_Division_Game"] = hd.eq(ad).astype(float)
+
+    if "Home_Subdivision" in games.columns and "Away_Subdivision" in games.columns:
+        hs = games["Home_Subdivision"].astype("string").fillna("").str.lower().str.strip()
+        ass = games["Away_Subdivision"].astype("string").fillna("").str.lower().str.strip()
+        _sub_known = hs.ne("") & ass.ne("") & hs.ne("nan") & ass.ne("nan") & hs.ne("<na>") & ass.ne("<na>")
+        games["Same_Subdivision"] = np.where(
+            _sub_known,
+            hs.eq(ass).astype(float),
+            np.nan,
+        )
+    else:
+        games["Same_Subdivision"] = np.nan
+        _sub_known = pd.Series(False, index=games.index)
+
+    if "Home_League_Group" in games.columns and "Away_League_Group" in games.columns:
+        hlg = games["Home_League_Group"].astype("string").fillna("").str.lower().str.strip()
+        alg = games["Away_League_Group"].astype("string").fillna("").str.lower().str.strip()
+        _lg_known = hlg.ne("") & alg.ne("") & hlg.ne("nan") & alg.ne("nan") & hlg.ne("<na>") & alg.ne("<na>")
+        games["Same_League_Group"] = np.where(
+            _lg_known,
+            hlg.eq(alg).astype(float),
+            np.nan,
+        )
+    else:
+        games["Same_League_Group"] = np.nan
+        _lg_known = pd.Series(False, index=games.index)
+
+    # Explicit readiness lets the learned model distinguish "different" from
+    # "alignment unavailable" without treating missing metadata as a negative.
+    games["Conference_Context_Known"] = pd.to_numeric(
+        games.get("Is_Conference_Game"), errors="coerce"
+    ).notna().astype("int8")
+    games["Division_Context_Known"] = pd.to_numeric(
+        games.get("Is_Division_Game"), errors="coerce"
+    ).notna().astype("int8")
+    games["Subdivision_Context_Known"] = pd.Series(_sub_known, index=games.index).astype("int8")
+    games["League_Group_Context_Known"] = pd.Series(_lg_known, index=games.index).astype("int8")
+
+    games["Actual_Game_Total"] = games["__Score_Home"] + games["__Score_Away"]
+    games["Pair_Key"] = games.apply(
+        lambda r: "|".join(sorted([str(r.get("Home_Team_Norm", "")), str(r.get("Away_Team_Norm", ""))])), axis=1
+    )
+    games = games.sort_values(["Sport", "Season", "Pair_Key", "Game_Start", "Game_Key"])
+    # V12.0.4: pandas GroupBy drops NA keys by default.  Rows whose Season
+    # cannot be inferred (for example a malformed/upcoming row with no usable
+    # Game_Start) therefore receive NaN from cumcount(), and a direct int16
+    # cast raises IntCastingNaNError.  Keep the unknown-season group in the
+    # operation and still pass the count through the shared NA/inf-safe caster.
+    games["Season_H2H_Meeting_Number"] = _sys_int_flag(
+        games.groupby(["Sport", "Season", "Pair_Key"], sort=False, dropna=False).cumcount() + 1,
+        games.index,
+        "int16",
+    )
+    first_total = games.groupby(
+        ["Sport", "Season", "Pair_Key"], sort=False, dropna=False
+    )["Actual_Game_Total"].transform("first")
+    games["First_Meeting_Actual_Total_Prior"] = np.where(
+        games["Season_H2H_Meeting_Number"] >= 2, first_total, np.nan
+    )
+
+    # ------------------------------------------------------------------
+    # Long team/game scaffold.
+    # ------------------------------------------------------------------
+    common_cols = [c for c in games.columns if c not in ["Home_Team_Norm", "Away_Team_Norm"]]
+    home = games[common_cols + ["Home_Team_Norm", "Away_Team_Norm"]].copy()
+    home["Team"] = home["Home_Team_Norm"]
+    home["Opponent"] = home["Away_Team_Norm"]
+    home["Is_Home"] = 1
+    home["Points_For"] = home["__Score_Home"]
+    home["Points_Against"] = home["__Score_Away"]
+
+    away = games[common_cols + ["Home_Team_Norm", "Away_Team_Norm"]].copy()
+    away["Team"] = away["Away_Team_Norm"]
+    away["Opponent"] = away["Home_Team_Norm"]
+    away["Is_Home"] = 0
+    away["Points_For"] = away["__Score_Away"]
+    away["Points_Against"] = away["__Score_Home"]
+
+    tg = pd.concat([home, away], ignore_index=True)
+    tg = _sys_normalize_nullable_numeric_frame(tg)
+    tg["SU_Margin"] = tg["Points_For"] - tg["Points_Against"]
+    tg["SU_Win"] = np.where(tg["SU_Margin"].notna(), (tg["SU_Margin"] > 0).astype(float), np.nan)
+    tg["SU_Loss"] = np.where(tg["SU_Margin"].notna(), (tg["SU_Margin"] < 0).astype(float), np.nan)
+
+    # Team-specific optional metadata from home/away fields.
+    tg["Team_Is_Defending_Champion"] = np.where(
+        tg["Is_Home"].eq(1),
+        _sys_bool_series(tg, "Home_Is_Defending_Champion"),
+        _sys_bool_series(tg, "Away_Is_Defending_Champion"),
+    )
+    tg["Opponent_Is_Defending_Champion"] = np.where(
+        tg["Is_Home"].eq(1),
+        _sys_bool_series(tg, "Away_Is_Defending_Champion"),
+        _sys_bool_series(tg, "Home_Is_Defending_Champion"),
+    )
+    tg["Team_Prior_Season_Playoff"] = np.where(
+        tg["Is_Home"].eq(1),
+        _sys_bool_series(tg, "Home_Prior_Season_Playoff"),
+        _sys_bool_series(tg, "Away_Prior_Season_Playoff"),
+    )
+    tg["Opponent_Prior_Season_Playoff"] = np.where(
+        tg["Is_Home"].eq(1),
+        _sys_bool_series(tg, "Away_Prior_Season_Playoff"),
+        _sys_bool_series(tg, "Home_Prior_Season_Playoff"),
+    )
+    tg["Is_Final_Home_Game"] = _sys_bool_series(tg, "Is_Final_Home_Game")
+    if "Home_Is_Final_Home_Game" in tg.columns:
+        tg.loc[tg["Is_Home"].eq(1), "Is_Final_Home_Game"] = _sys_bool_series(tg, "Home_Is_Final_Home_Game")
+    tg["Team_Eliminated_With_Loss"] = np.where(
+        tg["Is_Home"].eq(1),
+        _sys_bool_series(tg, "Home_Eliminated_With_Loss", "Home_Would_Be_Eliminated_With_Loss"),
+        _sys_bool_series(tg, "Away_Eliminated_With_Loss", "Away_Would_Be_Eliminated_With_Loss"),
+    )
+    tg["Opponent_Eliminated_With_Loss"] = np.where(
+        tg["Is_Home"].eq(1),
+        _sys_bool_series(tg, "Away_Eliminated_With_Loss", "Away_Would_Be_Eliminated_With_Loss"),
+        _sys_bool_series(tg, "Home_Eliminated_With_Loss", "Home_Would_Be_Eliminated_With_Loss"),
+    )
+    tg["Team_Series_Wins"] = np.where(
+        tg["Is_Home"].eq(1), _sys_num_series(tg, "Home_Series_Wins"), _sys_num_series(tg, "Away_Series_Wins")
+    )
+    tg["Opp_Series_Wins"] = np.where(
+        tg["Is_Home"].eq(1), _sys_num_series(tg, "Away_Series_Wins"), _sys_num_series(tg, "Home_Series_Wins")
+    )
+
+    # ------------------------------------------------------------------
+    # Big Al conference/week context.
+    #
+    # Public Big Al material repeatedly treats week/game number, home/road,
+    # conference/non-conference and division relationships as meaningful
+    # situational dimensions.  These are generic, leakage-safe model features;
+    # they do NOT claim to reproduce proprietary Big Al formulas.
+    # ------------------------------------------------------------------
+    _wk = pd.to_numeric(tg.get("Week_Number"), errors="coerce")
+    _conf = pd.to_numeric(tg.get("Is_Conference_Game"), errors="coerce")
+    _div = pd.to_numeric(tg.get("Is_Division_Game"), errors="coerce")
+    _same_sub = pd.to_numeric(tg.get("Same_Subdivision"), errors="coerce")
+    _same_lg = pd.to_numeric(tg.get("Same_League_Group"), errors="coerce")
+    _home_ctx = pd.to_numeric(tg.get("Is_Home"), errors="coerce")
+    _neutral_ctx = pd.to_numeric(tg.get("Is_Neutral_Site"), errors="coerce")
+
+    _week_known = _wk.notna()
+    _conf_known = _conf.notna()
+    _div_known = _div.notna()
+    _sub_known_tg = _same_sub.notna()
+    _lg_known_tg = _same_lg.notna()
+
+    tg["BigAl_Context_Week_Number"] = _wk.astype("float32")
+    tg["BigAl_Context_Week_Known"] = _week_known.astype("int8")
+    tg["BigAl_Context_Week_1"] = (_week_known & _wk.eq(1)).astype("int8")
+    tg["BigAl_Context_Week_2"] = (_week_known & _wk.eq(2)).astype("int8")
+    tg["BigAl_Context_Week_3_4"] = (_week_known & _wk.between(3, 4)).astype("int8")
+    tg["BigAl_Context_Week_5_8"] = (_week_known & _wk.between(5, 8)).astype("int8")
+    tg["BigAl_Context_Week_9_Plus"] = (_week_known & _wk.ge(9)).astype("int8")
+
+    tg["BigAl_Context_Conference_Known"] = _conf_known.astype("int8")
+    tg["BigAl_Context_Is_Conference_Game"] = (_conf_known & _conf.eq(1)).astype("int8")
+    tg["BigAl_Context_Is_NonConference_Game"] = (_conf_known & _conf.eq(0)).astype("int8")
+    tg["BigAl_Context_Division_Known"] = _div_known.astype("int8")
+    tg["BigAl_Context_Is_Division_Game"] = (_div_known & _div.eq(1)).astype("int8")
+    tg["BigAl_Context_Same_Conference_Different_Division"] = (
+        _conf_known & _conf.eq(1) & _div_known & _div.eq(0)
+    ).astype("int8")
+
+    tg["BigAl_Context_Subdivision_Known"] = _sub_known_tg.astype("int8")
+    tg["BigAl_Context_Same_Subdivision"] = (_sub_known_tg & _same_sub.eq(1)).astype("int8")
+    tg["BigAl_Context_Cross_Subdivision"] = (_sub_known_tg & _same_sub.eq(0)).astype("int8")
+
+    tg["BigAl_Context_League_Group_Known"] = _lg_known_tg.astype("int8")
+    tg["BigAl_Context_Same_League_Group"] = (_lg_known_tg & _same_lg.eq(1)).astype("int8")
+    tg["BigAl_Context_Cross_League_Group"] = (_lg_known_tg & _same_lg.eq(0)).astype("int8")
+
+    tg["BigAl_Context_Is_Neutral_Site"] = (
+        _neutral_ctx.notna() & _neutral_ctx.eq(1)
+    ).astype("int8")
+    tg["BigAl_Context_Is_Home"] = (_home_ctx.eq(1)).astype("int8")
+    tg["BigAl_Context_Is_Away"] = (_home_ctx.eq(0)).astype("int8")
+
+    # Relationship x location interactions.
+    tg["BigAl_Context_Conference_Home"] = (
+        _conf_known & _conf.eq(1) & _home_ctx.eq(1)
+    ).astype("int8")
+    tg["BigAl_Context_Conference_Away"] = (
+        _conf_known & _conf.eq(1) & _home_ctx.eq(0)
+    ).astype("int8")
+    tg["BigAl_Context_NonConference_Home"] = (
+        _conf_known & _conf.eq(0) & _home_ctx.eq(1)
+    ).astype("int8")
+    tg["BigAl_Context_NonConference_Away"] = (
+        _conf_known & _conf.eq(0) & _home_ctx.eq(0)
+    ).astype("int8")
+    tg["BigAl_Context_Division_Home"] = (
+        _div_known & _div.eq(1) & _home_ctx.eq(1)
+    ).astype("int8")
+    tg["BigAl_Context_Division_Away"] = (
+        _div_known & _div.eq(1) & _home_ctx.eq(0)
+    ).astype("int8")
+
+    # Week x relationship/location interactions.  Week 1/2 are explicit because
+    # Big Al's public football systems frequently isolate those schedule spots.
+    _w1 = _week_known & _wk.eq(1)
+    _w2 = _week_known & _wk.eq(2)
+    _early = _week_known & _wk.between(1, 4)
+
+    tg["BigAl_Context_Week1_Home"] = (_w1 & _home_ctx.eq(1)).astype("int8")
+    tg["BigAl_Context_Week2_Home"] = (_w2 & _home_ctx.eq(1)).astype("int8")
+    tg["BigAl_Context_Week1_Conference"] = (_w1 & _conf_known & _conf.eq(1)).astype("int8")
+    tg["BigAl_Context_Week2_Conference"] = (_w2 & _conf_known & _conf.eq(1)).astype("int8")
+    tg["BigAl_Context_Week1_NonConference"] = (_w1 & _conf_known & _conf.eq(0)).astype("int8")
+    tg["BigAl_Context_Week2_NonConference"] = (_w2 & _conf_known & _conf.eq(0)).astype("int8")
+    tg["BigAl_Context_Week2_NonConference_Home"] = (
+        _w2 & _conf_known & _conf.eq(0) & _home_ctx.eq(1)
+    ).astype("int8")
+    tg["BigAl_Context_Early_Conference"] = (_early & _conf_known & _conf.eq(1)).astype("int8")
+    tg["BigAl_Context_Early_NonConference"] = (_early & _conf_known & _conf.eq(0)).astype("int8")
+
+    # ------------------------------------------------------------------
+    # Attach current/opening market roles.
+    # ------------------------------------------------------------------
+    h2h = _sys_pick_market_rows(d, "h2h")
+    if not h2h.empty:
+        h2h["Team"] = h2h["Outcome_Team"]
+        h2h["ML_Odds"] = _sys_num_series(h2h, "Odds_Price")
+        h2h["Opening_ML_Odds"] = _sys_num_series(h2h, "First_Odds", "First_Odds_Price", "Open_Odds", "Old_Odds")
+        h2h["ML_Imp_Prob"] = _sys_amer_prob(h2h["ML_Odds"])
+        h2h["Opening_ML_Imp_Prob"] = _sys_amer_prob(h2h["Opening_ML_Odds"])
+        denom = h2h.groupby("Game_Key")["ML_Imp_Prob"].transform("sum")
+        denom0 = h2h.groupby("Game_Key")["Opening_ML_Imp_Prob"].transform("sum")
+        h2h["ML_Fair_Prob"] = h2h["ML_Imp_Prob"] / denom.replace(0, np.nan)
+        h2h["Opening_ML_Fair_Prob"] = h2h["Opening_ML_Imp_Prob"] / denom0.replace(0, np.nan)
+        h2h["Is_ML_Dog"] = np.where(
+            h2h["ML_Fair_Prob"].notna(),
+            (h2h["ML_Fair_Prob"] < 0.5).astype(float),
+            np.where(h2h["ML_Odds"].notna(), (h2h["ML_Odds"] > 0).astype(float), np.nan),
+        )
+        h2h["Is_ML_Favorite"] = np.where(
+            h2h["ML_Fair_Prob"].notna(),
+            (h2h["ML_Fair_Prob"] > 0.5).astype(float),
+            np.where(h2h["ML_Odds"].notna(), (h2h["ML_Odds"] < 0).astype(float), np.nan),
+        )
+        h2h["Opening_Is_ML_Dog"] = np.where(
+            h2h["Opening_ML_Fair_Prob"].notna(),
+            (h2h["Opening_ML_Fair_Prob"] < 0.5).astype(float),
+            np.where(h2h["Opening_ML_Odds"].notna(), (h2h["Opening_ML_Odds"] > 0).astype(float), np.nan),
+        )
+        h2h_cols = [
+            "Game_Key", "Team", "ML_Odds", "Opening_ML_Odds", "ML_Fair_Prob",
+            "Opening_ML_Fair_Prob", "Is_ML_Dog", "Is_ML_Favorite", "Opening_Is_ML_Dog"
+        ]
+        tg = tg.merge(h2h[h2h_cols], on=["Game_Key", "Team"], how="left", validate="1:1")
+    else:
+        for c in ["ML_Odds", "Opening_ML_Odds", "ML_Fair_Prob", "Opening_ML_Fair_Prob", "Is_ML_Dog", "Is_ML_Favorite", "Opening_Is_ML_Dog"]:
+            tg[c] = np.nan
+
+    spr = _sys_pick_market_rows(d, "spreads")
+    if not spr.empty:
+        spr["Team"] = spr["Outcome_Team"]
+        spr["Spread_Value"] = _sys_num_series(spr, "Value")
+        spr["Opening_Spread"] = _sys_num_series(spr, "First_Line_Value", "Opening_Line", "Open_Value")
+        spr["Spread_Odds"] = _sys_num_series(spr, "Odds_Price")
+        spr["ATS_Hit_Raw"] = _sys_num_series(spr, "SHARP_HIT_BOOL")
+        spr["ATS_Cover_Margin"] = _sys_num_series(spr, "ATS_Cover_Margin")
+        spr_cols = ["Game_Key", "Team", "Spread_Value", "Opening_Spread", "Spread_Odds", "ATS_Hit_Raw", "ATS_Cover_Margin"]
+        tg = tg.merge(spr[spr_cols], on=["Game_Key", "Team"], how="left", validate="1:1")
+    else:
+        for c in ["Spread_Value", "Opening_Spread", "Spread_Odds", "ATS_Hit_Raw", "ATS_Cover_Margin"]:
+            tg[c] = np.nan
+
+
+    # Big Al relationship x current spread role.  PickDawgz/BigAl public titles
+    # repeatedly segment plays by conference/division and favorite/underdog role.
+    # Keep the ingredients explicit and let the model learn weights.
+    _ctx_spread = pd.to_numeric(tg.get("Spread_Value"), errors="coerce")
+    _ctx_dog = _ctx_spread.gt(0)
+    _ctx_fav = _ctx_spread.lt(0)
+    _ctx_pick = _ctx_spread.eq(0)
+    _ctx_conf = pd.to_numeric(tg.get("Is_Conference_Game"), errors="coerce")
+    _ctx_div = pd.to_numeric(tg.get("Is_Division_Game"), errors="coerce")
+    _ctx_home = pd.to_numeric(tg.get("Is_Home"), errors="coerce")
+
+    tg["BigAl_Context_Conference_Dog"] = (
+        _ctx_conf.eq(1) & _ctx_dog
+    ).astype("int8")
+    tg["BigAl_Context_Conference_Favorite"] = (
+        _ctx_conf.eq(1) & _ctx_fav
+    ).astype("int8")
+    tg["BigAl_Context_Conference_Pickem"] = (
+        _ctx_conf.eq(1) & _ctx_pick
+    ).astype("int8")
+    tg["BigAl_Context_Conference_Home_Dog"] = (
+        _ctx_conf.eq(1) & _ctx_home.eq(1) & _ctx_dog
+    ).astype("int8")
+    tg["BigAl_Context_Conference_Home_Favorite"] = (
+        _ctx_conf.eq(1) & _ctx_home.eq(1) & _ctx_fav
+    ).astype("int8")
+
+    tg["BigAl_Context_Division_Dog"] = (
+        _ctx_div.eq(1) & _ctx_dog
+    ).astype("int8")
+    tg["BigAl_Context_Division_Favorite"] = (
+        _ctx_div.eq(1) & _ctx_fav
+    ).astype("int8")
+    tg["BigAl_Context_Division_Home_Dog"] = (
+        _ctx_div.eq(1) & _ctx_home.eq(1) & _ctx_dog
+    ).astype("int8")
+    tg["BigAl_Context_Division_Home_Favorite"] = (
+        _ctx_div.eq(1) & _ctx_home.eq(1) & _ctx_fav
+    ).astype("int8")
+
+    tg["BigAl_Context_NonConference_Dog"] = (
+        _ctx_conf.eq(0) & _ctx_dog
+    ).astype("int8")
+    tg["BigAl_Context_NonConference_Favorite"] = (
+        _ctx_conf.eq(0) & _ctx_fav
+    ).astype("int8")
+
+    # If ATS cover margin was not stored, calculate team score margin + spread.
+    calc_ats_margin = tg["SU_Margin"] + tg["Spread_Value"]
+    tg["ATS_Cover_Margin"] = pd.to_numeric(tg["ATS_Cover_Margin"], errors="coerce").where(lambda s: s.notna(), calc_ats_margin)
+    tg["ATS_Win"] = np.where(
+        tg["ATS_Hit_Raw"].notna(),
+        (tg["ATS_Hit_Raw"] > 0.5).astype(float),
+        np.where(tg["ATS_Cover_Margin"].notna(), (tg["ATS_Cover_Margin"] > 0).astype(float), np.nan),
+    )
+    tg["ATS_Loss"] = np.where(
+        tg["ATS_Cover_Margin"].notna(), (tg["ATS_Cover_Margin"] < 0).astype(float),
+        np.where(tg["ATS_Win"].notna(), (tg["ATS_Win"] < 0.5).astype(float), np.nan),
+    )
+
+    tot = _sys_pick_market_rows(d, "totals")
+    if not tot.empty:
+        over = tot[tot["Outcome_Norm"].eq("over")].copy()
+        if over.empty:
+            over = tot.sort_values("Game_Key").drop_duplicates("Game_Key", keep="first")
+        over["Current_Total"] = _sys_num_series(over, "Value")
+        over["Opening_Total"] = _sys_num_series(over, "First_Line_Value", "Opening_Line", "Open_Value")
+        tot_map = over[["Game_Key", "Current_Total", "Opening_Total"]].drop_duplicates("Game_Key")
+        tg = tg.merge(tot_map, on="Game_Key", how="left", validate="many_to_one")
+    else:
+        tg["Current_Total"] = np.nan
+        tg["Opening_Total"] = np.nan
+
+    # Carry current revenge flag if it exists at team/outcome grain.
+    if "Revenge_Flag" in d.columns:
+        side = d[d["Market"].isin(["h2h", "spreads"])].copy()
+        side["Team"] = side["Outcome_Team"]
+        side["Revenge_Flag_Current"] = _sys_num_series(side, "Revenge_Flag")
+        side = side.sort_values("Snapshot_Timestamp" if "Snapshot_Timestamp" in side.columns else "Game_Start").drop_duplicates(["Game_Key", "Team"], keep="last")
+        tg = tg.merge(side[["Game_Key", "Team", "Revenge_Flag_Current"]], on=["Game_Key", "Team"], how="left", validate="1:1")
+    else:
+        tg["Revenge_Flag_Current"] = np.nan
+
+    # ------------------------------------------------------------------
+    # Prior-only chronological state.
+    # ------------------------------------------------------------------
+    tg = tg.sort_values(["Sport", "Season", "Team", "Game_Start", "Game_Key"]).reset_index(drop=True)
+    grp = ["Sport", "Season", "Team"]
+    tg["Team_Game_Number"] = _sys_int_flag(
+        tg.groupby(grp, sort=False, dropna=False).cumcount() + 1, tg.index, "int16"
+    )
+
+    # Team game number is more robust than calendar week when byes exist.  The
+    # public Big Al NCAA Week-2 example is explicitly a team's second game.
+    _tgn = pd.to_numeric(tg.get("Team_Game_Number"), errors="coerce")
+    _wk_ctx = pd.to_numeric(tg.get("Week_Number"), errors="coerce")
+    _conf_ctx = pd.to_numeric(tg.get("Is_Conference_Game"), errors="coerce")
+    _home_ctx2 = pd.to_numeric(tg.get("Is_Home"), errors="coerce")
+
+    tg["BigAl_Context_Team_Game_Number"] = _tgn.astype("float32")
+    tg["BigAl_Context_Team_Game_1"] = _tgn.eq(1).astype("int8")
+    tg["BigAl_Context_Team_Game_2"] = _tgn.eq(2).astype("int8")
+    tg["BigAl_Context_Team_Game_3_4"] = _tgn.between(3, 4).astype("int8")
+    tg["BigAl_Context_Team_Game_5_Plus"] = _tgn.ge(5).astype("int8")
+
+    _week_game_gap = _wk_ctx - _tgn
+    tg["BigAl_Context_Week_Game_Gap"] = _week_game_gap.astype("float32")
+    tg["BigAl_Context_Had_Bye_Proxy"] = (
+        _week_game_gap.notna() & _week_game_gap.ge(1)
+    ).astype("int8")
+
+    tg["BigAl_Context_Game2_NonConference_Home"] = (
+        _tgn.eq(2) & _conf_ctx.eq(0) & _home_ctx2.eq(1)
+    ).astype("int8")
+    tg["BigAl_Context_Game2_Conference_Home"] = (
+        _tgn.eq(2) & _conf_ctx.eq(1) & _home_ctx2.eq(1)
+    ).astype("int8")
+
+    prior_n = tg.groupby(grp, sort=False, dropna=False).cumcount().astype(float)
+    prior_wins = tg["SU_Win"].fillna(0).groupby([tg[c] for c in grp], sort=False, dropna=False).cumsum() - tg["SU_Win"].fillna(0)
+    tg["WinPct_Prior_System"] = prior_wins / prior_n.replace(0, np.nan)
+
+    # Big Al ALL Access research (DB-only proxy):
+    # In the 6/23/25 Arizona/Chicago ALL Access discussion, Big Al emphasized
+    # recent form improving materially versus full-season form.  The public
+    # discussion used pitcher metrics that are not in this database, so we do
+    # NOT recreate those metrics.  Instead, expose the same *concept* at the
+    # team level using strictly prior SU results already stored in our scores.
+    # This is an ENHANCER/proxy, never labeled as an exact Big Al system.
+    _su_numeric = pd.to_numeric(tg["SU_Win"], errors="coerce")
+    _recent5_su = (
+        _su_numeric.groupby([tg[c] for c in grp], sort=False, dropna=False)
+        .transform(lambda x: x.shift(1).rolling(5, min_periods=3).mean())
+    )
+    _is_mlb_state = tg["Sport"].astype(str).str.upper().eq("MLB")
+    _season_prior = pd.to_numeric(tg["WinPct_Prior_System"], errors="coerce")
+    _recent_delta = _recent5_su - _season_prior
+
+    tg["BigAl_MLB_Recent5_SU_WinPct_Prior"] = _recent5_su.where(_is_mlb_state).astype("float32")
+    tg["BigAl_MLB_Recent_vs_Season_WinPct_Delta"] = _recent_delta.where(_is_mlb_state).astype("float32")
+
+    tg["Days_Since_Last_Game_System"] = (
+        tg.groupby(grp, sort=False, dropna=False)["Game_Start"].diff().dt.total_seconds().div(86400.0)
+    )
+
+    # Canonical leakage-safe schedule-density state at physical team-game grain.
+    # This belongs here (rather than market/book grain) so every team row has a
+    # true opponent-comparable schedule state. Counts include PRIOR games only.
+    for _sched_days in (2, 4, 7):
+        _sched_col = f"Games_Last_{_sched_days}_Days_System"
+        _sched_counts = np.zeros(len(tg), dtype=np.int16)
+        for _, _idx_arr in tg.groupby(grp, sort=False, dropna=False).indices.items():
+            _idx_arr = np.asarray(_idx_arr, dtype=np.int64)
+            _times = pd.to_datetime(tg.loc[_idx_arr, "Game_Start"], errors="coerce", utc=True)
+            _t_ns = _times.astype("int64").to_numpy()
+            _valid = _times.notna().to_numpy()
+            if not _valid.any():
+                continue
+            # Group is already chronological. Invalid timestamps remain zero.
+            _cut = _t_ns - np.int64(_sched_days) * np.int64(86400 * 1_000_000_000)
+            _left = np.searchsorted(_t_ns, _cut, side="left")
+            _pos = np.arange(len(_idx_arr), dtype=np.int64)
+            _cnt = (_pos - _left).astype(np.int16)
+            _cnt[~_valid] = 0
+            _sched_counts[_idx_arr] = _cnt
+        tg[_sched_col] = _sched_counts.astype("int16")
+
+    tg["Is_B2B_System"] = (
+        pd.to_numeric(tg["Days_Since_Last_Game_System"], errors="coerce").le(1.0)
+        & pd.to_numeric(tg["Days_Since_Last_Game_System"], errors="coerce").notna()
+    ).astype("int8")
+    tg["Is_3in4_System"] = (
+        pd.to_numeric(tg["Games_Last_4_Days_System"], errors="coerce").ge(2)
+    ).astype("int8")
+
+    # Canonical RECENT bye/extra-rest state.  The older BigAl_Context_Had_Bye_Proxy
+    # is cumulative after a missed scheduled week (Week_Number - Team_Game_Number)
+    # and therefore is useful as broad historical context but is not a valid
+    # "coming off a bye" vote.  This field is one-game-local and prior-only.
+    _week_gap_now = (
+        pd.to_numeric(tg.get("Week_Number"), errors="coerce")
+        - pd.to_numeric(tg.get("Team_Game_Number"), errors="coerce")
+    )
+    _week_gap_prev = _week_gap_now.groupby([tg[c] for c in grp], sort=False, dropna=False).shift(1)
+    _days_rest_sched = pd.to_numeric(tg["Days_Since_Last_Game_System"], errors="coerce")
+    _football_sched = tg["Sport"].astype(str).str.upper().isin(["NFL", "NCAAF", "CFL"])
+    tg["Had_Bye_Last_Game_System"] = (
+        _football_sched
+        & (
+            (_week_gap_now.notna() & _week_gap_prev.notna() & _week_gap_now.gt(_week_gap_prev))
+            | _days_rest_sched.ge(10.0)
+        )
+    ).astype("int8")
+
+    # Exact consecutive streaks, not rolling counts.
+    tg["SU_Win_Streak_Prior"] = _sys_consecutive_prior(tg, "SU_Win", grp)
+    tg["SU_Loss_Streak_Prior"] = _sys_consecutive_prior(tg, "SU_Loss", grp)
+    tg["ATS_Win_Streak_Prior"] = _sys_consecutive_prior(tg, "ATS_Win", grp)
+    tg["ATS_Loss_Streak_Prior"] = _sys_consecutive_prior(tg, "ATS_Loss", grp)
+
+    # Big Al CBB streak-fade needs the winning streak that existed ENTERING
+    # the team's previous game.  This remains strictly prior-only.
+    tg["SU_Win_Streak_Entering_Previous_Game"] = (
+        tg.groupby(grp, sort=False, dropna=False)["SU_Win_Streak_Prior"].shift(1)
+    )
+
+    # Pathi football role/trend state. These are prior-only and leakage-safe.
+    _sv = pd.to_numeric(tg.get("Spread_Value"), errors="coerce")
+    tg["__fb_spread_dog"] = np.where(_sv.notna(), (_sv > 0).astype(float), np.nan)
+    tg["__fb_spread_fav"] = np.where(_sv.notna(), (_sv < 0).astype(float), np.nan)
+
+    def _prior_cond_rate(mask: pd.Series, window: int | None = None) -> pd.Series:
+        tmp = pd.to_numeric(tg["ATS_Win"], errors="coerce").where(mask)
+        if window is None:
+            return tmp.groupby([tg[c] for c in grp], sort=False, dropna=False).transform(
+                lambda s: s.shift(1).expanding(min_periods=1).mean()
+            )
+        return tmp.groupby([tg[c] for c in grp], sort=False, dropna=False).transform(
+            lambda s: s.shift(1).rolling(window, min_periods=1).mean()
+        )
+
+    _dog = pd.Series(tg["__fb_spread_dog"], index=tg.index).eq(1)
+    _fav = pd.Series(tg["__fb_spread_fav"], index=tg.index).eq(1)
+    _home = pd.to_numeric(tg["Is_Home"], errors="coerce").eq(1)
+    _road = pd.to_numeric(tg["Is_Home"], errors="coerce").eq(0)
+
+    tg["Pathi_FB_Team_ATS_As_Dog"] = _prior_cond_rate(_dog)
+    tg["Pathi_FB_Team_ATS_As_Favorite"] = _prior_cond_rate(_fav)
+    tg["Pathi_FB_Team_ATS_Home_Dog"] = _prior_cond_rate(_dog & _home)
+    tg["Pathi_FB_Team_ATS_Road_Dog"] = _prior_cond_rate(_dog & _road)
+    tg["Pathi_FB_Team_ATS_Home_Favorite"] = _prior_cond_rate(_fav & _home)
+    tg["Pathi_FB_Team_ATS_Road_Favorite"] = _prior_cond_rate(_fav & _road)
+
+    _dog5, _fav5 = _prior_cond_rate(_dog, 5), _prior_cond_rate(_fav, 5)
+    _dog10, _fav10 = _prior_cond_rate(_dog, 10), _prior_cond_rate(_fav, 10)
+    tg["Pathi_FB_Team_Role_ATS_Last5"] = np.where(_dog, _dog5, np.where(_fav, _fav5, np.nan))
+    tg["Pathi_FB_Team_Role_ATS_Last10"] = np.where(_dog, _dog10, np.where(_fav, _fav10, np.nan))
+    tg["Pathi_FB_Team_Role_ATS_Season"] = np.where(
+        _dog, tg["Pathi_FB_Team_ATS_As_Dog"],
+        np.where(_fav, tg["Pathi_FB_Team_ATS_As_Favorite"], np.nan)
+    )
+    tg["Pathi_FB_RoleTrend_DataReady"] = (
+        tg["Sport"].astype(str).str.upper().isin(["NFL", "NCAAF"]) &
+        _sv.notna() & pd.to_numeric(tg["Pathi_FB_Team_Role_ATS_Season"], errors="coerce").notna()
+    ).astype("int8")
+
+    # Previous-game fields.
+    prev_base = [
+        "Opponent", "SU_Win", "SU_Loss", "SU_Margin", "Points_For", "Points_Against",
+        "ATS_Win", "ATS_Loss", "ATS_Cover_Margin", "ML_Odds", "Is_ML_Dog", "Is_ML_Favorite",
+        "Spread_Value", "Is_Home", "Opponent_Is_Defending_Champion",
+    ]
+    for lag in (1, 2, 3):
+        for col in prev_base:
+            if col in tg.columns:
+                name = f"Prev{'' if lag == 1 else lag}_{col}"
+                tg[name] = tg.groupby(grp, sort=False, dropna=False)[col].shift(lag)
+
+    tg["Prev_Is_Road_Favorite"] = (
+        (pd.to_numeric(tg.get("Prev_Is_Home"), errors="coerce") == 0) &
+        (pd.to_numeric(tg.get("Prev_Is_ML_Favorite"), errors="coerce") == 1)
+    ).astype("int8")
+    tg["Prev_Is_Road_Dog_9Plus"] = (
+        (pd.to_numeric(tg.get("Prev_Is_Home"), errors="coerce") == 0) &
+        (pd.to_numeric(tg.get("Prev_Spread_Value"), errors="coerce") >= 9.0)
+    ).astype("int8")
+
+    # Rolling / expanding profile statistics prior to current game.
+    def _prior_roll_mean(col, window):
+        return tg.groupby(grp, sort=False, dropna=False)[col].transform(
+            lambda s: pd.to_numeric(s, errors="coerce").shift(1).rolling(window, min_periods=1).mean()
+        )
+
+    tg["Dog_Rate_Last10_Prior"] = _prior_roll_mean("Is_ML_Dog", 10)
+    _dog_rate = pd.to_numeric(tg["Dog_Rate_Last10_Prior"], errors="coerce")
+    _cur_spread = pd.to_numeric(tg.get("Spread_Value"), errors="coerce")
+    # "Usually" threshold is our engineering definition (70% of last 10 roles), not a Pathi quote.
+    tg["Pathi_FB_Usually_Dog_Now_Favorite"] = ((_dog_rate >= 0.70) & (_cur_spread < 0)).astype("int8")
+    tg["Pathi_FB_Usually_Favorite_Now_Dog"] = ((_dog_rate <= 0.30) & (_cur_spread > 0)).astype("int8")
+    tg["Pathi_FB_Dog_Rate_Last10_Prior"] = _dog_rate.astype("float32")
+    tg["Avg_Points_For_Prior"] = tg.groupby(grp, sort=False, dropna=False)["Points_For"].transform(
+        lambda s: pd.to_numeric(s, errors="coerce").shift(1).expanding(min_periods=1).mean()
+    )
+
+    # Road-favorite unit ROI prior (one unit risked per qualifying game).
+    odds = pd.to_numeric(tg["ML_Odds"], errors="coerce")
+    payout = np.where(odds > 0, odds / 100.0, np.where(odds < 0, 100.0 / np.abs(odds), np.nan))
+    rf = (tg["Is_Home"].eq(0) & pd.to_numeric(tg["Is_ML_Favorite"], errors="coerce").eq(1))
+    unit_profit = np.where(tg["SU_Win"].eq(1), payout, np.where(tg["SU_Loss"].eq(1), -1.0, np.nan))
+    tg["__rf_game"] = rf.astype(float)
+    tg["__rf_profit"] = np.where(rf, unit_profit, 0.0)
+    rf_games_cum = tg["__rf_game"].groupby([tg[c] for c in grp], sort=False, dropna=False).cumsum() - tg["__rf_game"]
+    rf_profit_cum = tg["__rf_profit"].groupby([tg[c] for c in grp], sort=False, dropna=False).cumsum() - tg["__rf_profit"]
+    tg["Road_Favorite_ROI_Prior"] = rf_profit_cum / rf_games_cum.replace(0, np.nan)
+    tg.drop(columns=["__rf_game", "__rf_profit"], inplace=True, errors="ignore")
+
+
+    # Additional Pathi/Big Al model state: price normalization, role ROI, revenge depth, ATS extremes.
+    mlp = _sys_amer_prob(pd.to_numeric(tg.get("ML_Odds"), errors="coerce"))
+    tg["__ml_imp_prob_hist"] = mlp
+    def _prior_roll(col, window, stat="mean"):
+        def fn(s):
+            x=pd.to_numeric(s, errors="coerce").shift(1).rolling(window, min_periods=1)
+            return getattr(x, stat)()
+        return tg.groupby(grp, sort=False, dropna=False)[col].transform(fn)
+    tg["Current_ImpliedProb_vs_Last10_Avg"] = mlp - _prior_roll("__ml_imp_prob_hist",10,"mean")
+    tg["Current_ImpliedProb_vs_Last10_Median"] = mlp - _prior_roll("__ml_imp_prob_hist",10,"median")
+    tg["Role_Price_Shift"] = tg["Current_ImpliedProb_vs_Last10_Avg"]
+    _mu = _prior_roll("__ml_imp_prob_hist",10,"mean"); _sd = _prior_roll("__ml_imp_prob_hist",10,"std")
+    tg["ML_Price_ZScore_vs_TeamHistory"] = (mlp-_mu)/_sd.replace(0,np.nan)
+
+    # One-unit moneyline ROI, always prior-only.
+    _od = pd.to_numeric(tg.get("ML_Odds"), errors="coerce")
+    _pay = np.where(_od>0,_od/100.0,np.where(_od<0,100.0/np.abs(_od),np.nan))
+    _profit = pd.Series(np.where(tg["SU_Win"].eq(1),_pay,np.where(tg["SU_Loss"].eq(1),-1.0,np.nan)), index=tg.index)
+    tg["__ml_profit"]=_profit
+    def _prior_roi(mask, window=None):
+        p=tg["__ml_profit"].where(mask); played=p.notna().astype(float)
+        if window is None:
+            ps=p.fillna(0).groupby([tg[c] for c in grp],sort=False,dropna=False).cumsum()-p.fillna(0)
+            ns=played.groupby([tg[c] for c in grp],sort=False,dropna=False).cumsum()-played
+        else:
+            ps=p.fillna(0).groupby([tg[c] for c in grp],sort=False,dropna=False).transform(lambda s:s.shift(1).rolling(window,min_periods=1).sum())
+            ns=played.groupby([tg[c] for c in grp],sort=False,dropna=False).transform(lambda s:s.shift(1).rolling(window,min_periods=1).sum())
+        return ps/ns.replace(0,np.nan)
+    _all=pd.Series(True,index=tg.index); _favml=pd.to_numeric(tg.get("Is_ML_Favorite"),errors="coerce").eq(1); _dogml=pd.to_numeric(tg.get("Is_ML_Dog"),errors="coerce").eq(1)
+    tg["Team_ML_ROI_Season"]=_prior_roi(_all)
+    tg["Team_Fav_ROI_Season"]=_prior_roi(_favml)
+    tg["Team_Dog_ROI_Season"]=_prior_roi(_dogml)
+    tg["Team_Fav_ROI_Last10"]=_prior_roi(_favml,10)
+    tg["Team_Dog_ROI_Last10"]=_prior_roi(_dogml,10)
+    tg.drop(columns=["__ml_profit","__ml_imp_prob_hist"],inplace=True,errors="ignore")
+
+    # H2H streak/depth state before current meeting.
+    pair_grp=["Sport","Team","Opponent"]
+    tg["H2H_Consecutive_Wins_Prior"]=_sys_consecutive_prior(tg,"SU_Win",pair_grp)
+    tg["H2H_Consecutive_Losses_Prior"]=_sys_consecutive_prior(tg,"SU_Loss",pair_grp)
+    tg["Revenge_Depth"]=tg["H2H_Consecutive_Losses_Prior"]
+
+    # Same-season H2H state for published Big Al rematch/revenge systems.
+    # Every field is shifted/prior-only, so no current-game result can leak.
+    season_pair_grp=["Sport","Season","Team","Opponent"]
+    tg["Season_H2H_Consecutive_Losses_Prior"]=_sys_consecutive_prior(tg,"SU_Loss",season_pair_grp)
+    tg["Season_H2H_Last_SU_Win_Prior"] = tg.groupby(season_pair_grp, sort=False, dropna=False)["SU_Win"].shift(1)
+    tg["Season_H2H_Last_SU_Margin_Prior"] = tg.groupby(season_pair_grp, sort=False, dropna=False)["SU_Margin"].shift(1)
+    tg["Season_H2H_Last_Points_Against_Prior"] = tg.groupby(season_pair_grp, sort=False, dropna=False)["Points_Against"].shift(1)
+    tg["Season_H2H_Last_Spread_Prior"] = tg.groupby(season_pair_grp, sort=False, dropna=False)["Spread_Value"].shift(1)
+    tg["Season_H2H_Last_Is_Home_Prior"] = tg.groupby(season_pair_grp, sort=False, dropna=False)["Is_Home"].shift(1)
+    tg["Season_H2H_Days_Since_Last_Matchup_Prior"] = (
+        tg.groupby(season_pair_grp, sort=False, dropna=False)["Game_Start"].diff().dt.total_seconds().div(86400.0)
+    )
+    def _prior_last_loss_margin(s):
+        vals=[]; last=np.nan
+        for x in pd.to_numeric(s,errors="coerce"):
+            vals.append(last)
+            if pd.notna(x) and x<0: last=float(x)
+        return pd.Series(vals,index=s.index)
+    tg["H2H_Last_Loss_Margin"] = tg.groupby(pair_grp,sort=False,group_keys=False)["SU_Margin"].apply(_prior_last_loss_margin).reindex(tg.index)
+    def _meetings_since_win(s):
+        out=[]; n=np.nan
+        for x in pd.to_numeric(s,errors="coerce"):
+            out.append(n)
+            if pd.isna(x): continue
+            if x>=0.5: n=0.0
+            elif pd.notna(n): n+=1.0
+        return pd.Series(out,index=s.index)
+    tg["H2H_Meetings_Since_Last_Win"] = tg.groupby(pair_grp,sort=False,group_keys=False)["SU_Win"].apply(_meetings_since_win).reindex(tg.index)
+
+    # Explicit ATS aliases + compact last-three summary.
+    tg["Prev_ATS_Margin"] = pd.to_numeric(tg.get("Prev_ATS_Cover_Margin"),errors="coerce")
+    tg["Prev2_ATS_Margin"] = pd.to_numeric(tg.get("Prev2_ATS_Cover_Margin"),errors="coerce")
+    tg["Prev3_ATS_Margin"] = pd.to_numeric(tg.get("Prev3_ATS_Cover_Margin"),errors="coerce")
+    _ats3=pd.concat([tg["Prev_ATS_Margin"],tg["Prev2_ATS_Margin"],tg["Prev3_ATS_Margin"]],axis=1)
+    tg["ATS_Margin_Max_Last3"]=_ats3.max(axis=1,skipna=True)
+    tg["ATS_Margin_Min_Last3"]=_ats3.min(axis=1,skipna=True)
+    tg["ATS_Margin_Mean_Last3"]=_ats3.mean(axis=1,skipna=True)
+
+    # Immediate rematch and pair-level prior state.
+    tg["Immediate_Rematch_Flag"] = (tg["Prev_Opponent"].astype(str) == tg["Opponent"].astype(str)).astype("int8")
+    pair_grp = ["Sport", "Team", "Opponent"]
+    tg["Days_Since_Last_Matchup_System"] = (
+        tg.groupby(pair_grp, sort=False)["Game_Start"].diff().dt.total_seconds().div(86400.0)
+    )
+    tg["Last_Matchup_SU_Win_System"] = tg.groupby(pair_grp, sort=False)["SU_Win"].shift(1)
+    tg["Last_Matchup_SU_Margin_System"] = tg.groupby(pair_grp, sort=False)["SU_Margin"].shift(1)
+    tg["Last_Matchup_Season_System"] = tg.groupby(pair_grp, sort=False)["Season"].shift(1)
+
+    # If the source does not explicitly provide a revenge flag, infer the common
+    # historical meaning: the team lost its previous meeting with this opponent.
+    _last_h2h_win = pd.to_numeric(tg.get("Last_Matchup_SU_Win_System"), errors="coerce")
+    _rev = pd.to_numeric(tg.get("Revenge_Flag_Current"), errors="coerce")
+    _rev_infer = np.where(
+        _last_h2h_win.notna(),
+        (_last_h2h_win < 0.5).astype(float),
+        np.nan,
+    )
+    tg["Revenge_Flag_Current"] = _rev.combine_first(pd.Series(_rev_infer, index=tg.index, dtype="float64"))
+
+    # CF1-specific revenge horizon.  Big Al's published 2025 CF1 card includes
+    # Louisville/JMU, Florida/USF and BYU/Stanford even though those opponents had
+    # lost the prior H2H in 2022.  Therefore an arbitrary all-history H2H loss is
+    # too broad for this rule.  Treat only current-season or immediately-prior-
+    # season H2H losses as revenge; an older/no prior meeting is no revenge.
+    _cur_season = pd.to_numeric(tg.get("Season"), errors="coerce")
+    _last_h2h_season = pd.to_numeric(tg.get("Last_Matchup_Season_System"), errors="coerce")
+    _season_gap = _cur_season - _last_h2h_season
+    _recent_h2h = _last_h2h_season.notna() & _season_gap.ge(0) & _season_gap.le(1)
+    _rev_recent = pd.Series(np.nan, index=tg.index, dtype="float64")
+    _season_known = _cur_season.notna()
+    _rev_recent.loc[_season_known & ~_recent_h2h] = 0.0
+    _recent_known = _season_known & _recent_h2h & _last_h2h_win.notna()
+    _rev_recent.loc[_recent_known] = (_last_h2h_win.loc[_recent_known] < 0.5).astype(float)
+    _existing_recent = (
+        pd.to_numeric(tg.get("Revenge_Flag_CurrentOrPriorSeason"), errors="coerce")
+        if "Revenge_Flag_CurrentOrPriorSeason" in tg.columns
+        else pd.Series(np.nan, index=tg.index, dtype="float64")
+    )
+    tg["Revenge_Flag_CurrentOrPriorSeason"] = _existing_recent.combine_first(_rev_recent)
+
+    # Final-two regular-season window. Exact Week data wins; team-game proxy is explicit.
+    tg["Final_Two_Regular_Season_Proxy"] = (
+        tg["Sport"].eq("NFL") & tg["Is_Regular_Season"].fillna(1).eq(1) & (tg["Team_Game_Number"] >= 16)
+    ).astype("int8")
+    _final_week = (
+        pd.to_numeric(tg["Regular_Season_Final_Week"], errors="coerce")
+        if "Regular_Season_Final_Week" in tg.columns
+        else pd.Series(np.nan, index=tg.index, dtype="float64")
+    )
+    _exact_final_two = (
+        tg["Week_Number"].notna() & _final_week.notna() &
+        (tg["Week_Number"] >= (_final_week - 1))
+    )
+    _legacy_week_final_two = tg["Week_Number"].notna() & _final_week.isna() & (tg["Week_Number"] >= 17)
+    tg["Final_Two_Regular_Season"] = np.where(
+        _exact_final_two | _legacy_week_final_two,
+        1,
+        np.where(tg["Week_Number"].notna() & _final_week.notna(), 0, tg["Final_Two_Regular_Season_Proxy"]),
+    ).astype("int8")
+
+    # Opponent mirrors of current roles + prior state.
+    mirror_cols = [
+        "Is_Home", "ML_Odds", "Is_ML_Dog", "Is_ML_Favorite", "Spread_Value", "Opening_Spread",
+        "WinPct_Prior_System", "SU_Win_Streak_Prior", "SU_Loss_Streak_Prior",
+        "SU_Win_Streak_Entering_Previous_Game",
+        "ATS_Win_Streak_Prior", "ATS_Loss_Streak_Prior", "Days_Since_Last_Game_System",
+        "Games_Last_2_Days_System", "Games_Last_4_Days_System", "Games_Last_7_Days_System",
+        "Is_B2B_System", "Is_3in4_System", "Had_Bye_Last_Game_System", "BigAl_Context_Had_Bye_Proxy",
+        "Prev_SU_Win", "Prev_SU_Loss", "Prev_SU_Margin", "Prev_Points_For", "Prev_Points_Against", "Prev_Spread_Value",
+        "Prev_ATS_Win", "Prev_ATS_Loss", "Prev_ATS_Cover_Margin", "Prev2_SU_Win", "Prev2_SU_Loss",
+        "Prev2_ATS_Win", "Prev2_ATS_Loss", "Prev2_ATS_Cover_Margin",
+        "Prev3_SU_Win", "Prev3_SU_Loss", "Prev3_ATS_Win", "Prev3_ATS_Loss", "Prev3_ATS_Cover_Margin",
+        "Prev_Is_ML_Dog", "Prev_Is_ML_Favorite", "Prev_Is_Road_Favorite", "Prev_Is_Road_Dog_9Plus",
+        "Prev_Opponent_Is_Defending_Champion", "Dog_Rate_Last10_Prior", "Avg_Points_For_Prior",
+        "Road_Favorite_ROI_Prior", "Team_Game_Number", "Revenge_Flag_Current", "Revenge_Flag_CurrentOrPriorSeason",
+        "Pathi_FB_Team_Role_ATS_Last5", "Pathi_FB_Team_Role_ATS_Last10", "Pathi_FB_Team_Role_ATS_Season",
+        "Team_Is_Defending_Champion", "Team_Prior_Season_Playoff", "Is_Final_Home_Game",
+        "Team_Eliminated_With_Loss", "Team_Series_Wins", "Opp_Series_Wins",
+    ]
+    mirror_cols = [c for c in mirror_cols if c in tg.columns]
+    opp = tg[["Sport", "Game_Key", "Team"] + mirror_cols].copy()
+    opp = opp.rename(columns={"Team": "Opponent", **{c: f"Opp_{c}" for c in mirror_cols}})
+    tg = tg.merge(opp, on=["Sport", "Game_Key", "Opponent"], how="left", validate="1:1")
+
+    # Big Al hoops revenge-context family (DB-only, regular-season, prior-only).
+    # Big Al's public revenge methodology evaluates more than a one-bit revenge
+    # flag: prior site, spread, team-strength differential, loss magnitude and
+    # points allowed.  These are raw context features, not named systems and do
+    # not increment BigAl_System_Count or BigAl_Enhancer_Count.
+    _hoops_revenge_sport = tg["Sport"].astype(str).str.upper().isin(["NBA", "NCAAB"])
+    _hoops_regular = pd.to_numeric(tg.get("Is_Regular_Season"), errors="coerce").fillna(1).eq(1)
+    _season_last_win = pd.to_numeric(tg.get("Season_H2H_Last_SU_Win_Prior"), errors="coerce")
+    _hoops_revenge_active = _hoops_revenge_sport & _hoops_regular & _season_last_win.eq(0)
+    tg["BigAl_Hoops_Revenge_Context_Active"] = _hoops_revenge_active.astype("int8")
+
+    _season_last_margin = pd.to_numeric(tg.get("Season_H2H_Last_SU_Margin_Prior"), errors="coerce")
+    _season_last_spread = pd.to_numeric(tg.get("Season_H2H_Last_Spread_Prior"), errors="coerce")
+    _season_last_pa = pd.to_numeric(tg.get("Season_H2H_Last_Points_Against_Prior"), errors="coerce")
+    _season_last_home = pd.to_numeric(tg.get("Season_H2H_Last_Is_Home_Prior"), errors="coerce")
+    _season_days = pd.to_numeric(tg.get("Season_H2H_Days_Since_Last_Matchup_Prior"), errors="coerce")
+    _cur_home = pd.to_numeric(tg.get("Is_Home"), errors="coerce")
+    _team_wp = pd.to_numeric(tg.get("WinPct_Prior_System"), errors="coerce")
+    _opp_wp = pd.to_numeric(tg.get("Opp_WinPct_Prior_System"), errors="coerce")
+
+    tg["BigAl_Hoops_Revenge_LastMeeting_LossMargin"] = (-_season_last_margin).where(_hoops_revenge_active).astype("float32")
+    tg["BigAl_Hoops_Revenge_LastMeeting_Spread"] = _season_last_spread.where(_hoops_revenge_active).astype("float32")
+    tg["BigAl_Hoops_Revenge_LastMeeting_PointsAllowed"] = _season_last_pa.where(_hoops_revenge_active).astype("float32")
+    tg["BigAl_Hoops_Revenge_DaysSinceLastMeeting"] = _season_days.where(_hoops_revenge_active).astype("float32")
+    tg["BigAl_Hoops_Revenge_WinPctGap_Prior"] = (_team_wp - _opp_wp).where(_hoops_revenge_active).astype("float32")
+    tg["BigAl_Hoops_Revenge_LastMeeting_SiteFlip"] = (
+        _hoops_revenge_active & _season_last_home.notna() & _cur_home.notna() & _season_last_home.ne(_cur_home)
+    ).astype("int8")
+    tg["BigAl_Hoops_Revenge_Context_DataReady"] = (
+        _hoops_revenge_sport & _hoops_regular & _season_last_win.notna() &
+        _season_last_margin.notna() & _season_last_spread.notna() & _season_last_pa.notna()
+    ).astype("int8")
+
+    # Pathi football opponent role trends + regime aliases.
+    for _n in ("Last5", "Last10", "Season"):
+        _src = f"Opp_Pathi_FB_Team_Role_ATS_{_n}"
+        tg[f"Pathi_FB_Opp_Role_ATS_{_n}"] = pd.to_numeric(tg.get(_src), errors="coerce")
+    tg["Pathi_FB_Is_Postseason"] = pd.to_numeric(tg.get("Is_Postseason"), errors="coerce").fillna(0).astype("int8")
+    tg["Pathi_FB_Is_Regular_Season"] = pd.to_numeric(tg.get("Is_Regular_Season"), errors="coerce").fillna(0).astype("int8")
+
+    # Standard current aliases used by the rule engine.
+    tg["Is_Road"] = (tg["Is_Home"] == 0).astype("int8")
+    tg["Is_Plus_Money"] = (
+        _sys_float64_series(tg["ML_Odds"], tg.index).gt(0)
+    ).fillna(False).astype("int8")
+    tg["Role_Flip_Dog_To_Favorite"] = (
+        _sys_float64_series(tg["Opening_Is_ML_Dog"], tg.index).eq(1) &
+        _sys_float64_series(tg["Is_ML_Favorite"], tg.index).eq(1)
+    ).fillna(False).astype("int8")
+
+    tg.drop(columns=["__fb_spread_dog", "__fb_spread_fav"], inplace=True, errors="ignore")
+    tg = _sys_normalize_nullable_numeric_frame(tg)
+    tg = add_pathi_bigal_rule_flags(tg)
+    return tg
+
+def add_pathi_bigal_rule_flags(state: pd.DataFrame) -> pd.DataFrame:
+    """Apply named Pathi / Big Al systems to one-row-per-team-game state."""
+    if state is None or state.empty:
+        return state.copy()
+    s = _sys_normalize_nullable_numeric_frame(state)
+    sport = s["Sport"].astype(str).str.upper()
+
+    def n(name, default=np.nan):
+        # Always return plain float64. This prevents nullable BooleanArray values
+        # from carrying pd.NA into deterministic .astype("int8") rule flags.
+        if name in s.columns:
+            return _sys_float64_series(s[name], s.index)
+        return pd.Series(default, index=s.index, dtype="float64")
+
+    def ready(*names):
+        if not names:
+            return pd.Series(True, index=s.index)
+        out = pd.Series(True, index=s.index)
+        for name in names:
+            out &= n(name).notna()
+        return out
+
+    def flag_sum(cols, dtype="int16"):
+        """NA/inf-safe sum of deterministic 0/1 system flags."""
+        cols = [c for c in cols if c in s.columns]
+        if not cols:
+            return pd.Series(0, index=s.index, dtype=dtype)
+        arrays = [
+            _sys_float64_series(s[c], s.index).to_numpy(dtype=np.float64, na_value=np.nan)
+            for c in cols
+        ]
+        a = np.column_stack(arrays)
+        a = np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
+        vals = np.rint(a.sum(axis=1))
+        return _sys_int_flag(pd.Series(vals, index=s.index), s.index, dtype=dtype)
+
+    is_mlb = sport.eq("MLB")
+    is_nfl = sport.eq("NFL")
+    is_ncaaf = sport.eq("NCAAF")
+    is_nba = sport.eq("NBA")
+    is_wnba = sport.eq("WNBA")
+    is_ncaab = sport.isin(["NCAAB", "NCAAM"])
+    is_cfl = sport.eq("CFL")
+
+    # Regular-season-only guard for all new ALL Access / ingredient enhancers.
+    # Missing explicit regular-season flags are allowed only when neither
+    # preseason nor postseason is identified by the state builder.
+    _regular_only = (
+        n("Is_Preseason").fillna(0).ne(1)
+        & n("Is_Postseason").fillna(0).ne(1)
+        & n("Is_Playoffs").fillna(0).ne(1)
+        & n("Is_Regular_Season").fillna(1).eq(1)
+    )
+
+    # ------------------------------------------------------------------
+    # Eric Pathi - MLB mechanical systems / screens.
+    # ------------------------------------------------------------------
+    s["Pathi_M1_DogThatWon_DataReady"] = ready("Is_ML_Dog", "Prev_Is_ML_Dog", "Prev_SU_Win").astype("int8")
+    s["Pathi_M1_DogThatWon"] = (
+        is_mlb & n("Is_ML_Dog").eq(1) & n("Prev_Is_ML_Dog").eq(1) & n("Prev_SU_Win").eq(1)
+    ).astype("int8")
+
+    s["Pathi_M8_DogWon_BetterPrice_DataReady"] = ready("ML_Odds", "Prev_ML_Odds").astype("int8")
+    s["Pathi_M8_DogWon_BetterPrice"] = (
+        s["Pathi_M1_DogThatWon"].eq(1) & n("ML_Odds").gt(n("Prev_ML_Odds")) & n("ML_Odds").gt(0)
+    ).astype("int8")
+
+    s["Pathi_M2_HomeDog_DataReady"] = ready("ML_Odds", "Is_Home").astype("int8")
+    s["Pathi_M2_HomeDog"] = (
+        is_mlb & n("Is_Home").eq(1) & n("ML_Odds").gt(0)
+    ).astype("int8")
+
+    s["Pathi_M3_Rule10_LosingStreak_DataReady"] = ready("SU_Loss_Streak_Prior").astype("int8")
+    s["Pathi_M3_Rule10_LosingStreak"] = (
+        is_mlb & n("SU_Loss_Streak_Prior").between(7, 10, inclusive="both")
+    ).astype("int8")
+    s["Pathi_M3_Rule10_PlusMoney"] = (
+        s["Pathi_M3_Rule10_LosingStreak"].eq(1) & n("ML_Odds").gt(0)
+    ).astype("int8")
+
+    # Flag is on the recommended opponent side, not on the hot favorite being faded.
+    s["Pathi_M4_ExtendedWinStreakFade_DataReady"] = ready("Opp_SU_Win_Streak_Prior", "Opp_Is_ML_Favorite", "Is_ML_Dog").astype("int8")
+    s["Pathi_M4_ExtendedWinStreakFade"] = (
+        is_mlb & n("Opp_SU_Win_Streak_Prior").ge(6) & n("Opp_Is_ML_Favorite").eq(1) & n("Is_ML_Dog").eq(1)
+    ).astype("int8")
+
+    s["Pathi_M5_TravelOffDayFreeze_DataReady"] = ready("Opp_SU_Win_Streak_Prior", "Opp_Days_Since_Last_Game_System", "Opp_Is_ML_Favorite").astype("int8")
+    s["Pathi_M5_TravelOffDayFreeze"] = (
+        is_mlb & n("Opp_SU_Win_Streak_Prior").ge(5) & n("Opp_Days_Since_Last_Game_System").ge(2.0) &
+        n("Opp_Is_ML_Favorite").eq(1) & n("Is_ML_Dog").eq(1)
+    ).astype("int8")
+
+    # M6 wording is qualitative, so this is deliberately labeled a Screen.
+    s["Pathi_M6_WeakTeamNewChalk_Screen_DataReady"] = ready("Opp_Is_ML_Favorite", "Opp_Prev_Is_ML_Dog", "Opp_Dog_Rate_Last10_Prior", "Opp_WinPct_Prior_System").astype("int8")
+    s["Pathi_M6_WeakTeamNewChalk_Screen"] = (
+        is_mlb & n("Opp_Is_ML_Favorite").eq(1) & n("Opp_Prev_Is_ML_Dog").eq(1) &
+        n("Opp_Dog_Rate_Last10_Prior").ge(PATHI_PRIOR_DOG_RATE_MIN) &
+        n("Opp_WinPct_Prior_System").le(PATHI_WEAK_TEAM_MAX_WIN_PCT) & n("Is_ML_Dog").eq(1)
+    ).astype("int8")
+
+    s["Pathi_M7_BadRoadFavoriteProfile_DataReady"] = ready("Opp_Is_Home", "Opp_Is_ML_Favorite", "Opp_Road_Favorite_ROI_Prior").astype("int8")
+    s["Pathi_M7_BadRoadFavoriteProfile"] = (
+        is_mlb & n("Opp_Is_Home").eq(0) & n("Opp_Is_ML_Favorite").eq(1) &
+        n("Opp_Road_Favorite_ROI_Prior").lt(0) & n("Is_ML_Dog").eq(1)
+    ).astype("int8")
+
+    s["Pathi_M9_Plus15_PlusMoney_DataReady"] = ready("Spread_Value", "Spread_Odds").astype("int8")
+    s["Pathi_M9_Plus15_PlusMoney"] = (
+        is_mlb & np.isclose(n("Spread_Value"), 1.5, atol=0.01) & n("Spread_Odds").gt(0)
+    ).astype("int8")
+
+    s["Pathi_RoleFlip_DogToFavorite_Cancel_DataReady"] = ready("Opening_Is_ML_Dog", "Is_ML_Favorite").astype("int8")
+    s["Pathi_RoleFlip_DogToFavorite_Cancel"] = (
+        is_mlb & n("Opening_Is_ML_Dog").eq(1) & n("Is_ML_Favorite").eq(1)
+    ).astype("int8")
+
+    # Additional diagnostic requested in the review: prior road favorite lost and is chalk again.
+    # This is a screen, not a sourced Pathi mechanical threshold.
+    s["Pathi_RoadFavLost_StillFavorite_Screen"] = (
+        is_mlb & n("Opp_Prev_Is_Road_Favorite").eq(1) & n("Opp_Prev_SU_Loss").eq(1) &
+        n("Opp_Is_ML_Favorite").eq(1) & n("Is_ML_Dog").eq(1)
+    ).astype("int8")
+
+    # ------------------------------------------------------------------
+    # Big Al - exact systems where inputs exist; metadata-heavy systems
+    # expose DataReady flags instead of manufacturing missing context.
+    # ------------------------------------------------------------------
+    # NFL 1 - Week 1: fade prior-year playoff team; flag play-on side.
+    _nfl_week1 = n("Week_Number").eq(1) | (n("Week_Number").isna() & n("Team_Game_Number").eq(1))
+    s["BigAl_NFL1_Week1FadePlayoffTeam_DataReady"] = (
+        ready("Team_Prior_Season_Playoff", "Opponent_Prior_Season_Playoff") &
+        (n("Week_Number").notna() | n("Team_Game_Number").notna())
+    ).astype("int8")
+    s["BigAl_NFL1_Week1FadePlayoffTeam"] = (
+        is_nfl & n("Is_Regular_Season").eq(1) & _nfl_week1 & n("Team_Prior_Season_Playoff").eq(0) & n("Opponent_Prior_Season_Playoff").eq(1)
+    ).astype("int8")
+    s["BigAl_NFL1_HomeTightener"] = (s["BigAl_NFL1_Week1FadePlayoffTeam"].eq(1) & n("Is_Home").eq(1)).astype("int8")
+
+    # NFL 2 - final two regular-season weeks home dog off two losses vs <=.500 opponent.
+    s["BigAl_NFL2_LateSeasonHomeDog_DataReady"] = ready("Final_Two_Regular_Season", "SU_Loss_Streak_Prior", "Opp_WinPct_Prior_System", "Spread_Value").astype("int8")
+    s["BigAl_NFL2_LateSeasonHomeDog"] = (
+        is_nfl & n("Final_Two_Regular_Season").eq(1) & n("Is_Home").eq(1) & n("Spread_Value").gt(0) &
+        n("SU_Loss_Streak_Prior").ge(2) & n("Opp_WinPct_Prior_System").le(0.500)
+    ).astype("int8")
+    s["BigAl_NFL2_OppOffATSLoss_Tightener"] = (
+        s["BigAl_NFL2_LateSeasonHomeDog"].eq(1) & n("Opp_Prev_ATS_Loss").eq(1)
+    ).astype("int8")
+
+    # NFL 3 - flag is on opponent of high-scoring prior winner.
+    s["BigAl_NFL3_PlayoffHighScoreFade_DataReady"] = ready("Is_Postseason", "Opp_Is_Home", "Opp_Prev_SU_Win", "Opp_Prev_Points_For", "Prev_Points_For").astype("int8")
+    s["BigAl_NFL3_PlayoffHighScoreFade"] = (
+        is_nfl & n("Is_Postseason").eq(1) & n("Opp_Is_Home").eq(0) & n("Opp_Prev_SU_Win").eq(1) &
+        n("Opp_Prev_Points_For").ge(35) & n("Prev_Points_For").lt(35)
+    ).astype("int8")
+
+    # NFL 4 - preseason play-on team getting >=1.5 more spread points at close than at open.
+    # Example: -2.5 -> +1.5 qualifies because current - opening = +4.0.
+    s["BigAl_NFL4_PreseasonContrarianMove_DataReady"] = ready("Is_Preseason", "Spread_Value", "Opening_Spread").astype("int8")
+    s["BigAl_NFL4_PreseasonContrarianMove"] = (
+        is_nfl & n("Is_Preseason").eq(1) & ((n("Spread_Value") - n("Opening_Spread")) >= 1.5)
+    ).astype("int8")
+
+    # NFL 5 - game-level OVER condition; same flag on both team-state rows.
+    s["BigAl_NFL5_PreseasonLowOffenseOver_DataReady"] = ready("Is_Preseason", "Avg_Points_For_Prior", "Opp_Avg_Points_For_Prior").astype("int8")
+    low_pair = (
+        (n("Avg_Points_For_Prior").lt(10) & n("Opp_Avg_Points_For_Prior").lt(19)) |
+        (n("Opp_Avg_Points_For_Prior").lt(10) & n("Avg_Points_For_Prior").lt(19))
+    )
+    s["BigAl_NFL5_PreseasonLowOffenseOver"] = (is_nfl & n("Is_Preseason").eq(1) & low_pair).astype("int8")
+    s["BigAl_NFL5_TotalUnder40_Tightener"] = (
+        s["BigAl_NFL5_PreseasonLowOffenseOver"].eq(1) & n("Current_Total").lt(40)
+    ).astype("int8")
+
+    # College football 1 - Week 2 home off 42+ win, nonconference, opponent no revenge.
+    # Published condition is the team's second game; use Team_Game_Number rather than
+    # calendar Week_Number so a bye does not misclassify the system.
+    # V13.2.3 uses current/prior-season revenge when that state exists because Big
+    # Al's published 2025 examples show that a 2022 H2H loss does not disqualify a
+    # 2025 opponent.  Older artifacts can still fall back to the legacy field.
+    _cf1_opp_revenge_field = (
+        "Opp_Revenge_Flag_CurrentOrPriorSeason"
+        if (
+            "Opp_Revenge_Flag_CurrentOrPriorSeason" in s.columns
+            and pd.to_numeric(s["Opp_Revenge_Flag_CurrentOrPriorSeason"],errors="coerce").notna().any()
+        )
+        else "Opp_Revenge_Flag_Current"
+    )
+    s["BigAl_CF1_Week2Home42Win_DataReady"] = ready("Team_Game_Number", "Prev_SU_Win", "Prev_Points_For", "Is_Conference_Game", _cf1_opp_revenge_field).astype("int8")
+    s["BigAl_CF1_Week2Home42Win"] = (
+        is_ncaaf & n("Team_Game_Number").eq(2) & n("Is_Home").eq(1) & n("Prev_SU_Win").eq(1) &
+        n("Prev_Points_For").gt(42) & n("Is_Conference_Game").eq(0) & n(_cf1_opp_revenge_field).eq(0)
+    ).astype("int8")
+
+    # College football 2 - regular season game 9+, revenge dog, prior 50+ points.
+    s["BigAl_CF2_LateSeasonRevengeDog_DataReady"] = ready("Team_Game_Number", "Revenge_Flag_Current", "Prev_Points_For", "Spread_Value").astype("int8")
+    s["BigAl_CF2_LateSeasonRevengeDog"] = (
+        is_ncaaf & n("Is_Regular_Season").fillna(1).eq(1) & n("Team_Game_Number").ge(9) &
+        n("Revenge_Flag_Current").eq(1) & n("Spread_Value").gt(0) & n("Prev_Points_For").gt(50)
+    ).astype("int8")
+    s["BigAl_CF2_Away_Tightener"] = (s["BigAl_CF2_LateSeasonRevengeDog"].eq(1) & n("Is_Home").eq(0)).astype("int8")
+
+    # User-provided Big Al NCAAF system (2026-09-11): fade a team in its next game
+    # after it was favored by 19+ and lost outright. The flag is on the play-on side.
+    s["BigAl_CF3_Fade19PlusFavoriteUpsetLoss_DataReady"] = (
+        is_ncaaf & ready("Opp_Prev_Spread_Value", "Opp_Prev_SU_Loss")
+    ).astype("int8")
+    s["BigAl_CF3_Fade19PlusFavoriteUpsetLoss"] = (
+        is_ncaaf & n("Is_Regular_Season").fillna(1).eq(1) &
+        n("Opp_Prev_Spread_Value").le(-19.0) & n("Opp_Prev_SU_Loss").eq(1)
+    ).astype("int8")
+
+    # NBA 1 - consecutive-game rematch, double-digit road dog lost SU and ATS prior meeting.
+    s["BigAl_NBA1_B2BRematchRoadDog_DataReady"] = ready("Immediate_Rematch_Flag", "Spread_Value", "Prev_SU_Loss", "Prev_ATS_Loss").astype("int8")
+    s["BigAl_NBA1_B2BRematchRoadDog"] = (
+        is_nba & n("Is_Regular_Season").fillna(1).eq(1) & n("Immediate_Rematch_Flag").eq(1) &
+        n("Is_Home").eq(0) & n("Spread_Value").ge(10) & n("Prev_SU_Loss").eq(1) & n("Prev_ATS_Loss").eq(1)
+    ).astype("int8")
+    s["BigAl_NBA1_PriorLoss25_Tightener"] = (
+        s["BigAl_NBA1_B2BRematchRoadDog"].eq(1) & n("Prev_SU_Margin").le(-25)
+    ).astype("int8")
+
+    # NBA 2 - previous three covers by >=16 points each; current not road.
+    s["BigAl_NBA2_ThreeMassiveCovers_DataReady"] = ready("Prev_ATS_Cover_Margin", "Prev2_ATS_Cover_Margin", "Prev3_ATS_Cover_Margin").astype("int8")
+    s["BigAl_NBA2_ThreeMassiveCovers"] = (
+        is_nba & n("Is_Home").eq(1) & n("Prev_ATS_Cover_Margin").ge(16) &
+        n("Prev2_ATS_Cover_Margin").ge(16) & n("Prev3_ATS_Cover_Margin").ge(16)
+    ).astype("int8")
+
+    # NBA 3 - flag play-on opponent of home team returning from 9+ road-dog upset over defending champ.
+    s["BigAl_NBA3_FadeHomeAfterChampUpset_DataReady"] = ready("Opp_Is_Home", "Opp_Prev_SU_Win", "Opp_Prev_Is_Road_Dog_9Plus", "Opp_Prev_Opponent_Is_Defending_Champion").astype("int8")
+    s["BigAl_NBA3_FadeHomeAfterChampUpset"] = (
+        is_nba & n("Opp_Is_Home").eq(1) & n("Opp_Prev_SU_Win").eq(1) &
+        n("Opp_Prev_Is_Road_Dog_9Plus").eq(1) & n("Opp_Prev_Opponent_Is_Defending_Champion").eq(1)
+    ).astype("int8")
+    s["BigAl_NBA3_WinPct572_Tightener"] = (
+        s["BigAl_NBA3_FadeHomeAfterChampUpset"].eq(1) & n("Opp_WinPct_Prior_System").gt(0.572)
+    ).astype("int8")
+
+    # NBA 4 - final home game, favorite >5, revenge.
+    s["BigAl_NBA4_FinalHomeFavRevenge_DataReady"] = ready("Is_Final_Home_Game", "Spread_Value", "Revenge_Flag_Current").astype("int8")
+    s["BigAl_NBA4_FinalHomeFavRevenge"] = (
+        is_nba & n("Is_Regular_Season").eq(1) & n("Is_Final_Home_Game").eq(1) & n("Is_Home").eq(1) & n("Spread_Value").lt(-5) & n("Revenge_Flag_Current").eq(1)
+    ).astype("int8")
+    s["BigAl_NBA4_NotOffSUATSLoss_Tightener"] = (
+        s["BigAl_NBA4_FinalHomeFavRevenge"].eq(1) & ~(n("Prev_SU_Loss").eq(1) & n("Prev_ATS_Loss").eq(1))
+    ).astype("int8")
+
+    # NBA 5 - winning road team +10 vs defending champion in playoffs.
+    s["BigAl_NBA5_PlayoffBigDogVsChamp_DataReady"] = ready("Is_Postseason", "WinPct_Prior_System", "Spread_Value", "Opponent_Is_Defending_Champion").astype("int8")
+    s["BigAl_NBA5_PlayoffBigDogVsChamp"] = (
+        is_nba & n("Is_Postseason").eq(1) & n("WinPct_Prior_System").gt(0.5) & n("Is_Home").eq(0) &
+        n("Spread_Value").gt(10) & n("Opponent_Is_Defending_Champion").eq(1)
+    ).astype("int8")
+    s["BigAl_NBA5_ChampOffSUWin_Tightener"] = (
+        s["BigAl_NBA5_PlayoffBigDogVsChamp"].eq(1) & n("Opp_Prev_SU_Win").eq(1)
+    ).astype("int8")
+
+    # NBA 6 - Finals Game 4 road team down 2-1, off road win, .625+, <=4-point favorite.
+    s["BigAl_NBA6_FinalsGame4_DataReady"] = ready("Is_Finals", "Series_Game_Number", "Team_Series_Wins", "Opp_Series_Wins", "Prev_SU_Win", "Prev_Is_Home", "WinPct_Prior_System", "Spread_Value").astype("int8")
+    s["BigAl_NBA6_FinalsGame4"] = (
+        is_nba & n("Is_Finals").eq(1) & n("Series_Game_Number").eq(4) & n("Is_Home").eq(0) &
+        n("Team_Series_Wins").eq(1) & n("Opp_Series_Wins").eq(2) & n("Prev_SU_Win").eq(1) &
+        n("Prev_Is_Home").eq(0) & n("WinPct_Prior_System").ge(0.625) & n("Spread_Value").ge(-4)
+    ).astype("int8")
+
+    # NBA 7 - both teams would be eliminated with a loss => UNDER.
+    s["BigAl_NBA7_TwoTeamEliminationUnder_DataReady"] = ready("Team_Eliminated_With_Loss", "Opponent_Eliminated_With_Loss").astype("int8")
+    s["BigAl_NBA7_TwoTeamEliminationUnder"] = (
+        is_nba & n("Team_Eliminated_With_Loss").eq(1) & n("Opponent_Eliminated_With_Loss").eq(1)
+    ).astype("int8")
+
+    # NBA 8 - published 3/17/24 regular-season revenge system.  Go against
+    # the current favorite/PK that scored 145+ in winning the season's prior
+    # meeting; this row is the revenge/play-on side.  Winning record is the
+    # explicitly published tightener.
+    s["BigAl_NBA8_Revenge145FadeFavorite_DataReady"] = ready(
+        "Spread_Value", "Season_H2H_Last_SU_Win_Prior", "Season_H2H_Last_Points_Against_Prior"
+    ).astype("int8")
+    s["BigAl_NBA8_Revenge145FadeFavorite"] = (
+        is_nba & _regular_only & n("Spread_Value").ge(0) &
+        n("Season_H2H_Last_SU_Win_Prior").lt(0.5) &
+        n("Season_H2H_Last_Points_Against_Prior").ge(145)
+    ).astype("int8")
+    s["BigAl_NBA8_WinningRecord_Tightener"] = (
+        s["BigAl_NBA8_Revenge145FadeFavorite"].eq(1) & n("WinPct_Prior_System").gt(0.500)
+    ).astype("int8")
+
+    # NCAAB - dog/PK off two SU+ATS losses by >20; opponent not off two losses.
+    s["BigAl_CBB1_UglyDog20Losses_DataReady"] = ready(
+        "Spread_Value", "Prev_SU_Margin", "Prev_ATS_Cover_Margin", "Prev2_SU_Margin", "Prev2_ATS_Cover_Margin",
+        "Opp_Prev_SU_Loss", "Opp_Prev2_SU_Loss"
+    ).astype("int8")
+    s["BigAl_CBB1_UglyDog20Losses"] = (
+        is_ncaab & n("Spread_Value").ge(0) &
+        n("Prev_SU_Margin").lt(-20) & n("Prev_ATS_Cover_Margin").lt(-20) &
+        n("Prev2_SU_Margin").lt(-20) & n("Prev2_ATS_Cover_Margin").lt(-20) &
+        ~(n("Opp_Prev_SU_Loss").eq(1) & n("Opp_Prev2_SU_Loss").eq(1))
+    ).astype("int8")
+    s["BigAl_CBB1_ThreeLoss_Tightener"] = (
+        s["BigAl_CBB1_UglyDog20Losses"].eq(1) & n("Prev3_SU_Margin").lt(-20) & n("Prev3_ATS_Cover_Margin").lt(-20)
+    ).astype("int8")
+
+    # NCAAB 2 - fade a favorite laying 6+ immediately after a SU loss when it
+    # entered that loss on a 10+ game winning streak; play-on opponent must NOT
+    # be off a combined SU + ATS win.  Public Big Al system, regular season only.
+    s["BigAl_CBB2_Fade10WinStreakFavorite_DataReady"] = ready(
+        "Is_Regular_Season", "Spread_Value", "Opp_Prev_SU_Loss",
+        "Opp_SU_Win_Streak_Entering_Previous_Game", "Prev_SU_Win", "Prev_ATS_Win"
+    ).astype("int8")
+    s["BigAl_CBB2_Fade10WinStreakFavorite"] = (
+        is_ncaab & n("Is_Regular_Season").eq(1) & n("Spread_Value").ge(6) &
+        n("Opp_Prev_SU_Loss").eq(1) & n("Opp_SU_Win_Streak_Entering_Previous_Game").ge(10) &
+        ~(n("Prev_SU_Win").eq(1) & n("Prev_ATS_Win").eq(1))
+    ).astype("int8")
+
+    # NCAAB 3 - winning home team in regular season seeking revenge for a 27+
+    # point loss in an earlier meeting. Tightener: dog >2 and off a SU loss.
+    s["BigAl_CBB3_HomeRevenge27_DataReady"] = ready(
+        "Is_Regular_Season", "Is_Home", "WinPct_Prior_System", "H2H_Last_Loss_Margin"
+    ).astype("int8")
+    s["BigAl_CBB3_HomeRevenge27"] = (
+        is_ncaab & n("Is_Regular_Season").eq(1) & n("Is_Home").eq(1) &
+        n("WinPct_Prior_System").gt(0.500) & n("H2H_Last_Loss_Margin").le(-27)
+    ).astype("int8")
+    s["BigAl_CBB3_DogOffLoss_Tightener"] = (
+        s["BigAl_CBB3_HomeRevenge27"].eq(1) & n("Spread_Value").gt(2) & n("Prev_SU_Loss").eq(1)
+    ).astype("int8")
+
+    # CFL 1 - second meeting after 63+ first meeting => UNDER; total >51 tightener.
+    s["BigAl_CFL1_SecondMeetingUnder_DataReady"] = ready("Season_H2H_Meeting_Number", "First_Meeting_Actual_Total_Prior").astype("int8")
+    s["BigAl_CFL1_SecondMeetingUnder"] = (
+        is_cfl & n("Season_H2H_Meeting_Number").eq(2) & n("First_Meeting_Actual_Total_Prior").ge(63)
+    ).astype("int8")
+    s["BigAl_CFL1_TotalAbove51_Tightener"] = (
+        s["BigAl_CFL1_SecondMeetingUnder"].eq(1) & n("Current_Total").gt(51)
+    ).astype("int8")
+
+    # CFL 2 - fade elite dog >3 after Game 7; flag play-on opponent.
+    s["BigAl_CFL2_EliteDogFade_DataReady"] = ready("Opp_Team_Game_Number", "Opp_WinPct_Prior_System", "Opp_Spread_Value").astype("int8")
+    s["BigAl_CFL2_EliteDogFade"] = (
+        is_cfl & n("Opp_Team_Game_Number").ge(7) & n("Opp_WinPct_Prior_System").ge(0.820) & n("Opp_Spread_Value").gt(3)
+    ).astype("int8")
+
+    # CFL 3 - disclosed 8/20/26 situational system: in the season's third
+    # meeting, play the away underdog after it lost the first two meetings.
+    s["BigAl_CFL3_ThirdMeetingAwayDogLostFirstTwo_DataReady"] = ready(
+        "Season_H2H_Meeting_Number", "Is_Home", "Spread_Value", "Season_H2H_Consecutive_Losses_Prior"
+    ).astype("int8")
+    s["BigAl_CFL3_ThirdMeetingAwayDogLostFirstTwo"] = (
+        is_cfl & _regular_only & n("Season_H2H_Meeting_Number").eq(3) &
+        n("Is_Home").eq(0) & n("Spread_Value").gt(0) &
+        n("Season_H2H_Consecutive_Losses_Prior").ge(2)
+    ).astype("int8")
+
+    # ------------------------------------------------------------------
+    # Big Al readiness + partial-match layer.
+    # DataReady is explicitly sport-gated and requires every input used by the
+    # exact rule. Match_Ratio is leakage-safe: it measures how much of the
+    # published setup is present BEFORE the game, without using the result.
+    # ------------------------------------------------------------------
+    _bigal_specs = {
+        "BigAl_NFL1_Week1FadePlayoffTeam": (is_nfl, ["Is_Regular_Season", "Team_Prior_Season_Playoff", "Opponent_Prior_Season_Playoff"]),
+        "BigAl_NFL2_LateSeasonHomeDog": (is_nfl, ["Final_Two_Regular_Season", "Is_Home", "Spread_Value", "SU_Loss_Streak_Prior", "Opp_WinPct_Prior_System"]),
+        "BigAl_NFL3_PlayoffHighScoreFade": (is_nfl, ["Is_Postseason", "Opp_Is_Home", "Opp_Prev_SU_Win", "Opp_Prev_Points_For", "Prev_Points_For"]),
+        "BigAl_NFL4_PreseasonContrarianMove": (is_nfl, ["Is_Preseason", "Spread_Value", "Opening_Spread"]),
+        "BigAl_NFL5_PreseasonLowOffenseOver": (is_nfl, ["Is_Preseason", "Avg_Points_For_Prior", "Opp_Avg_Points_For_Prior"]),
+        "BigAl_CF1_Week2Home42Win": (is_ncaaf, ["Team_Game_Number", "Is_Home", "Prev_SU_Win", "Prev_Points_For", "Is_Conference_Game", _cf1_opp_revenge_field]),
+        "BigAl_CF2_LateSeasonRevengeDog": (is_ncaaf, ["Is_Regular_Season", "Team_Game_Number", "Revenge_Flag_Current", "Spread_Value", "Prev_Points_For"]),
+        "BigAl_CF3_Fade19PlusFavoriteUpsetLoss": (is_ncaaf, ["Is_Regular_Season", "Opp_Prev_Spread_Value", "Opp_Prev_SU_Loss"]),
+        "BigAl_NBA1_B2BRematchRoadDog": (is_nba, ["Is_Regular_Season", "Immediate_Rematch_Flag", "Is_Home", "Spread_Value", "Prev_SU_Loss", "Prev_ATS_Loss"]),
+        "BigAl_NBA2_ThreeMassiveCovers": (is_nba, ["Is_Home", "Prev_ATS_Cover_Margin", "Prev2_ATS_Cover_Margin", "Prev3_ATS_Cover_Margin"]),
+        "BigAl_NBA3_FadeHomeAfterChampUpset": (is_nba, ["Opp_Is_Home", "Opp_Prev_SU_Win", "Opp_Prev_Is_Road_Dog_9Plus", "Opp_Prev_Opponent_Is_Defending_Champion"]),
+        "BigAl_NBA4_FinalHomeFavRevenge": (is_nba, ["Is_Regular_Season", "Is_Final_Home_Game", "Is_Home", "Spread_Value", "Revenge_Flag_Current"]),
+        "BigAl_NBA5_PlayoffBigDogVsChamp": (is_nba, ["Is_Postseason", "WinPct_Prior_System", "Is_Home", "Spread_Value", "Opponent_Is_Defending_Champion"]),
+        "BigAl_NBA6_FinalsGame4": (is_nba, ["Is_Finals", "Series_Game_Number", "Team_Series_Wins", "Opp_Series_Wins", "Is_Home", "Prev_SU_Win", "Prev_Is_Home", "WinPct_Prior_System", "Spread_Value"]),
+        "BigAl_NBA7_TwoTeamEliminationUnder": (is_nba, ["Team_Eliminated_With_Loss", "Opponent_Eliminated_With_Loss"]),
+        "BigAl_NBA8_Revenge145FadeFavorite": (is_nba, ["Spread_Value", "Season_H2H_Last_SU_Win_Prior", "Season_H2H_Last_Points_Against_Prior"]),
+        "BigAl_CBB1_UglyDog20Losses": (is_ncaab, ["Spread_Value", "Prev_SU_Margin", "Prev_ATS_Cover_Margin", "Prev2_SU_Margin", "Prev2_ATS_Cover_Margin", "Opp_Prev_SU_Loss", "Opp_Prev2_SU_Loss"]),
+        "BigAl_CBB2_Fade10WinStreakFavorite": (is_ncaab, ["Is_Regular_Season", "Spread_Value", "Opp_Prev_SU_Loss", "Opp_SU_Win_Streak_Entering_Previous_Game", "Prev_SU_Win", "Prev_ATS_Win"]),
+        "BigAl_CBB3_HomeRevenge27": (is_ncaab, ["Is_Regular_Season", "Is_Home", "WinPct_Prior_System", "H2H_Last_Loss_Margin"]),
+        "BigAl_CFL1_SecondMeetingUnder": (is_cfl, ["Season_H2H_Meeting_Number", "First_Meeting_Actual_Total_Prior"]),
+        "BigAl_CFL2_EliteDogFade": (is_cfl, ["Opp_Team_Game_Number", "Opp_WinPct_Prior_System", "Opp_Spread_Value"]),
+        "BigAl_CFL3_ThirdMeetingAwayDogLostFirstTwo": (is_cfl, ["Season_H2H_Meeting_Number", "Is_Home", "Spread_Value", "Season_H2H_Consecutive_Losses_Prior"]),
+    }
+    for _name, (_sport_mask, _reqs) in _bigal_specs.items():
+        s[_name + "_DataReady"] = (_sport_mask & ready(*_reqs)).astype("int8")
+    s["BigAl_NFL1_Week1FadePlayoffTeam_DataReady"] = (
+        is_nfl & ready("Is_Regular_Season", "Team_Prior_Season_Playoff", "Opponent_Prior_Season_Playoff") &
+        (n("Week_Number").notna() | n("Team_Game_Number").notna())
+    ).astype("int8")
+
+    def _set_bigal_match(name, sport_mask, conditions):
+        dr = pd.to_numeric(s.get(name + "_DataReady"), errors="coerce").fillna(0).eq(1)
+        vals = []
+        for cond in conditions:
+            vals.append(pd.Series(cond, index=s.index).astype(float))
+        ratio = pd.concat(vals, axis=1).mean(axis=1) if vals else pd.Series(np.nan, index=s.index)
+        s[name + "_Match_Ratio"] = ratio.where(sport_mask & dr, np.nan).astype("float32")
+
+    _set_bigal_match("BigAl_NFL1_Week1FadePlayoffTeam", is_nfl, [
+        n("Is_Regular_Season").eq(1), _nfl_week1,
+        n("Team_Prior_Season_Playoff").eq(0), n("Opponent_Prior_Season_Playoff").eq(1),
+    ])
+    _set_bigal_match("BigAl_NFL2_LateSeasonHomeDog", is_nfl, [
+        n("Final_Two_Regular_Season").eq(1), n("Is_Home").eq(1), n("Spread_Value").gt(0),
+        n("SU_Loss_Streak_Prior").ge(2), n("Opp_WinPct_Prior_System").le(0.500),
+    ])
+    _set_bigal_match("BigAl_NFL3_PlayoffHighScoreFade", is_nfl, [
+        n("Is_Postseason").eq(1), n("Opp_Is_Home").eq(0), n("Opp_Prev_SU_Win").eq(1),
+        n("Opp_Prev_Points_For").ge(35), n("Prev_Points_For").lt(35),
+    ])
+    _set_bigal_match("BigAl_NFL4_PreseasonContrarianMove", is_nfl, [
+        n("Is_Preseason").eq(1), (n("Spread_Value") - n("Opening_Spread")).ge(1.5),
+    ])
+    _set_bigal_match("BigAl_NFL5_PreseasonLowOffenseOver", is_nfl, [
+        n("Is_Preseason").eq(1), low_pair,
+    ])
+    _set_bigal_match("BigAl_CF1_Week2Home42Win", is_ncaaf, [
+        n("Team_Game_Number").eq(2), n("Is_Home").eq(1), n("Prev_SU_Win").eq(1),
+        n("Prev_Points_For").gt(42), n("Is_Conference_Game").eq(0), n(_cf1_opp_revenge_field).eq(0),
+    ])
+    _set_bigal_match("BigAl_CF2_LateSeasonRevengeDog", is_ncaaf, [
+        n("Is_Regular_Season").eq(1), n("Team_Game_Number").ge(9), n("Revenge_Flag_Current").eq(1),
+        n("Spread_Value").gt(0), n("Prev_Points_For").gt(50),
+    ])
+    _set_bigal_match("BigAl_CF3_Fade19PlusFavoriteUpsetLoss", is_ncaaf, [
+        n("Is_Regular_Season").eq(1), n("Opp_Prev_Spread_Value").le(-19.0), n("Opp_Prev_SU_Loss").eq(1),
+    ])
+    _set_bigal_match("BigAl_NBA1_B2BRematchRoadDog", is_nba, [
+        n("Is_Regular_Season").eq(1), n("Immediate_Rematch_Flag").eq(1), n("Is_Home").eq(0),
+        n("Spread_Value").ge(10), n("Prev_SU_Loss").eq(1), n("Prev_ATS_Loss").eq(1),
+    ])
+    _set_bigal_match("BigAl_NBA2_ThreeMassiveCovers", is_nba, [
+        n("Is_Home").eq(1), n("Prev_ATS_Cover_Margin").ge(16),
+        n("Prev2_ATS_Cover_Margin").ge(16), n("Prev3_ATS_Cover_Margin").ge(16),
+    ])
+    _set_bigal_match("BigAl_NBA3_FadeHomeAfterChampUpset", is_nba, [
+        n("Opp_Is_Home").eq(1), n("Opp_Prev_SU_Win").eq(1),
+        n("Opp_Prev_Is_Road_Dog_9Plus").eq(1), n("Opp_Prev_Opponent_Is_Defending_Champion").eq(1),
+    ])
+    _set_bigal_match("BigAl_NBA4_FinalHomeFavRevenge", is_nba, [
+        n("Is_Regular_Season").eq(1), n("Is_Final_Home_Game").eq(1), n("Is_Home").eq(1),
+        n("Spread_Value").lt(-5), n("Revenge_Flag_Current").eq(1),
+    ])
+    _set_bigal_match("BigAl_NBA5_PlayoffBigDogVsChamp", is_nba, [
+        n("Is_Postseason").eq(1), n("WinPct_Prior_System").gt(0.5), n("Is_Home").eq(0),
+        n("Spread_Value").gt(10), n("Opponent_Is_Defending_Champion").eq(1),
+    ])
+    _set_bigal_match("BigAl_NBA6_FinalsGame4", is_nba, [
+        n("Is_Finals").eq(1), n("Series_Game_Number").eq(4), n("Is_Home").eq(0),
+        n("Team_Series_Wins").eq(1), n("Opp_Series_Wins").eq(2), n("Prev_SU_Win").eq(1),
+        n("Prev_Is_Home").eq(0), n("WinPct_Prior_System").ge(0.625), n("Spread_Value").ge(-4),
+    ])
+    _set_bigal_match("BigAl_NBA7_TwoTeamEliminationUnder", is_nba, [
+        n("Team_Eliminated_With_Loss").eq(1), n("Opponent_Eliminated_With_Loss").eq(1),
+    ])
+    _set_bigal_match("BigAl_NBA8_Revenge145FadeFavorite", is_nba, [
+        _regular_only, n("Spread_Value").ge(0),
+        n("Season_H2H_Last_SU_Win_Prior").lt(0.5),
+        n("Season_H2H_Last_Points_Against_Prior").ge(145),
+    ])
+    _set_bigal_match("BigAl_CBB1_UglyDog20Losses", is_ncaab, [
+        n("Spread_Value").ge(0), n("Prev_SU_Margin").lt(-20), n("Prev_ATS_Cover_Margin").lt(-20),
+        n("Prev2_SU_Margin").lt(-20), n("Prev2_ATS_Cover_Margin").lt(-20),
+        ~(n("Opp_Prev_SU_Loss").eq(1) & n("Opp_Prev2_SU_Loss").eq(1)),
+    ])
+    _set_bigal_match("BigAl_CBB2_Fade10WinStreakFavorite", is_ncaab, [
+        n("Is_Regular_Season").eq(1), n("Spread_Value").ge(6), n("Opp_Prev_SU_Loss").eq(1),
+        n("Opp_SU_Win_Streak_Entering_Previous_Game").ge(10),
+        ~(n("Prev_SU_Win").eq(1) & n("Prev_ATS_Win").eq(1)),
+    ])
+    _set_bigal_match("BigAl_CBB3_HomeRevenge27", is_ncaab, [
+        n("Is_Regular_Season").eq(1), n("Is_Home").eq(1), n("WinPct_Prior_System").gt(0.500),
+        n("H2H_Last_Loss_Margin").le(-27),
+    ])
+    _set_bigal_match("BigAl_CFL1_SecondMeetingUnder", is_cfl, [
+        n("Season_H2H_Meeting_Number").eq(2), n("First_Meeting_Actual_Total_Prior").ge(63),
+    ])
+    _set_bigal_match("BigAl_CFL2_EliteDogFade", is_cfl, [
+        n("Opp_Team_Game_Number").ge(7), n("Opp_WinPct_Prior_System").ge(0.820), n("Opp_Spread_Value").gt(3),
+    ])
+    _set_bigal_match("BigAl_CFL3_ThirdMeetingAwayDogLostFirstTwo", is_cfl, [
+        _regular_only, n("Season_H2H_Meeting_Number").eq(3), n("Is_Home").eq(0),
+        n("Spread_Value").gt(0), n("Season_H2H_Consecutive_Losses_Prior").ge(2),
+    ])
+
+    # Signed total-system direction for the canonical Over training row:
+    # +1 = Big Al says OVER; -1 = Big Al says UNDER.
+    # Regular-season-only total direction. Preseason/postseason systems are
+    # deliberately excluded so retired context cannot leak into new artifacts.
+    s["BigAl_Total_System_Signed"] = (
+        -s["BigAl_CFL1_SecondMeetingUnder"].astype(float)
+    ).astype("float32")
+
+    # ------------------------------------------------------------------
+    # Big Al DB-supported ENHANCERS.
+    #
+    # SYSTEM     = exact published/recoverable mechanical formula.
+    # TIGHTENER  = explicit published additional condition.
+    # ENHANCER   = a broader, DB-computable ingredient/proxy supported by
+    #              Big Al's disclosed handicapping logic.  Enhancers NEVER
+    #              increment BigAl_System_Count/System_Signal_Count.
+    #
+    # No preseason/postseason enhancer is permitted here.
+    # ------------------------------------------------------------------
+
+    # MLB ALL Access proxy: recent team form materially better than season form.
+    # The source discussion used pitcher ERA/venue history, which we do not have.
+    # This therefore captures only the database-supported recent-vs-season idea.
+    _mlb_recent_delta = n("BigAl_MLB_Recent_vs_Season_WinPct_Delta")
+    s["BigAl_MLB_Enhancer_RecentFormAboveSeason"] = (
+        is_mlb & _regular_only
+        & _mlb_recent_delta.notna()
+        & _mlb_recent_delta.gt(0)
+    ).astype("int8")
+    s["BigAl_MLB_Enhancer_RecentFormFavorite"] = (
+        s["BigAl_MLB_Enhancer_RecentFormAboveSeason"].eq(1)
+        & n("Is_ML_Favorite").eq(1)
+    ).astype("int8")
+
+    # Ingredient-level enhancers behind existing exact Big Al systems.
+    # They let AutoFS learn whether the broader situation has value even when
+    # every exact system condition is not present.
+    s["BigAl_NFL_Enhancer_LateHomeDog"] = (
+        is_nfl & _regular_only
+        & n("Final_Two_Regular_Season").eq(1)
+        & n("Is_Home").eq(1)
+        & n("Spread_Value").gt(0)
+    ).astype("int8")
+
+    # Published 12/26/2022 database ingredient: next-to-last regular-season week,
+    # very poor team (<= .250 prior SU win pct) off a SU win.  Exact week metadata
+    # is required; do not approximate this with team-game number.
+    _nfl_penultimate_exact = (
+        n("Week_Number").notna()
+        & n("Regular_Season_Final_Week").notna()
+        & n("Week_Number").eq(n("Regular_Season_Final_Week") - 1)
+    )
+    s["BigAl_NFL_Enhancer_PenultimateBadTeamOffWin"] = (
+        is_nfl & _regular_only & _nfl_penultimate_exact
+        & n("WinPct_Prior_System").le(0.250)
+        & n("Prev_SU_Win").eq(1)
+    ).astype("int8")
+
+    s["BigAl_CF_Enhancer_RevengeDog"] = (
+        is_ncaaf & _regular_only
+        & n("Revenge_Flag_Current").eq(1)
+        & n("Spread_Value").gt(0)
+    ).astype("int8")
+
+    s["BigAl_NBA_Enhancer_ImmediateRematchDog"] = (
+        is_nba & _regular_only
+        & n("Immediate_Rematch_Flag").eq(1)
+        & n("Spread_Value").gt(0)
+    ).astype("int8")
+
+    s["BigAl_CBB_Enhancer_HomeRevengeWinning"] = (
+        is_ncaab & _regular_only
+        & n("Is_Home").eq(1)
+        & n("Revenge_Flag_Current").eq(1)
+        & n("WinPct_Prior_System").gt(0.500)
+    ).astype("int8")
+
+    # WNBA public-selection disclosure (8/19/26): winning home teams in
+    # double-revenge; the home-underdog form was the stronger subset.
+    s["BigAl_WNBA_Enhancer_WinningHomeDoubleRevenge"] = (
+        is_wnba & _regular_only & n("Is_Home").eq(1) &
+        n("WinPct_Prior_System").gt(0.500) &
+        n("Season_H2H_Consecutive_Losses_Prior").ge(2)
+    ).astype("int8")
+    s["BigAl_WNBA_Enhancer_WinningHomeDoubleRevengeDog"] = (
+        s["BigAl_WNBA_Enhancer_WinningHomeDoubleRevenge"].eq(1) & n("Spread_Value").gt(0)
+    ).astype("int8")
+
+    # CFL public-selection disclosure (8/20/26): winless revenge-minded
+    # teams were strongest as underdogs of +9 or more.
+    s["BigAl_CFL_Enhancer_WinlessRevengeBigDog"] = (
+        is_cfl & _regular_only & n("WinPct_Prior_System").eq(0) &
+        n("Revenge_Flag_Current").eq(1) & n("Spread_Value").ge(9)
+    ).astype("int8")
+
+    _bigal_enhancer_flags = [c for c in BIGAL_ENHANCER_COLS if c in s.columns]
+    s["BigAl_Enhancer_Count"] = flag_sum(_bigal_enhancer_flags, "int16")
+    s["BigAl_Enhancer_Active"] = (pd.to_numeric(s["BigAl_Enhancer_Count"], errors="coerce").fillna(0) > 0).astype("int8")
+
+    # ------------------------------------------------------------------
+    # Aggregate counts + human-readable audit string.
+    # ------------------------------------------------------------------
+    pathi_signal_cols = [c for c in PATHI_EXACT_SIGNAL_COLS if c in s.columns]
+    bigal_base_cols = [
+        "BigAl_NFL1_Week1FadePlayoffTeam", "BigAl_NFL2_LateSeasonHomeDog", "BigAl_NFL3_PlayoffHighScoreFade",
+        "BigAl_NFL4_PreseasonContrarianMove", "BigAl_NFL5_PreseasonLowOffenseOver",
+        "BigAl_CF1_Week2Home42Win", "BigAl_CF2_LateSeasonRevengeDog", "BigAl_CF3_Fade19PlusFavoriteUpsetLoss",
+        "BigAl_NBA1_B2BRematchRoadDog", "BigAl_NBA2_ThreeMassiveCovers", "BigAl_NBA3_FadeHomeAfterChampUpset",
+        "BigAl_NBA4_FinalHomeFavRevenge", "BigAl_NBA5_PlayoffBigDogVsChamp", "BigAl_NBA6_FinalsGame4",
+        "BigAl_NBA7_TwoTeamEliminationUnder", "BigAl_NBA8_Revenge145FadeFavorite", "BigAl_CBB1_UglyDog20Losses",
+        "BigAl_CBB2_Fade10WinStreakFavorite", "BigAl_CBB3_HomeRevenge27",
+        "BigAl_CFL1_SecondMeetingUnder", "BigAl_CFL2_EliteDogFade",
+        "BigAl_CFL3_ThirdMeetingAwayDogLostFirstTwo",
+    ]
+    bigal_base_cols = [c for c in bigal_base_cols if not _is_retired_bigal_feature_name(c)]
+    tight_cols = [
+        c for c in s.columns
+        if c.startswith("BigAl_")
+        and c.endswith("_Tightener")
+        and not _is_retired_bigal_feature_name(c)
+    ]
+    s["Pathi_System_Count"] = flag_sum(pathi_signal_cols, "int16")
+    s["BigAl_System_Count"] = flag_sum(bigal_base_cols, "int16")
+    s["BigAl_Tightener_Count"] = flag_sum(tight_cols, "int16")
+    s["System_Signal_Count"] = flag_sum(
+        ["Pathi_System_Count", "BigAl_System_Count", "BigAl_Tightener_Count"], "int16"
+    )
+    # BigAl_Enhancer_Count is intentionally excluded: enhancer != exact system signal.
+
+    # Regular-season Big Al market family indicators.  Aggregate features are
+    # intentionally not duplicates of the component systems; they identify the
+    # active recommendation family for the learned/meta layers.
+    _ba_total_base_names = [c for c in ["BigAl_CFL1_SecondMeetingUnder"] if c in s.columns]
+    _ba_spread_base_names = [c for c in bigal_base_cols if c not in _ba_total_base_names and c in s.columns]
+    _ba_total_tight_names = [c for c in tight_cols if c.startswith("BigAl_CFL1_")]
+    _ba_spread_tight_names = [c for c in tight_cols if c not in _ba_total_tight_names]
+    s["BigAl_Spread_System_Count"] = flag_sum(_ba_spread_base_names, "int16")
+    s["BigAl_Total_System_Count"] = flag_sum(_ba_total_base_names, "int16")
+    s["BigAl_Spread_Tightener_Count"] = flag_sum(_ba_spread_tight_names, "int16")
+    s["BigAl_Total_Tightener_Count"] = flag_sum(_ba_total_tight_names, "int16")
+    s["BigAl_Spread_Active"] = (s["BigAl_Spread_System_Count"] > 0).astype("int8")
+    s["BigAl_Total_Active"] = (s["BigAl_Total_System_Count"] > 0).astype("int8")
+    _ba_signed_state = pd.to_numeric(s.get("BigAl_Total_System_Signed"), errors="coerce").fillna(0)
+    s["BigAl_Total_Over_Active"] = (_ba_signed_state > 0).astype("int8")
+    s["BigAl_Total_Under_Active"] = (_ba_signed_state < 0).astype("int8")
+
+    label_map = {
+        "Pathi_M1_DogThatWon": "PATHI M1 Dog That Won",
+        "Pathi_M8_DogWon_BetterPrice": "PATHI M8 Better Price",
+        "Pathi_M2_HomeDog": "PATHI M2 Home Dog",
+        "Pathi_M3_Rule10_LosingStreak": "PATHI M3 Rule of 10",
+        "Pathi_M3_Rule10_PlusMoney": "PATHI M3 +Money",
+        "Pathi_M4_ExtendedWinStreakFade": "PATHI M4 Fade Hot Favorite",
+        "Pathi_M5_TravelOffDayFreeze": "PATHI M5 Off-Day Freeze",
+        "Pathi_M6_WeakTeamNewChalk_Screen": "PATHI M6 New Chalk Screen",
+        "Pathi_M7_BadRoadFavoriteProfile": "PATHI M7 Bad Road Favorite",
+        "Pathi_M9_Plus15_PlusMoney": "PATHI M9 +1.5 Plus Money",
+        "Pathi_RoleFlip_DogToFavorite_Cancel": "PATHI CANCEL: Dog->Favorite",
+        "BigAl_NFL1_Week1FadePlayoffTeam": "BIG AL NFL1 Week 1 Fade",
+        "BigAl_NFL1_HomeTightener": "BIG AL NFL1 Home Tightener",
+        "BigAl_NFL2_LateSeasonHomeDog": "BIG AL NFL2 Late Home Dog",
+        "BigAl_NFL2_OppOffATSLoss_Tightener": "BIG AL NFL2 Tightener",
+        "BigAl_NFL3_PlayoffHighScoreFade": "BIG AL NFL3 Playoff Fade",
+        "BigAl_NFL4_PreseasonContrarianMove": "BIG AL NFL4 Preseason RLM",
+        "BigAl_NFL5_PreseasonLowOffenseOver": "BIG AL NFL5 OVER",
+        "BigAl_CF1_Week2Home42Win": "BIG AL CF1 Week 2",
+        "BigAl_CF2_LateSeasonRevengeDog": "BIG AL CF2 Revenge Dog",
+    "BigAl_CF3_Fade19PlusFavoriteUpsetLoss": "BIG AL CF3 Fade 19+ Fav Upset Loss",
+        "BigAl_NBA1_B2BRematchRoadDog": "BIG AL NBA1 Rematch Dog",
+        "BigAl_NBA1_PriorLoss25_Tightener": "BIG AL NBA1 25+ Tightener",
+        "BigAl_NBA2_ThreeMassiveCovers": "BIG AL NBA2 3 Massive Covers",
+        "BigAl_NBA3_FadeHomeAfterChampUpset": "BIG AL NBA3 Champ-Upset Fade",
+        "BigAl_NBA4_FinalHomeFavRevenge": "BIG AL NBA4 Final Home Revenge",
+        "BigAl_NBA5_PlayoffBigDogVsChamp": "BIG AL NBA5 Playoff Big Dog",
+        "BigAl_NBA6_FinalsGame4": "BIG AL NBA6 Finals G4",
+        "BigAl_NBA7_TwoTeamEliminationUnder": "BIG AL NBA7 UNDER",
+        "BigAl_NBA8_Revenge145FadeFavorite": "BIG AL NBA8 Revenge 145+ Fade",
+        "BigAl_NBA8_WinningRecord_Tightener": "BIG AL NBA8 Winning Record Tightener",
+        "BigAl_CBB1_UglyDog20Losses": "BIG AL CBB1 Ugly Dog",
+        "BigAl_CBB1_ThreeLoss_Tightener": "BIG AL CBB1 3-Loss Tightener",
+        "BigAl_CBB2_Fade10WinStreakFavorite": "BIG AL CBB2 Fade 10-Win-Streak Favorite",
+        "BigAl_CBB3_HomeRevenge27": "BIG AL CBB3 Home Revenge 27+",
+        "BigAl_CBB3_DogOffLoss_Tightener": "BIG AL CBB3 Dog + Off Loss Tightener",
+        "BigAl_CFL1_SecondMeetingUnder": "BIG AL CFL1 UNDER",
+        "BigAl_CFL1_TotalAbove51_Tightener": "BIG AL CFL1 >51 Tightener",
+        "BigAl_CFL2_EliteDogFade": "BIG AL CFL2 Fade Elite Dog",
+        "BigAl_CFL3_ThirdMeetingAwayDogLostFirstTwo": "BIG AL CFL3 3rd Meeting Road Dog",
+    }
+
+    label_map = {k: v for k, v in label_map.items() if not _is_retired_bigal_feature_name(k)}
+
+    def _labels(row):
+        parts = [label for col, label in label_map.items() if col in row.index and pd.to_numeric(row[col], errors="coerce") == 1]
+        return " | ".join(parts) if parts else "—"
+
+    s["System_Signals_Text"] = s.apply(_labels, axis=1)
+    # Per-game side-system convergence. A flag on this team is support; a flag on
+    # the opponent is conflict. Tighteners/DataReady/total-only rules are excluded.
+    side_flags = [c for c in (
+        [x for x in pathi_signal_cols if x != "Pathi_RoadFavLost_StillFavorite_Screen"] +
+        [x for x in bigal_base_cols if x not in {"BigAl_NFL5_PreseasonLowOffenseOver", "BigAl_NBA7_TwoTeamEliminationUnder", "BigAl_CFL1_SecondMeetingUnder"}]
+    ) if c in s.columns]
+    if side_flags:
+        own=(s[side_flags].fillna(0)>0).sum(axis=1).astype(float)
+        s["System_Side_Consensus_Count"]=own
+        oppmap=s[["Sport","Game_Key","Team"]].copy(); oppmap["__opp_support"]=own.to_numpy()
+        oppmap=oppmap.rename(columns={"Team":"Opponent"})
+        tmp=s[["Sport","Game_Key","Opponent"]].merge(oppmap,on=["Sport","Game_Key","Opponent"],how="left")
+        conflict=pd.to_numeric(tmp["__opp_support"],errors="coerce").fillna(0).to_numpy()
+        s["System_Side_Conflict_Count"]=conflict
+        s["System_Net_Signal"]=own.to_numpy()-conflict
+        denom=own.to_numpy()+conflict
+        _ratio=np.full(len(denom),np.nan,dtype=float)
+        np.divide(own.to_numpy(dtype=float),denom,out=_ratio,where=np.asarray(denom)>0)
+        s["System_Consensus_Ratio"]=_ratio
+    else:
+        for c in ("System_Side_Consensus_Count","System_Side_Conflict_Count","System_Net_Signal","System_Consensus_Ratio"):
+            s[c]=0.0
+
+    # Big-Al-only convergence, kept separate from Pathi so the meta/situation head
+    # can learn whether Big Al is agreeing with or opposing the selected side.
+    _bigal_side_bases = [
+        c for c in bigal_base_cols
+        if c not in {"BigAl_NFL5_PreseasonLowOffenseOver", "BigAl_NBA7_TwoTeamEliminationUnder", "BigAl_CFL1_SecondMeetingUnder"}
+        and c in s.columns
+    ]
+    if _bigal_side_bases:
+        _ba_own = (s[_bigal_side_bases].fillna(0) > 0).sum(axis=1).astype(float)
+        _ba_map = s[["Sport", "Game_Key", "Team"]].copy()
+        _ba_map["__bigal_opp_support"] = _ba_own.to_numpy()
+        _ba_map = _ba_map.rename(columns={"Team": "Opponent"})
+        _ba_tmp = s[["Sport", "Game_Key", "Opponent"]].merge(
+            _ba_map, on=["Sport", "Game_Key", "Opponent"], how="left"
+        )
+        _ba_conflict = pd.to_numeric(_ba_tmp["__bigal_opp_support"], errors="coerce").fillna(0).to_numpy()
+        s["BigAl_Side_Support_Count"] = _ba_own
+        s["BigAl_Side_Conflict_Count"] = _ba_conflict
+        s["BigAl_Side_Net_Signal"] = _ba_own.to_numpy() - _ba_conflict
+        _ba_den = _ba_own.to_numpy() + _ba_conflict
+        s["BigAl_Side_Consensus_Ratio"] = np.where(_ba_den > 0, _ba_own.to_numpy() / _ba_den, np.nan)
+    else:
+        for _c in ("BigAl_Side_Support_Count", "BigAl_Side_Conflict_Count", "BigAl_Side_Net_Signal", "BigAl_Side_Consensus_Ratio"):
+            s[_c] = 0.0
+
+
+    # ------------------------------------------------------------------
+    # Living system reliability / decay (prior-only).
+    # This evaluates the historical performance of rows where at least one
+    # named Pathi/Big Al SIDE system supported the selected team.  H2H uses
+    # SU outcome; spreads use ATS outcome.  Current/upcoming rows have no
+    # result, so they inherit the state accumulated strictly before them.
+    # ------------------------------------------------------------------
+    _rel_cols = [
+        "System_Reliability_Sample_Prior",
+        "System_Reliability_LongTerm_HitRate_Prior",
+        "System_Reliability_Recent50_HitRate_Prior",
+        "System_Reliability_RecentVsLongTerm_Delta",
+        "System_Reliability_Shrunk_HitRate_Prior",
+        "System_Reliability_Stability_Score",
+        "System_Reliability_GE25",
+        "System_Reliability_GE50",
+        "System_Reliability_GE100",
+    ]
+    for _c in _rel_cols:
+        s[_c] = np.nan
+    try:
+        _mrel = s.get("Market", pd.Series("", index=s.index)).astype(str).map(_sys_norm_market)
+        _su = pd.to_numeric(s.get("SU_Win", np.nan), errors="coerce")
+        _ats = pd.to_numeric(s.get("ATS_Win", np.nan), errors="coerce")
+        _target = pd.Series(np.nan, index=s.index, dtype="float64")
+        _target.loc[_mrel.eq("h2h")] = _su.loc[_mrel.eq("h2h")]
+        _target.loc[_mrel.eq("spreads")] = _ats.loc[_mrel.eq("spreads")]
+        _active = pd.to_numeric(s.get("System_Side_Consensus_Count", 0), errors="coerce").fillna(0).gt(0)
+        _tsrel = pd.to_datetime(s.get("Game_Start"), errors="coerce", utc=True)
+        _rel = pd.DataFrame({
+            "__idx": np.arange(len(s), dtype=np.int64),
+            "Sport": s.get("Sport", "").astype(str).str.upper().str.strip(),
+            "Market": _mrel,
+            "Game_Start": _tsrel,
+            "Target": _target,
+            "Active": _active,
+        }).sort_values(["Sport", "Market", "Game_Start", "__idx"], kind="mergesort")
+        _out = {c: np.full(len(s), np.nan, dtype=np.float64) for c in _rel_cols}
+        for (_sp, _mk), _g in _rel.groupby(["Sport", "Market"], sort=False, observed=True):
+            _hist = []
+            for _i, _tgt, _act in _g[["__idx", "Target", "Active"]].itertuples(index=False, name=None):
+                _i = int(_i)
+                _n = len(_hist)
+                _long = float(np.mean(_hist)) if _n else np.nan
+                _recent = float(np.mean(_hist[-50:])) if _n else np.nan
+                # Beta(25,25) shrinkage toward 50%; small samples cannot look extreme.
+                _wins = float(np.sum(_hist)) if _n else 0.0
+                _shr = (_wins + 25.0) / (_n + 50.0)
+                _stab = (1.0 - min(1.0, abs(_recent - _long) / 0.20)) if (_n and np.isfinite(_recent) and np.isfinite(_long)) else np.nan
+                _out["System_Reliability_Sample_Prior"][_i] = float(_n)
+                _out["System_Reliability_LongTerm_HitRate_Prior"][_i] = _long
+                _out["System_Reliability_Recent50_HitRate_Prior"][_i] = _recent
+                _out["System_Reliability_RecentVsLongTerm_Delta"][_i] = (_recent - _long) if (_n and np.isfinite(_recent) and np.isfinite(_long)) else np.nan
+                _out["System_Reliability_Shrunk_HitRate_Prior"][_i] = _shr
+                _out["System_Reliability_Stability_Score"][_i] = _stab
+                _out["System_Reliability_GE25"][_i] = float(_n >= 25)
+                _out["System_Reliability_GE50"][_i] = float(_n >= 50)
+                _out["System_Reliability_GE100"][_i] = float(_n >= 100)
+                if bool(_act) and np.isfinite(_tgt):
+                    _hist.append(float(_tgt))
+        for _c, _arr in _out.items():
+            s[_c] = pd.Series(_arr, index=s.index, dtype="float32")
+        for _c in ("System_Reliability_GE25", "System_Reliability_GE50", "System_Reliability_GE100"):
+            s[_c] = pd.to_numeric(s[_c], errors="coerce").fillna(0).astype("int8")
+    except Exception:
+        # Feature engineering is fail-open; legacy system features remain usable.
+        for _c in _rel_cols:
+            if _c not in s.columns:
+                s[_c] = np.nan
+
+    return s
+
+def attach_pathi_bigal_features_to_market_rows(df_rows: pd.DataFrame, state: pd.DataFrame) -> pd.DataFrame:
+    """Broadcast team/game Pathi-BigAl state to book/outcome rows without row growth."""
+    if df_rows is None or df_rows.empty:
+        return df_rows.copy()
+    if state is None or state.empty:
+        return add_pathi_football_key_features(df_rows.copy())
+    out = df_rows.copy()
+    out["Sport"] = out.get("Sport", "").astype(str).str.upper().str.strip()
+    out["Game_Key"] = out["Game_Key"].astype(str).str.lower().str.strip()
+    out["Market"] = out["Market"].astype(str).map(_sys_norm_market)
+    out["Outcome_Norm"] = out.get("Outcome", "").astype(str).str.lower().str.strip()
+    out["Home_Team_Norm"] = out.get("Home_Team_Norm", out.get("Home_Team", "")).astype(str).str.lower().str.strip()
+    out["Away_Team_Norm"] = out.get("Away_Team_Norm", out.get("Away_Team", "")).astype(str).str.lower().str.strip()
+    is_tot = out["Market"].eq("totals")
+    out["Team"] = np.where(
+        is_tot,
+        out["Home_Team_Norm"],
+        np.where(out["Outcome_Norm"].eq("home"), out["Home_Team_Norm"],
+                 np.where(out["Outcome_Norm"].eq("away"), out["Away_Team_Norm"], out["Outcome_Norm"]))
+    )
+    out["Team"] = pd.Series(out["Team"], index=out.index).astype(str).str.lower().str.strip()
+
+    keep = ["Sport", "Game_Key", "Team"] + [
+        c for c in state.columns
+        if c not in {"Sport", "Game_Key", "Team", "Opponent", "Game_Start", "Home_Team_Norm", "Away_Team_Norm"}
+        and (c.startswith("Pathi_") or c.startswith("BigAl_") or c.startswith("System_") or c in {
+            "ML_Odds", "Opening_ML_Odds", "ML_Fair_Prob", "Opening_ML_Fair_Prob",
+            "Is_ML_Dog", "Is_ML_Favorite", "Opening_Is_ML_Dog",
+            "Spread_Value", "Opening_Spread", "Spread_Odds", "Current_Total", "Opening_Total",
+            "SU_Win_Streak_Prior", "SU_Loss_Streak_Prior", "ATS_Win_Streak_Prior", "ATS_Loss_Streak_Prior",
+            "WinPct_Prior_System", "Team_Game_Number", "Immediate_Rematch_Flag", "Season_H2H_Meeting_Number",
+            "First_Meeting_Actual_Total_Prior", "Dog_Rate_Last10_Prior", "Road_Favorite_ROI_Prior",
+            "Revenge_Flag_Current",
+            "Days_Since_Last_Game_System", "Opp_Days_Since_Last_Game_System",
+            "Games_Last_2_Days_System", "Opp_Games_Last_2_Days_System",
+            "Games_Last_4_Days_System", "Opp_Games_Last_4_Days_System",
+            "Games_Last_7_Days_System", "Opp_Games_Last_7_Days_System",
+            "Is_B2B_System", "Opp_Is_B2B_System",
+            "Is_3in4_System", "Opp_Is_3in4_System",
+            "Had_Bye_Last_Game_System", "Opp_Had_Bye_Last_Game_System",
+            "Opp_BigAl_Context_Had_Bye_Proxy",
+            *PATHI_BIGAL_ADDITIONAL_MODEL_FEATURES,
+        })
+    ]
+    stmap = state[keep].drop_duplicates(["Sport", "Game_Key", "Team"], keep="last")
+
+    # The scoring/live view can already contain older Pathi/BigAl/System/Brain-adjacent
+    # state columns. Never create stale *_x/*_y copies; the freshly rebuilt team-game
+    # state is canonical and leakage-safe.
+    _join_keys = {"Sport", "Game_Key", "Team"}
+    _state_payload = [c for c in stmap.columns if c not in _join_keys]
+    _overlap_payload = [c for c in _state_payload if c in out.columns]
+    if _overlap_payload:
+        out.drop(columns=_overlap_payload, inplace=True, errors="ignore")
+
+    before = len(out)
+    out = out.merge(stmap, on=["Sport", "Game_Key", "Team"], how="left", validate="many_to_one")
+    if len(out) != before:
+        raise RuntimeError(f"Pathi/BigAl merge changed row count {before} -> {len(out)}")
+
+    # V11.5.4 schedule robustness: remap the opponent's canonical physical
+    # team-game schedule state directly from STATE rather than relying only on
+    # pre-mirrored Opp_* payloads.  This survives one-sided market slices and
+    # prevents missing opponent state from being silently interpreted as zero.
+    _sched_src_cols = [
+        "Days_Since_Last_Game_System",
+        "Games_Last_2_Days_System", "Games_Last_4_Days_System", "Games_Last_7_Days_System",
+        "Is_B2B_System", "Is_3in4_System", "Had_Bye_Last_Game_System",
+    ]
+    _sched_src_cols = [c for c in _sched_src_cols if c in state.columns]
+    if _sched_src_cols:
+        _opp_sched = (
+            state[["Sport", "Game_Key", "Team"] + _sched_src_cols]
+            .drop_duplicates(["Sport", "Game_Key", "Team"], keep="last")
+            .rename(columns={
+                "Team": "__Schedule_Opponent",
+                **{c: f"__opp_sched__{c}" for c in _sched_src_cols},
+            })
+        )
+        _team_now = out["Team"].astype(str).str.lower().str.strip()
+        _home_now = out["Home_Team_Norm"].astype(str).str.lower().str.strip()
+        _away_now = out["Away_Team_Norm"].astype(str).str.lower().str.strip()
+        out["__Schedule_Opponent"] = np.where(_team_now.eq(_home_now), _away_now, _home_now)
+        _before_sched = len(out)
+        out = out.merge(
+            _opp_sched,
+            on=["Sport", "Game_Key", "__Schedule_Opponent"],
+            how="left",
+            validate="many_to_one",
+        )
+        if len(out) != _before_sched:
+            raise RuntimeError(
+                f"Opponent schedule merge changed row count {_before_sched} -> {len(out)}"
+            )
+        for _c in _sched_src_cols:
+            _dst = f"Opp_{_c}"
+            _tmp = f"__opp_sched__{_c}"
+            _newv = pd.to_numeric(out.get(_tmp), errors="coerce")
+            if _dst in out.columns:
+                _oldv = pd.to_numeric(out[_dst], errors="coerce")
+                out[_dst] = _oldv.combine_first(_newv)
+            else:
+                out[_dst] = _newv
+        out.drop(
+            columns=["__Schedule_Opponent"] + [f"__opp_sched__{c}" for c in _sched_src_cols],
+            inplace=True,
+            errors="ignore",
+        )
+
+    # Keep each named system on the market it actually recommends. This avoids,
+    # for example, feeding an MLB moneyline system into the run-line model or
+    # displaying an UNDER system on a side row.
+    _m = out["Market"].astype(str).map(_sys_norm_market)
+
+    # Spread-role context is meaningful only for spread rows.  Generic
+    # conference/division/week fields remain available to every market.
+    _bigal_spread_context = [
+        "BigAl_Context_Conference_Dog",
+        "BigAl_Context_Conference_Favorite",
+        "BigAl_Context_Conference_Pickem",
+        "BigAl_Context_Conference_Home_Dog",
+        "BigAl_Context_Conference_Home_Favorite",
+        "BigAl_Context_Division_Dog",
+        "BigAl_Context_Division_Favorite",
+        "BigAl_Context_Division_Home_Dog",
+        "BigAl_Context_Division_Home_Favorite",
+        "BigAl_Context_NonConference_Dog",
+        "BigAl_Context_NonConference_Favorite",
+        "BigAl_Hoops_Revenge_Context_Active",
+        "BigAl_Hoops_Revenge_LastMeeting_LossMargin",
+        "BigAl_Hoops_Revenge_LastMeeting_Spread",
+        "BigAl_Hoops_Revenge_LastMeeting_PointsAllowed",
+        "BigAl_Hoops_Revenge_DaysSinceLastMeeting",
+        "BigAl_Hoops_Revenge_WinPctGap_Prior",
+        "BigAl_Hoops_Revenge_LastMeeting_SiteFlip",
+        "BigAl_Hoops_Revenge_Context_DataReady",
+    ]
+    for _c in _bigal_spread_context:
+        if _c in out.columns:
+            out.loc[~_m.eq("spreads"), _c] = 0
+
+    # DB-only Big Al enhancers are market-specific just like exact systems.
+    _bigal_spread_enhancers = [
+        "BigAl_NFL_Enhancer_LateHomeDog",
+        "BigAl_NFL_Enhancer_PenultimateBadTeamOffWin",
+        "BigAl_CF_Enhancer_RevengeDog",
+        "BigAl_NBA_Enhancer_ImmediateRematchDog",
+        "BigAl_CBB_Enhancer_HomeRevengeWinning",
+        "BigAl_WNBA_Enhancer_WinningHomeDoubleRevenge",
+        "BigAl_WNBA_Enhancer_WinningHomeDoubleRevengeDog",
+        "BigAl_CFL_Enhancer_WinlessRevengeBigDog",
+    ]
+    _bigal_h2h_enhancers = [
+        "BigAl_MLB_Recent5_SU_WinPct_Prior",
+        "BigAl_MLB_Recent_vs_Season_WinPct_Delta",
+        "BigAl_MLB_Enhancer_RecentFormAboveSeason",
+        "BigAl_MLB_Enhancer_RecentFormFavorite",
+    ]
+    for _c in _bigal_spread_enhancers:
+        if _c in out.columns:
+            out.loc[~_m.eq("spreads"), _c] = 0
+    for _c in _bigal_h2h_enhancers:
+        if _c in out.columns:
+            out.loc[~_m.eq("h2h"), _c] = 0
+
+    _pathi_ml = [
+        "Pathi_M1_DogThatWon", "Pathi_M8_DogWon_BetterPrice", "Pathi_M2_HomeDog",
+        "Pathi_M3_Rule10_LosingStreak", "Pathi_M3_Rule10_PlusMoney",
+        "Pathi_M4_ExtendedWinStreakFade", "Pathi_M5_TravelOffDayFreeze",
+        "Pathi_M6_WeakTeamNewChalk_Screen", "Pathi_M7_BadRoadFavoriteProfile",
+        "Pathi_RoadFavLost_StillFavorite_Screen", "Pathi_RoleFlip_DogToFavorite_Cancel",
+    ]
+    _pathi_spread = ["Pathi_M9_Plus15_PlusMoney", "Pathi_FB_Dog_TotalSpread_Gap_LE10"]
+    _bigal_side = [
+        "BigAl_NFL1_Week1FadePlayoffTeam", "BigAl_NFL1_HomeTightener",
+        "BigAl_NFL2_LateSeasonHomeDog", "BigAl_NFL2_OppOffATSLoss_Tightener",
+        "BigAl_NFL3_PlayoffHighScoreFade", "BigAl_NFL4_PreseasonContrarianMove",
+        "BigAl_CF1_Week2Home42Win", "BigAl_CF2_LateSeasonRevengeDog", "BigAl_CF2_Away_Tightener", "BigAl_CF3_Fade19PlusFavoriteUpsetLoss",
+        "BigAl_NBA1_B2BRematchRoadDog", "BigAl_NBA1_PriorLoss25_Tightener",
+        "BigAl_NBA2_ThreeMassiveCovers", "BigAl_NBA3_FadeHomeAfterChampUpset",
+        "BigAl_NBA3_WinPct572_Tightener", "BigAl_NBA4_FinalHomeFavRevenge",
+        "BigAl_NBA4_NotOffSUATSLoss_Tightener", "BigAl_NBA5_PlayoffBigDogVsChamp",
+        "BigAl_NBA5_ChampOffSUWin_Tightener", "BigAl_NBA6_FinalsGame4",
+        "BigAl_NBA8_Revenge145FadeFavorite", "BigAl_NBA8_WinningRecord_Tightener",
+        "BigAl_CBB1_UglyDog20Losses", "BigAl_CBB1_ThreeLoss_Tightener",
+        "BigAl_CBB2_Fade10WinStreakFavorite",
+        "BigAl_CBB3_HomeRevenge27", "BigAl_CBB3_DogOffLoss_Tightener",
+        "BigAl_CFL2_EliteDogFade", "BigAl_CFL3_ThirdMeetingAwayDogLostFirstTwo",
+    ]
+    _bigal_total = [
+        "BigAl_NFL5_PreseasonLowOffenseOver", "BigAl_NFL5_TotalUnder40_Tightener",
+        "BigAl_NBA7_TwoTeamEliminationUnder",
+        "BigAl_CFL1_SecondMeetingUnder", "BigAl_CFL1_TotalAbove51_Tightener",
+        "BigAl_Total_System_Signed",
+    ]
+
+    for _c in _pathi_ml:
+        if _c in out.columns:
+            out.loc[~_m.eq("h2h"), _c] = 0
+    for _c in _pathi_spread + _bigal_side:
+        if _c in out.columns:
+            out.loc[~_m.eq("spreads"), _c] = 0
+    for _c in _bigal_total:
+        if _c in out.columns:
+            out.loc[~_m.eq("totals"), _c] = 0
+
+    # Market-mask the ENTIRE named Big Al family, including DataReady and
+    # Match_Ratio fields.  Previously those suffix features could cross from a
+    # totals system into a spreads model (or vice versa).
+    _bigal_side_prefixes = (
+        "BigAl_NFL1_", "BigAl_NFL2_", "BigAl_NFL3_", "BigAl_NFL4_",
+        "BigAl_CF1_", "BigAl_CF2_",
+        "BigAl_NBA1_", "BigAl_NBA2_", "BigAl_NBA3_", "BigAl_NBA4_", "BigAl_NBA5_", "BigAl_NBA6_", "BigAl_NBA8_",
+        "BigAl_CBB1_", "BigAl_CBB2_", "BigAl_CBB3_", "BigAl_CFL2_", "BigAl_CFL3_",
+    )
+    _bigal_total_prefixes = ("BigAl_NFL5_", "BigAl_NBA7_", "BigAl_CFL1_")
+    for _c in [c for c in out.columns if str(c).startswith(_bigal_side_prefixes)]:
+        out.loc[~_m.eq("spreads"), _c] = 0
+    for _c in [c for c in out.columns if str(c).startswith(_bigal_total_prefixes)]:
+        out.loc[~_m.eq("totals"), _c] = 0
+    if "BigAl_Total_System_Signed" in out.columns:
+        out.loc[~_m.eq("totals"), "BigAl_Total_System_Signed"] = 0
+
+    _pathi_count = [c for c in (_pathi_ml + _pathi_spread) if c in out.columns and not c.endswith("Cancel")]
+    _bigal_bases = [
+        c for c in (_bigal_side + _bigal_total)
+        if c in out.columns and not c.endswith("_Tightener") and c != "BigAl_Total_System_Signed"
+        and not _is_retired_bigal_feature_name(c)
+    ]
+    _tight = [
+        c for c in out.columns
+        if c.startswith("BigAl_") and c.endswith("_Tightener")
+        and not _is_retired_bigal_feature_name(c)
+    ]
+    out["Pathi_System_Count"] = out[_pathi_count].apply(pd.to_numeric, errors="coerce").fillna(0).sum(axis=1).astype("int16") if _pathi_count else 0
+    out["BigAl_System_Count"] = out[_bigal_bases].apply(pd.to_numeric, errors="coerce").fillna(0).sum(axis=1).astype("int16") if _bigal_bases else 0
+    out["BigAl_Tightener_Count"] = out[_tight].apply(pd.to_numeric, errors="coerce").fillna(0).sum(axis=1).astype("int16") if _tight else 0
+    out["System_Signal_Count"] = (out["Pathi_System_Count"] + out["BigAl_System_Count"] + out["BigAl_Tightener_Count"]).astype("int16")
+
+    # Enhancers are intentionally tracked separately and never promoted to an
+    # exact System_Signal_Count.
+    _ba_enhancer_flags = [c for c in BIGAL_ENHANCER_COLS if c in out.columns]
+    out["BigAl_Enhancer_Count"] = (
+        out[_ba_enhancer_flags].apply(pd.to_numeric, errors="coerce").fillna(0).sum(axis=1).astype("int16")
+        if _ba_enhancer_flags else 0
+    )
+    out["BigAl_Enhancer_Active"] = (out["BigAl_Enhancer_Count"] > 0).astype("int8")
+
+    # Explicit Big Al market-family indicators for model/UI auditability.
+    _ba_spread_bases = [c for c in _bigal_side if c in out.columns and not c.endswith("_Tightener") and not _is_retired_bigal_feature_name(c)]
+    _ba_total_bases = [c for c in _bigal_total if c in out.columns and not c.endswith("_Tightener") and c != "BigAl_Total_System_Signed" and not _is_retired_bigal_feature_name(c)]
+    _ba_spread_tight = [c for c in _bigal_side if c in out.columns and c.endswith("_Tightener") and not _is_retired_bigal_feature_name(c)]
+    _ba_total_tight = [c for c in _bigal_total if c in out.columns and c.endswith("_Tightener") and not _is_retired_bigal_feature_name(c)]
+    out["BigAl_Spread_System_Count"] = out[_ba_spread_bases].apply(pd.to_numeric, errors="coerce").fillna(0).sum(axis=1).astype("int16") if _ba_spread_bases else 0
+    out["BigAl_Total_System_Count"] = out[_ba_total_bases].apply(pd.to_numeric, errors="coerce").fillna(0).sum(axis=1).astype("int16") if _ba_total_bases else 0
+    out["BigAl_Spread_Tightener_Count"] = out[_ba_spread_tight].apply(pd.to_numeric, errors="coerce").fillna(0).sum(axis=1).astype("int16") if _ba_spread_tight else 0
+    out["BigAl_Total_Tightener_Count"] = out[_ba_total_tight].apply(pd.to_numeric, errors="coerce").fillna(0).sum(axis=1).astype("int16") if _ba_total_tight else 0
+    out["BigAl_Spread_Active"] = (out["BigAl_Spread_System_Count"] > 0).astype("int8")
+    out["BigAl_Total_Active"] = (out["BigAl_Total_System_Count"] > 0).astype("int8")
+    _ba_signed = pd.to_numeric(out.get("BigAl_Total_System_Signed"), errors="coerce").fillna(0)
+    out["BigAl_Total_Over_Active"] = (_ba_signed > 0).astype("int8")
+    out["BigAl_Total_Under_Active"] = (_ba_signed < 0).astype("int8")
+
+    _ba_ready_cols = [
+        c for c in out.columns if c.startswith("BigAl_") and c.endswith("_DataReady")
+        and not _is_retired_bigal_feature_name(c)
+    ]
+    _ba_ratio_cols = [
+        c for c in out.columns if c.startswith("BigAl_") and c.endswith("_Match_Ratio")
+        and not _is_retired_bigal_feature_name(c)
+    ]
+    out["BigAl_DataReady_Count"] = (
+        out[_ba_ready_cols].apply(pd.to_numeric, errors="coerce").fillna(0).sum(axis=1).astype("int16")
+        if _ba_ready_cols else 0
+    )
+    if _ba_ratio_cols:
+        _ba_rat = out[_ba_ratio_cols].apply(pd.to_numeric, errors="coerce").replace(0.0, np.nan)
+        out["BigAl_Max_Match_Ratio"] = _ba_rat.max(axis=1, skipna=True).astype("float32")
+        out["BigAl_Mean_Match_Ratio"] = _ba_rat.mean(axis=1, skipna=True).astype("float32")
+    else:
+        out["BigAl_Max_Match_Ratio"] = np.nan
+        out["BigAl_Mean_Match_Ratio"] = np.nan
+    out["BigAl_Active_System_Count"] = out["BigAl_System_Count"].astype("int16")
+    out["BigAl_Active_Tightener_Count"] = out["BigAl_Tightener_Count"].astype("int16")
+
+    _labels = {
+        "Pathi_M1_DogThatWon": "PATHI M1 Dog That Won",
+        "Pathi_M8_DogWon_BetterPrice": "PATHI M8 Better Price",
+        "Pathi_M2_HomeDog": "PATHI M2 Home Dog",
+        "Pathi_M3_Rule10_LosingStreak": "PATHI M3 Rule of 10",
+        "Pathi_M3_Rule10_PlusMoney": "PATHI M3 +Money",
+        "Pathi_M4_ExtendedWinStreakFade": "PATHI M4 Fade Hot Favorite",
+        "Pathi_M5_TravelOffDayFreeze": "PATHI M5 Off-Day Freeze",
+        "Pathi_M6_WeakTeamNewChalk_Screen": "PATHI M6 New Chalk Screen",
+        "Pathi_M7_BadRoadFavoriteProfile": "PATHI M7 Bad Road Favorite",
+        "Pathi_M9_Plus15_PlusMoney": "PATHI M9 +1.5 Plus Money",
+        "Pathi_RoleFlip_DogToFavorite_Cancel": "PATHI CANCEL Dog->Favorite",
+        "BigAl_NFL1_Week1FadePlayoffTeam": "BIG AL NFL1 Week 1 Fade",
+        "BigAl_NFL2_LateSeasonHomeDog": "BIG AL NFL2 Late Home Dog",
+        "BigAl_NFL3_PlayoffHighScoreFade": "BIG AL NFL3 Playoff Fade",
+        "BigAl_NFL4_PreseasonContrarianMove": "BIG AL NFL4 Preseason RLM",
+        "BigAl_NFL5_PreseasonLowOffenseOver": "BIG AL NFL5 OVER",
+        "BigAl_CF1_Week2Home42Win": "BIG AL CF1 Week 2",
+        "BigAl_CF2_LateSeasonRevengeDog": "BIG AL CF2 Revenge Dog",
+    "BigAl_CF3_Fade19PlusFavoriteUpsetLoss": "BIG AL CF3 Fade 19+ Fav Upset Loss",
+        "BigAl_NBA1_B2BRematchRoadDog": "BIG AL NBA1 Rematch Dog",
+        "BigAl_NBA2_ThreeMassiveCovers": "BIG AL NBA2 3 Massive Covers",
+        "BigAl_NBA3_FadeHomeAfterChampUpset": "BIG AL NBA3 Champ-Upset Fade",
+        "BigAl_NBA4_FinalHomeFavRevenge": "BIG AL NBA4 Final Home Revenge",
+        "BigAl_NBA5_PlayoffBigDogVsChamp": "BIG AL NBA5 Playoff Big Dog",
+        "BigAl_NBA6_FinalsGame4": "BIG AL NBA6 Finals G4",
+        "BigAl_NBA7_TwoTeamEliminationUnder": "BIG AL NBA7 UNDER",
+        "BigAl_NBA8_Revenge145FadeFavorite": "BIG AL NBA8 Revenge 145+ Fade",
+        "BigAl_CBB1_UglyDog20Losses": "BIG AL CBB1 Ugly Dog",
+        "BigAl_CBB2_Fade10WinStreakFavorite": "BIG AL CBB2 Fade 10-Win-Streak Favorite",
+        "BigAl_CBB3_HomeRevenge27": "BIG AL CBB3 Home Revenge 27+",
+        "BigAl_CFL1_SecondMeetingUnder": "BIG AL CFL1 UNDER",
+        "BigAl_CFL2_EliteDogFade": "BIG AL CFL2 Fade Elite Dog",
+        "BigAl_CFL3_ThirdMeetingAwayDogLostFirstTwo": "BIG AL CFL3 3rd Meeting Road Dog",
+    }
+    _tight_labels = {c: c.replace("BigAl_", "BIG AL ").replace("_", " ") for c in _tight}
+    _labels.update(_tight_labels)
+    def _row_labels(r):
+        vals=[]
+        for c,label in _labels.items():
+            if c in r.index and pd.to_numeric(r[c], errors="coerce") == 1:
+                vals.append(label)
+        return " | ".join(vals) if vals else "—"
+    out["System_Signals_Text"] = out.apply(_row_labels, axis=1)
+
+    # Separate UI audit strings: Pathi and Big Al are never merged/double-counted.
+    _pathi_ui_labels = {c: label.replace("PATHI ", "") for c, label in _labels.items() if c.startswith("Pathi_")}
+    _bigal_ui_labels = {c: label.replace("BIG AL ", "") for c, label in _labels.items() if c.startswith("BigAl_") and not _is_retired_bigal_feature_name(c)}
+
+    def _ui_active_text(r, family):
+        if family == "pathi":
+            vals = [lab for c, lab in _pathi_ui_labels.items() if c in r.index and pd.to_numeric(r[c], errors="coerce") == 1]
+            return " | ".join(vals) if vals else "—"
+
+        vals = [lab for c, lab in _bigal_ui_labels.items() if c in r.index and pd.to_numeric(r[c], errors="coerce") == 1]
+        mk = _sys_norm_market(r.get("Market", ""))
+        if vals:
+            if mk == "totals":
+                signed = pd.to_numeric(pd.Series([r.get("BigAl_Total_System_Signed", 0)]), errors="coerce").fillna(0).iloc[0]
+                direction = "OVER" if signed > 0 else ("UNDER" if signed < 0 else "TOTAL")
+                return f"TOTAL · {direction} · " + " | ".join(vals)
+            if mk == "spreads":
+                return "SPREAD SIGNAL · " + " | ".join(vals)
+            return "BIG AL SIGNAL · " + " | ".join(vals)
+
+        # No exact system/tightener: show DB-supported enhancer(s) next.
+        # Enhancers are deliberately suppressed when an exact system fires so
+        # a parent system and its broader ingredient are not visually doubled.
+        _enhancer_ui_labels = {
+            "BigAl_MLB_Enhancer_RecentFormFavorite": "Improving Form Favorite",
+            "BigAl_MLB_Enhancer_RecentFormAboveSeason": "Recent Form > Season",
+            "BigAl_NFL_Enhancer_LateHomeDog": "Late-Season Home Dog",
+            "BigAl_NFL_Enhancer_PenultimateBadTeamOffWin": "Penultimate Bad Team off Win",
+            "BigAl_CF_Enhancer_RevengeDog": "NCAAF Revenge Dog",
+            "BigAl_NBA_Enhancer_ImmediateRematchDog": "Immediate-Rematch Dog",
+            "BigAl_CBB_Enhancer_HomeRevengeWinning": "Winning Home Revenge",
+            "BigAl_WNBA_Enhancer_WinningHomeDoubleRevengeDog": "WNBA Winning Home Double-Revenge Dog",
+            "BigAl_WNBA_Enhancer_WinningHomeDoubleRevenge": "WNBA Winning Home Double-Revenge",
+            "BigAl_CFL_Enhancer_WinlessRevengeBigDog": "CFL Winless Revenge +9 Dog",
+        }
+        enh = []
+        for c, lab in _enhancer_ui_labels.items():
+            if c in r.index and pd.to_numeric(r[c], errors="coerce") == 1 and lab not in enh:
+                enh.append(lab)
+            if len(enh) >= 2:
+                break
+        if enh:
+            if mk == "h2h":
+                return "ML ENHANCER · " + " | ".join(enh)
+            if mk == "spreads":
+                return "SPREAD ENHANCER · " + " | ".join(enh)
+            if mk == "totals":
+                return "TOTAL ENHANCER · " + " | ".join(enh)
+            return "BIG AL ENHANCER · " + " | ".join(enh)
+
+        # No exact system or enhancer: show a concise, non-duplicative context summary.
+        context_priority = [
+            ("BigAl_Hoops_Revenge_Context_Active", "Same-Season Revenge"),
+            ("BigAl_Hoops_Revenge_LastMeeting_SiteFlip", "Revenge Site Flip"),
+            ("BigAl_Context_Game2_NonConference_Home", "Game 2 Non-Conf Home"),
+            ("BigAl_Context_Conference_Home_Dog", "Conference Home Dog"),
+            ("BigAl_Context_Division_Home_Dog", "Division Home Dog"),
+            ("BigAl_Context_Conference_Home_Favorite", "Conference Home Favorite"),
+            ("BigAl_Context_Division_Home_Favorite", "Division Home Favorite"),
+            ("BigAl_Context_Is_Division_Game", "Division Game"),
+            ("BigAl_Context_Is_Conference_Game", "Conference Game"),
+            ("BigAl_Context_Is_NonConference_Game", "Non-Conference"),
+            ("BigAl_Context_Week_1", "Week 1"),
+            ("BigAl_Context_Week_2", "Week 2"),
+            ("BigAl_Context_Week_9_Plus", "Week 9+"),
+            ("BigAl_Context_Had_Bye_Proxy", "Post-Bye"),
+        ]
+        ctx=[]
+        for c, lab in context_priority:
+            if c in r.index and pd.to_numeric(r[c], errors="coerce") == 1 and lab not in ctx:
+                ctx.append(lab)
+            if len(ctx) >= 3:
+                break
+        if not ctx:
+            return "—"
+        prefix = "TOTAL CONTEXT" if mk == "totals" else ("SPREAD CONTEXT" if mk == "spreads" else "CONTEXT")
+        return prefix + " · " + " | ".join(ctx)
+
+    out["Pathi_Active_Text"] = out.apply(lambda r: _ui_active_text(r, "pathi"), axis=1)
+    out["BigAl_Active_Text"] = out.apply(lambda r: _ui_active_text(r, "bigal"), axis=1)
+    out = add_pathi_football_key_features(out)
+    return out
+
+PATHI_EXACT_SIGNAL_COLS = (
+    "Pathi_M1_DogThatWon", "Pathi_M8_DogWon_BetterPrice", "Pathi_M2_HomeDog",
+    "Pathi_M3_Rule10_LosingStreak", "Pathi_M3_Rule10_PlusMoney",
+    "Pathi_M4_ExtendedWinStreakFade", "Pathi_M5_TravelOffDayFreeze",
+    "Pathi_M6_WeakTeamNewChalk_Screen", "Pathi_M7_BadRoadFavoriteProfile",
+    "Pathi_M9_Plus15_PlusMoney", "Pathi_RoadFavLost_StillFavorite_Screen",
+)
+
+BIGAL_EXACT_SIGNAL_COLS = (
+    "BigAl_NFL2_LateSeasonHomeDog",
+    "BigAl_NFL4_PreseasonContrarianMove",
+    "BigAl_NFL5_PreseasonLowOffenseOver",
+    "BigAl_CF1_Week2Home42Win",
+    "BigAl_CF2_LateSeasonRevengeDog",
+    "BigAl_CF3_Fade19PlusFavoriteUpsetLoss",
+    "BigAl_NBA1_B2BRematchRoadDog",
+    "BigAl_NBA2_ThreeMassiveCovers",
+    "BigAl_NBA8_Revenge145FadeFavorite",
+    "BigAl_CBB1_UglyDog20Losses",
+    "BigAl_CBB2_Fade10WinStreakFavorite",
+    "BigAl_CBB3_HomeRevenge27",
+    "BigAl_CFL1_SecondMeetingUnder",
+    "BigAl_CFL2_EliteDogFade",
+    "BigAl_CFL3_ThirdMeetingAwayDogLostFirstTwo",
+)
+
+BIGAL_ENHANCER_COLS = (
+    "BigAl_MLB_Enhancer_RecentFormAboveSeason",
+    "BigAl_MLB_Enhancer_RecentFormFavorite",
+    "BigAl_NFL_Enhancer_LateHomeDog",
+    "BigAl_NFL_Enhancer_PenultimateBadTeamOffWin",
+    "BigAl_CF_Enhancer_RevengeDog",
+    "BigAl_NBA_Enhancer_ImmediateRematchDog",
+    "BigAl_CBB_Enhancer_HomeRevengeWinning",
+    "BigAl_WNBA_Enhancer_WinningHomeDoubleRevenge",
+    "BigAl_WNBA_Enhancer_WinningHomeDoubleRevengeDog",
+    "BigAl_CFL_Enhancer_WinlessRevengeBigDog",
+)
+
+BIGAL_TIGHTENER_PARENT = {
+    "BigAl_NFL2_OppOffATSLoss_Tightener": "BigAl_NFL2_LateSeasonHomeDog",
+    "BigAl_NFL5_TotalUnder40_Tightener": "BigAl_NFL5_PreseasonLowOffenseOver",
+    "BigAl_CF2_Away_Tightener": "BigAl_CF2_LateSeasonRevengeDog",
+    "BigAl_NBA1_PriorLoss25_Tightener": "BigAl_NBA1_B2BRematchRoadDog",
+    "BigAl_NBA3_WinPct572_Tightener": "BigAl_NBA3_FadeHomeAfterChampUpset",
+    "BigAl_NBA4_NotOffSUATSLoss_Tightener": "BigAl_NBA4_FinalHomeFavRevenge",
+    "BigAl_NBA5_ChampOffSUWin_Tightener": "BigAl_NBA5_PlayoffBigDogVsChamp",
+    "BigAl_NBA8_WinningRecord_Tightener": "BigAl_NBA8_Revenge145FadeFavorite",
+    "BigAl_CBB1_ThreeLoss_Tightener": "BigAl_CBB1_UglyDog20Losses",
+    "BigAl_CBB3_DogOffLoss_Tightener": "BigAl_CBB3_HomeRevenge27",
+    "BigAl_CFL1_TotalAbove51_Tightener": "BigAl_CFL1_SecondMeetingUnder",
+}
+
+PATHI_KEY_EVENT_COLS = (
+    "Pathi_FB_Moved_Through_Key", "Pathi_FB_Crossed_Key_Toward_Team",
+    "Pathi_FB_Crossed_Key_Away_From_Team", "Pathi_FB_Moved_Onto_Key",
+    "Pathi_FB_Moved_Off_Key",
+)
+
+PATHI_ROLE_CONTEXT_COLS = (
+    "Pathi_FB_On_Key_3", "Pathi_FB_On_Key_7", "Pathi_FB_On_Key_10", "Pathi_FB_On_Key_14",
+    "Pathi_FB_Dog_Hook_Above_3", "Pathi_FB_Dog_Hook_Above_7", "Pathi_FB_Dog_Hook_Above_10",
+    "Pathi_FB_Favorite_Below_Key_3", "Pathi_FB_Favorite_Below_Key_7", "Pathi_FB_Favorite_Below_Key_10",
+    "Pathi_FB_Dog_Below_Key_3", "Pathi_FB_Dog_Below_Key_7",
+    "Pathi_FB_Favorite_Laying_Hook_3", "Pathi_FB_Favorite_Laying_Hook_7",
+    "Pathi_FB_Usually_Dog_Now_Favorite", "Pathi_FB_Usually_Favorite_Now_Dog",
+    "Pathi_FB_Dog_TotalSpread_Gap_LE10",
+)
 
 if __name__=='__main__':raise SystemExit(main())
