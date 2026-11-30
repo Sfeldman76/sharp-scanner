@@ -1990,44 +1990,224 @@ def build_player_history_sidecar(year: int, roster: pd.DataFrame, ppa: pd.DataFr
     return base.loc[base["Team_Key"].astype(str).ne("") & base["Player_Key"].astype(str).ne("")].drop_duplicates(["Season","Team_Key","Player_Key"],keep="last")
 
 
-def merge_environment_into_travel(client, project: str, dataset: str, features: pd.DataFrame) -> dict[str,Any]:
-    """Extend the existing travel reference in place with CFBD environment fields."""
-    if features is None or features.empty: return {"status":"EMPTY"}
-    tid=_qualified(project,dataset,TRAVEL_TABLE)
-    try: client.get_table(tid)
-    except Exception as exc:
-        return {"status":"TRAVEL_TABLE_UNAVAILABLE","table":tid,"error":f"{type(exc).__name__}:{exc}"}
-    d=features.copy(); d["Is_Home"]=_num(d.get("Is_Home",pd.Series(np.nan,index=d.index)))
-    home=d.loc[d["Is_Home"].eq(1)].copy(); away=d.loc[d["Is_Home"].eq(0)].copy()
-    if home.empty: return {"status":"NO_HOME_ROWS","table":tid}
-    keep_game=["Game_ID","Season","CFBD_Venue_Elevation","CFBD_Venue_Latitude","CFBD_Venue_Longitude","CFBD_Venue_Dome","CFBD_Temperature","CFBD_DewPoint","CFBD_Humidity","CFBD_Precipitation","CFBD_Snowfall","CFBD_WindSpeed","CFBD_Weather_Condition","CFBD_Game_Indoors"]
-    env=home[[c for c in keep_game if c in home.columns]].drop_duplicates(["Season","Game_ID"],keep="last")
-    hp=home[[c for c in ["Season","Game_ID","CFBD_Home_Elevation","CFBD_Altitude_Gain"] if c in home.columns]].rename(columns={"CFBD_Home_Elevation":"CFBD_Home_Team_Elevation","CFBD_Altitude_Gain":"CFBD_Home_Altitude_Gain"})
-    ap=away[[c for c in ["Season","Game_ID","CFBD_Home_Elevation","CFBD_Altitude_Gain"] if c in away.columns]].rename(columns={"CFBD_Home_Elevation":"CFBD_Away_Team_Elevation","CFBD_Altitude_Gain":"CFBD_Away_Altitude_Gain"})
-    env=env.merge(hp,on=["Season","Game_ID"],how="left").merge(ap,on=["Season","Game_ID"],how="left")
-    env["CFBD_Environment_Updated_At"]=_utc_now(); env["CFBD_Environment_Source_Tag"]=SOURCE_TAG
-    # Add columns using inferred schema then MERGE onto existing travel rows only.
-    from google.cloud import bigquery
-    tmp=f"{tid}__cfbd_stage_{uuid.uuid4().hex[:12]}"
+def _v55_travel_geo_miles(lat1, lon1, lat2, lon2):
+    """Great-circle distance using CFBD team-campus and game-venue coordinates.
+
+    Do not substitute a school's campus as an unknown game venue, particularly
+    for conference championships or neutral-site games.
+    """
+    values=[_as_safe_coord(x) for x in (lat1,lon1,lat2,lon2)]
+    if any(x is None for x in values):return None
+    a,b,c,d=values
+    if (abs(a)>90 or abs(c)>90 or abs(b)>180 or abs(d)>180 or
+        (a==0 and b==0) or (c==0 and d==0)):return None
+    a,b,c,d=map(math.radians,(a,b,c,d))
+    u=math.sin((c-a)/2)**2+math.cos(a)*math.cos(c)*math.sin((d-b)/2)**2
+    return 3958.7613*(2*math.asin(min(1.0,math.sqrt(max(0.0,u)))))
+
+
+def _as_safe_coord(value):
     try:
-        client.load_table_from_dataframe(_clean_bq_frame(env),tmp,job_config=bigquery.LoadJobConfig(write_disposition="WRITE_TRUNCATE")).result()
-        target=client.get_table(tid); existing={f.name:f for f in target.schema}
+        x=float(value)
+        return x if math.isfinite(x) else None
+    except (TypeError,ValueError):
+        return None
+
+
+def _v55_travel_zone_offset_hours(name,instant):
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    if name is None or pd.isna(name) or str(name).lower() in ('','nan','none','null','<na>'):
+        return None
+    stamp=pd.to_datetime(instant,errors='coerce',utc=True)
+    if pd.isna(stamp):return None
+    try:
+        offset=stamp.to_pydatetime().astimezone(ZoneInfo(str(name))).utcoffset()
+        return offset.total_seconds()/3600 if offset is not None else None
+    except (ZoneInfoNotFoundError,ValueError,TypeError,OverflowError):
+        return None
+
+
+def _v55_travel_build_source_rows(features: pd.DataFrame) -> pd.DataFrame:
+    """Build missing game identity + verified geography from current CFBD sides.
+
+    A location/coordinate is a fixed geographic fact, not an inferred betting
+    price. Unavailable venues or team campuses stay NULL. No old travel rows
+    are overwritten by these calculations.
+    """
+    if features is None or features.empty:
+        return pd.DataFrame()
+    keys=('Season','Game_ID','Is_Home','Team_Key','Opponent_Key','Team','Opponent','Game_Date')
+    if not set(keys).issubset(features.columns):
+        raise RuntimeError('CFBD_TRAVEL_SOURCE_REQUIRED_GAME_SIDE_COLUMNS_MISSING')
+    d=features.copy()
+    d['Is_Home']=pd.to_numeric(d['Is_Home'],errors='coerce')
+    home=d.loc[d['Is_Home'].eq(1)].copy()
+    away=d.loc[d['Is_Home'].eq(0)].copy()
+    if home.duplicated(['Season','Game_ID']).any() or away.duplicated(['Season','Game_ID']).any():
+        raise RuntimeError('CFBD_TRAVEL_DUPLICATE_GAME_SIDES')
+    if home.empty:return pd.DataFrame()
+    pairs=home.merge(away,on=['Season','Game_ID'],how='left',suffixes=('_H','_A'),validate='one_to_one')
+    records=[]
+    for _,r in pairs.iterrows():
+        gid=r['Game_ID'];season=r['Season']
+        home_key=_team_key(r.get('Team_Key_H'))
+        away_key=_team_key(r.get('Team_Key_A'))
+        # Only carry a paired canonical game identity. Never invent an opponent.
+        if (pd.isna(gid) or pd.isna(season) or not home_key or not away_key or
+            home_key==away_key or home_key!=_team_key(r.get('Opponent_Key_A')) or
+            away_key!=_team_key(r.get('Opponent_Key_H'))):
+            continue
+        date=pd.to_datetime(r.get('Game_Date_H'),errors='coerce',utc=True)
+        if pd.isna(date):continue
+        venue=(r.get('CFBD_Venue_Latitude_H'),r.get('CFBD_Venue_Longitude_H'))
+        home_loc=(r.get('CFBD_Home_Latitude_H'),r.get('CFBD_Home_Longitude_H'))
+        away_loc=(r.get('CFBD_Home_Latitude_A'),r.get('CFBD_Home_Longitude_A'))
+        hm=_v55_travel_geo_miles(*home_loc,*venue)
+        am=_v55_travel_geo_miles(*away_loc,*venue)
+        resolved=hm is not None and am is not None
+        vtz=_v55_travel_zone_offset_hours(r.get('CFBD_Venue_Timezone_H'),date)
+        htz=_v55_travel_zone_offset_hours(r.get('CFBD_Home_Timezone_H'),date)
+        atz=_v55_travel_zone_offset_hours(r.get('CFBD_Home_Timezone_A'),date)
+        def zone_result(origin):
+            if origin is None or vtz is None:return None,None,None
+            delta=vtz-origin
+            crossed=int(round(abs(delta))) if abs(delta-round(delta))<1e-7 else abs(delta)
+            return crossed,int(delta>0),int(delta<0)
+        hcross,heast,hwest=zone_result(htz)
+        across,aeast,awest=zone_result(atz)
+        neutral=_as_safe_coord(r.get('Neutral_Site_H'))
+        def valid_name(v):
+            if v is None or pd.isna(v):return ''
+            v=str(v).strip()
+            return v if v.lower() not in ('nan','none','null','<na>') else ''
+        record={
+            'Season':int(season),'Game_ID':int(gid),'Game_Date':date,
+            'Home_School':valid_name(r.get('Team_H')),'Away_School':valid_name(r.get('Team_A')),
+            'Home_Team_Norm':home_key,'Away_Team_Norm':away_key,
+            'Home_Alias_Tokens':home_key,'Away_Alias_Tokens':away_key,
+            'Neutral_Site':int(neutral) if neutral is not None and neutral in (0,1) else None,
+            'Destination_Resolved':int(resolved),
+            'Home_Travel_Miles':hm,'Away_Travel_Miles':am,
+            'Home_Time_Zones_Crossed':hcross,'Away_Time_Zones_Crossed':across,
+            'Home_Travel_Eastward':heast,'Away_Travel_Eastward':aeast,
+            'Home_Travel_Westward':hwest,'Away_Travel_Westward':awest,
+            'CFBD_Travel_Location_Provenance':('CFBD_VERIFIED_GAME_VENUE_AND_BOTH_FBS_CAMPUSES__GREAT_CIRCLE'
+                                                if resolved else 'CFBD_GAME_SIDES_ONLY__VENUE_OR_CAMPUS_UNAVAILABLE'),
+            'CFBD_Travel_Inserted_At':_utc_now(),
+        }
+        records.append(record)
+    result=pd.DataFrame.from_records(records)
+    if not result.empty and result.duplicated(['Season','Game_ID']).any():
+        raise RuntimeError('CFBD_TRAVEL_INSERT_DUPLICATE_GAME_ID')
+    return result
+
+
+def _v55_travel_insert_sql(target_schema, stage_columns):
+    """Emit schema-safe INSERT from a stage; never require unknown target fields."""
+    types={f.name:str(f.field_type).upper() for f in target_schema}
+    proposed=(
+        'Season','Game_ID','Game_Date','Home_School','Away_School',
+        'Home_Team_Norm','Away_Team_Norm','Home_Alias_Tokens','Away_Alias_Tokens',
+        'Neutral_Site','Destination_Resolved','Home_Travel_Miles','Away_Travel_Miles',
+        'Home_Time_Zones_Crossed','Away_Time_Zones_Crossed',
+        'Home_Travel_Eastward','Away_Travel_Eastward',
+        'Home_Travel_Westward','Away_Travel_Westward',
+        'CFBD_Environment_Source_Tag','CFBD_Environment_Updated_At',
+        'CFBD_Travel_Location_Provenance','CFBD_Travel_Inserted_At',
+        'CFBD_Venue_Elevation','CFBD_Venue_Latitude','CFBD_Venue_Longitude',
+    )
+    mandatory={'Season','Game_ID','Game_Date','Home_Team_Norm','Away_Team_Norm',
+               'Destination_Resolved','Home_Travel_Miles','Away_Travel_Miles',
+               'Home_Time_Zones_Crossed','Away_Time_Zones_Crossed',
+               'Home_Travel_Eastward','Away_Travel_Eastward',
+               'Home_Travel_Westward','Away_Travel_Westward'}
+    if not mandatory.issubset(types) or not mandatory.issubset(stage_columns):
+        raise RuntimeError('CFBD_TRAVEL_REFERENCE_LIVE_PROVIDER_SCHEMA_MISMATCH')
+    cols=[c for c in proposed if c in types and c in stage_columns]
+    # If the historical table has additional nonnullable columns, we cannot
+    # safely fabricate them to force inserts.
+    unknown_required=[f.name for f in target_schema if str(f.mode).upper()=='REQUIRED' and f.name not in cols]
+    if unknown_required:
+        raise RuntimeError('CFBD_TRAVEL_INSERT_UNKNOWN_REQUIRED_FIELDS:'+','.join(unknown_required))
+    def expr(k):
+        t=types[k]
+        if t in ('DATE','TIMESTAMP','DATETIME'):
+            return f'SAFE_CAST(S.`{k}` AS {t})'
+        if t in ('INTEGER','INT64','FLOAT','FLOAT64','NUMERIC','BIGNUMERIC'):
+            alias={'INTEGER':'INT64','FLOAT':'FLOAT64'}.get(t,t)
+            return f'SAFE_CAST(S.`{k}` AS {alias})'
+        if t in ('BOOLEAN','BOOL'):
+            return f'IF(S.`{k}` IS NULL,NULL,SAFE_CAST(S.`{k}` AS FLOAT64) != 0)'
+        if t=='STRING':return f'CAST(S.`{k}` AS STRING)'
+        raise RuntimeError('CFBD_TRAVEL_INSERT_UNSUPPORTED_FIELD:'+k+':'+t)
+    return 'INSERT ('+', '.join('`'+k+'`' for k in cols)+') VALUES ('+', '.join(expr(k) for k in cols)+')'
+
+
+def merge_environment_into_travel(client, project: str, dataset: str, features: pd.DataFrame) -> dict[str,Any]:
+    """Update known games; INSERT newly scheduled games with verified geometry.
+
+    Reuses the same travel table. Existing distances are never recomputed or
+    overwritten. New records use great-circle mileage from the CFBD venue and
+    school campus, with missing source fields held NULL rather than inferred.
+    """
+    if features is None or features.empty: return {'status':'EMPTY'}
+    tid=_qualified(project,dataset,TRAVEL_TABLE)
+    try: target=client.get_table(tid)
+    except Exception as exc:
+        return {'status':'TRAVEL_TABLE_UNAVAILABLE','table':tid,'error':f'{type(exc).__name__}:{exc}'}
+    d=features.copy();d['Is_Home']=_num(d.get('Is_Home',pd.Series(np.nan,index=d.index)))
+    home=d.loc[d['Is_Home'].eq(1)].copy();away=d.loc[d['Is_Home'].eq(0)].copy()
+    if home.empty:return {'status':'NO_HOME_ROWS','table':tid}
+    keep_game=['Game_ID','Season','CFBD_Venue_Elevation','CFBD_Venue_Latitude','CFBD_Venue_Longitude','CFBD_Venue_Dome','CFBD_Temperature','CFBD_DewPoint','CFBD_Humidity','CFBD_Precipitation','CFBD_Snowfall','CFBD_WindSpeed','CFBD_Weather_Condition','CFBD_Game_Indoors']
+    env=home[[c for c in keep_game if c in home.columns]].drop_duplicates(['Season','Game_ID'],keep='last')
+    hp=home[[c for c in ['Season','Game_ID','CFBD_Home_Elevation','CFBD_Altitude_Gain'] if c in home.columns]].rename(columns={'CFBD_Home_Elevation':'CFBD_Home_Team_Elevation','CFBD_Altitude_Gain':'CFBD_Home_Altitude_Gain'})
+    ap=away[[c for c in ['Season','Game_ID','CFBD_Home_Elevation','CFBD_Altitude_Gain'] if c in away.columns]].rename(columns={'CFBD_Home_Elevation':'CFBD_Away_Team_Elevation','CFBD_Altitude_Gain':'CFBD_Away_Altitude_Gain'})
+    env=env.merge(hp,on=['Season','Game_ID'],how='left').merge(ap,on=['Season','Game_ID'],how='left')
+    env['CFBD_Environment_Updated_At']=_utc_now();env['CFBD_Environment_Source_Tag']=SOURCE_TAG
+    # All metadata is for INSERT only; never update established historical
+    # school aliases, destination policy, time-zone values or mileage.
+    insert_rows=_v55_travel_build_source_rows(features)
+    stage=env.merge(insert_rows,on=['Season','Game_ID'],how='left',validate='one_to_one') if not insert_rows.empty else env
+    from google.cloud import bigquery
+    tmp=f'{tid}__cfbd_stage_{uuid.uuid4().hex[:12]}'
+    try:
+        client.load_table_from_dataframe(_clean_bq_frame(stage),tmp,
+            job_config=bigquery.LoadJobConfig(write_disposition='WRITE_TRUNCATE')).result()
+        target=client.get_table(tid);existing={f.name:f for f in target.schema}
+        # Current environmental fields evolve exactly as before.
         for f in client.get_table(tmp).schema:
-            if f.name not in existing:
-                client.query(f"ALTER TABLE `{tid}` ADD COLUMN IF NOT EXISTS `{f.name}` {_bq_ddl_type(f)}").result()
-        updates=[c for c in env.columns if c not in {"Season","Game_ID"}]
-        us=",\n      ".join([f"`{c}`=COALESCE(S.`{c}`, T.`{c}`)" if c.startswith("CFBD_") else f"`{c}`=S.`{c}`" for c in updates])
-        client.query(f"""
-          MERGE `{tid}` T USING `{tmp}` S
-          ON T.Season=S.Season AND CAST(T.Game_ID AS STRING)=CAST(S.Game_ID AS STRING)
-          WHEN MATCHED THEN UPDATE SET {us}
-        """).result()
-        yr=sorted({int(y) for y in pd.to_numeric(env["Season"],errors="coerce").dropna().tolist()})
-        mdf=client.query(f"SELECT COUNT(*) n FROM `{tid}` WHERE CFBD_Environment_Source_Tag=@tag AND Season IN UNNEST(@years)",job_config=bigquery.QueryJobConfig(query_parameters=[bigquery.ScalarQueryParameter("tag","STRING",SOURCE_TAG),bigquery.ArrayQueryParameter("years","INT64",yr)])).to_dataframe(create_bqstorage_client=False)
-        n=int(mdf.iloc[0]["n"]) if len(mdf) else 0
-        if n == 0:
-            raise RuntimeError(f"CFBD_TRAVEL_NO_MATCHING_ROWS seasons={yr}; check travel.Game_ID mapping")
-        return {"status":"PASS","table":tid,"source_rows":len(env),"updated_rows":n}
+            if f.name not in existing and (f.name.startswith('CFBD_')):
+                client.query(f'ALTER TABLE `{tid}` ADD COLUMN IF NOT EXISTS `{f.name}` {_bq_ddl_type(f)}').result()
+        target=client.get_table(tid)
+        env_updates=[c for c in env.columns if c not in {'Season','Game_ID'}]
+        updates=',\n      '.join([f'`{c}`=COALESCE(S.`{c}`, T.`{c}`)' if c.startswith('CFBD_') else f'`{c}`=S.`{c}`' for c in env_updates])
+        # Count missing pairs before MERGE to enable an exact insert readback.
+        expected=list(client.query(f"""SELECT COUNT(*) AS n FROM `{tmp}` S
+            LEFT JOIN `{tid}` T ON T.Season=S.Season
+            AND CAST(T.Game_ID AS STRING)=CAST(S.Game_ID AS STRING)
+            WHERE T.Game_ID IS NULL""").result())[0]['n']
+        insert=_v55_travel_insert_sql(target.schema,set(stage.columns)) if expected else None
+        merge_sql=f"""MERGE `{tid}` T USING `{tmp}` S
+            ON T.Season=S.Season AND CAST(T.Game_ID AS STRING)=CAST(S.Game_ID AS STRING)
+            WHEN MATCHED THEN UPDATE SET {updates}"""
+        if insert:
+            merge_sql+='\n            WHEN NOT MATCHED BY TARGET THEN '+insert
+        client.query(merge_sql).result()
+        # Exact stage-match readback; a historical count alone cannot certify
+        # that newly scheduled games actually reached the travel reference.
+        checked=list(client.query(f"""SELECT COUNT(*) AS n, COUNTIF(
+              CAST(T.Destination_Resolved AS STRING) IN ('1','true')) AS resolved
+            FROM `{tmp}` S JOIN `{tid}` T ON T.Season=S.Season
+            AND CAST(T.Game_ID AS STRING)=CAST(S.Game_ID AS STRING)""").result())[0]
+        n=int(checked['n']);resolved=int(checked['resolved'])
+        if n!=len(stage):
+            raise RuntimeError(f'CFBD_TRAVEL_INSERT_READBACK_MISMATCH expected={len(stage)} actual={n}')
+        return {'status':'PASS','table':tid,'source_rows':len(stage),
+                'updated_rows':n,'verified_rows':n,'new_games_inserted':int(expected),
+                'resolved_destination_rows':resolved,
+                'unresolved_destination_rows':n-resolved,
+                'distance_method_for_new_rows':'CFBD_GREAT_CIRCLE_FROM_RECORDED_VENUE_AND_CAMPUS',
+                'existing_travel_values_preserved':True}
     finally:
         client.delete_table(tmp,not_found_ok=True)
 
