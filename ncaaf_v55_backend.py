@@ -2937,16 +2937,31 @@ def _v55_miner_travel_inputs(bq_client, fixtures, features, seasons, at, provide
         'Team_Travel_Westward':'Home_Travel_Westward','Opp_Travel_Westward':'Away_Travel_Westward',
         'Neutral_Site':'Neutral_Site','Travel_Destination_Resolved':'Destination_Resolved',
     }
+    # Current game IDs come from the CFBD fixture join, not a sportsbook or
+    # historical replay. Read those IDs explicitly. The date-window read alone
+    # has been observed returning only 54 older records after newer verified
+    # fixtures were inserted into the same reference table. Preserve a narrow
+    # date-window fallback for games whose exact CFBD ID is unavailable.
+    # Every returned row still passes exact ID, ordered-school and date checks
+    # below; this query never certifies travel by itself.
+    expected_ids=sorted({_v55_live_id(
+        (features.get(gid,{}) or {}).get('cfbd_game_id') or fixture.get('CFBD_Game_ID'))
+        for gid,fixture in fixtures.items()
+        if isinstance(fixture,dict) and (
+            (features.get(gid,{}) or {}).get('cfbd_game_id') or fixture.get('CFBD_Game_ID'))})
     config=bigquery.QueryJobConfig(query_parameters=[
         bigquery.ArrayQueryParameter('seasons','INT64',sorted(seasons)),
+        bigquery.ArrayQueryParameter('fixture_ids','STRING',expected_ids),
         bigquery.ScalarQueryParameter('earliest','DATE',(at-timedelta(days=2)).date()),
-        bigquery.ScalarQueryParameter('latest','DATE',(at+timedelta(days=45)).date()),
-    ])
+        bigquery.ScalarQueryParameter('latest','DATE',(at+timedelta(days=9)).date()),
+    ],use_query_cache=False)
     rows=bq_client.query(f"""SELECT Season, Game_ID, Game_Date, Home_School, Away_School,
                          Home_Team_Norm, Away_Team_Norm, Home_Alias_Tokens, Away_Alias_Tokens,
                          {','.join(fields.values())}
                   FROM `{table}` WHERE Season IN UNNEST(@seasons)
-                  AND SAFE_CAST(Game_Date AS DATE) BETWEEN @earliest AND @latest""",job_config=config).result()
+                  AND (CAST(Game_ID AS STRING) IN UNNEST(@fixture_ids)
+                       OR SAFE_CAST(Game_Date AS DATE) BETWEEN @earliest AND @latest)""",
+                  job_config=config).result()
     by_id=defaultdict(list)
     by_pair=defaultdict(list)
     eastern=ZoneInfo('America/New_York')
@@ -2975,6 +2990,9 @@ def _v55_miner_travel_inputs(bq_client, fixtures, features, seasons, at, provide
             for a in away-{h}:
                 by_pair[season,day,h,a].append(entry)
     counts['reference_distinct_ids']=len(by_id)
+    counts['explicit_cfbd_ids_requested']=len(expected_ids)
+    counts['explicit_cfbd_ids_returned']=len(set(expected_ids) & {k[1] for k in by_id})
+    counts['explicit_cfbd_ids_not_returned']=len(set(expected_ids) - {k[1] for k in by_id})
 
     result={}
     for gid,fixture in fixtures.items():
