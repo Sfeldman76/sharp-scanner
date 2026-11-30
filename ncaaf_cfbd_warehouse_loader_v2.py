@@ -1048,56 +1048,96 @@ def add_prior_advanced_features(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_qb_prior(qb: pd.DataFrame, games: pd.DataFrame, qb_success: pd.DataFrame | None = None) -> pd.DataFrame:
-    """Build team-game QB PPA priors.
+    """Pregame QB history on EVERY scheduled team/week, including future weeks.
 
-    CFBD player-game PPA does not expose an attempt count in this endpoint, so
-    multiple-QB games are summarized conservatively by the median QB PPA plus a
-    QB-count flag. Team passing PPA remains the primary efficiency signal.
+    Earlier code calculated shifted QB metrics only on weeks appearing in the
+    player endpoint and exact-joined that sparse series to the fixture week.
+    Upcoming games (and games without a QB endpoint row) therefore lost valid
+    earlier-week priors. Never expose current-game QB observations, counts, or
+    achievements to the current game's model row.
     """
-    if qb.empty:
+    if games is None or games.empty:
         return pd.DataFrame(columns=["Season", "Week", "Team_Key"])
-    x = qb.copy()
-    x["Season"] = _num(_first_col(x, "season")).astype("Int64")
-    x["Week"] = _num(_first_col(x, "week")).astype("Int64")
-    x["Team"] = _first_col(x, "team").astype(str); x["Team_Key"] = x["Team"].map(_team_key)
-    x["QB_PPA_All"] = _num(_first_col(x, "averagePPA.all", "avg_PPA_all", "averagePPA.total"))
-    x["QB_PPA_Pass"] = _num(_first_col(x, "averagePPA.pass", "avg_PPA_pass"))
-    qg = x.groupby(["Season", "Week", "Team_Key"], as_index=False).agg(
-        CFBD_QB_Game_PPA=("QB_PPA_All", "median"),
-        CFBD_QB_Game_Pass_PPA=("QB_PPA_Pass", "median"),
-        CFBD_QB_Game_Count=("Team", "size"),
-    )
-    # Shift by week/team. This is only a prior form signal; roster continuity
-    # separately indicates whether the current season's QB room is returning.
-    qg = qg.sort_values(["Season", "Team_Key", "Week"], kind="stable")
-    grp = [qg["Season"], qg["Team_Key"]]
-    # Add QB passing/rushing success rate by game when available. Aggregate by
-    # credited plays so multi-QB games do not overweight a low-volume backup.
-    if qb_success is not None and not qb_success.empty:
-        z=qb_success.copy()
-        z["Season"]=_num(_first_col(z,"season")).astype("Int64")
-        z["Week"]=_num(_first_col(z,"week")).astype("Int64")
-        z["Team_Key"]=_first_col(z,"team").astype(str).map(_team_key)
-        z["Pass_Plays"]=_num(_first_col(z,"passing.plays")); z["Pass_Successes"]=_num(_first_col(z,"passing.successes"))
-        z["Rush_Plays"]=_num(_first_col(z,"rushing.plays")); z["Rush_Successes"]=_num(_first_col(z,"rushing.successes"))
-        zs=z.groupby(["Season","Week","Team_Key"],as_index=False).agg(
-            Pass_Plays=("Pass_Plays","sum"),Pass_Successes=("Pass_Successes","sum"),
-            Rush_Plays=("Rush_Plays","sum"),Rush_Successes=("Rush_Successes","sum"))
-        zs["CFBD_QB_Game_Pass_Success"] = zs["Pass_Successes"] / zs["Pass_Plays"].replace(0,np.nan)
-        zs["CFBD_QB_Game_Rush_Success"] = zs["Rush_Successes"] / zs["Rush_Plays"].replace(0,np.nan)
-        qg=qg.merge(zs[["Season","Week","Team_Key","CFBD_QB_Game_Pass_Success","CFBD_QB_Game_Rush_Success"]],on=["Season","Week","Team_Key"],how="outer")
-        qg=qg.sort_values(["Season","Team_Key","Week"],kind="stable").reset_index(drop=True)
-        grp=[qg["Season"],qg["Team_Key"]]
+    calendar = pd.concat([
+        games[["Season", "Week", side]].rename(columns={side: "Team_Key"})
+        for side in ("Home_Key", "Away_Key") if side in games.columns
+    ], ignore_index=True).dropna(subset=["Season", "Week", "Team_Key"])
+    calendar = calendar.loc[calendar["Team_Key"].astype(str).str.len().gt(0)]
+    calendar = calendar.drop_duplicates(["Season", "Week", "Team_Key"])
+    if calendar.empty:
+        return pd.DataFrame(columns=["Season", "Week", "Team_Key"])
 
-    raw_cols=[c for c in ["CFBD_QB_Game_PPA","CFBD_QB_Game_Pass_PPA","CFBD_QB_Game_Pass_Success","CFBD_QB_Game_Rush_Success"] if c in qg.columns]
-    for c in raw_cols:
-        vals=_num(qg[c])
-        qg[f"{c}_SeasonPrior"] = vals.groupby(grp, sort=False).transform(lambda z: z.shift(1).expanding(min_periods=1).mean())
-        qg[f"{c}_Recent3Prior"] = vals.groupby(grp, sort=False).transform(lambda z: z.shift(1).rolling(3, min_periods=1).mean())
-    return qg.drop(columns=raw_cols+["Pass_Plays","Pass_Successes","Rush_Plays","Rush_Successes"], errors="ignore")
+    aggregates = []
+    if qb is not None and not qb.empty:
+        x = qb.copy()
+        x["Season"] = _num(_first_col(x, "season")).astype("Int64")
+        x["Week"] = _num(_first_col(x, "week")).astype("Int64")
+        x["Team_Key"] = _first_col(x, "team").map(_team_key)
+        x["QB_PPA_All"] = _num(_first_col(x, "averagePPA.all", "avg_PPA_all", "averagePPA.total"))
+        x["QB_PPA_Pass"] = _num(_first_col(x, "averagePPA.pass", "avg_PPA_pass"))
+        aggregates.append(x.groupby(["Season", "Week", "Team_Key"], as_index=False).agg(
+            CFBD_QB_Game_PPA=("QB_PPA_All", "median"),
+            CFBD_QB_Game_Pass_PPA=("QB_PPA_Pass", "median"),
+            CFBD_QB_Game_Count=("Team_Key", "size")))
+    if qb_success is not None and not qb_success.empty:
+        z = qb_success.copy()
+        z["Season"] = _num(_first_col(z, "season")).astype("Int64")
+        z["Week"] = _num(_first_col(z, "week")).astype("Int64")
+        z["Team_Key"] = _first_col(z, "team").map(_team_key)
+        for dst, field in (("Pass_Plays", "passing.plays"),
+                           ("Pass_Successes", "passing.successes"),
+                           ("Rush_Plays", "rushing.plays"),
+                           ("Rush_Successes", "rushing.successes")):
+            z[dst] = _num(_first_col(z, field))
+        zs = z.groupby(["Season", "Week", "Team_Key"], as_index=False).agg(
+            Pass_Plays=("Pass_Plays", "sum"), Pass_Successes=("Pass_Successes", "sum"),
+            Rush_Plays=("Rush_Plays", "sum"), Rush_Successes=("Rush_Successes", "sum"))
+        zs["CFBD_QB_Game_Pass_Success"] = zs["Pass_Successes"] / zs["Pass_Plays"].replace(0, np.nan)
+        zs["CFBD_QB_Game_Rush_Success"] = zs["Rush_Successes"] / zs["Rush_Plays"].replace(0, np.nan)
+        aggregates.append(zs[["Season", "Week", "Team_Key",
+                             "CFBD_QB_Game_Pass_Success", "CFBD_QB_Game_Rush_Success"]])
+    if not aggregates:
+        return calendar.sort_values(["Season", "Team_Key", "Week"], kind="stable")
+
+    game_values = aggregates[0]
+    for part in aggregates[1:]:
+        game_values = game_values.merge(part, on=["Season", "Week", "Team_Key"], how="outer", validate="one_to_one")
+    # A left join onto the *schedule* is essential. It gives the first future
+    # game of a new week access to all prior QB history, even when its own
+    # player-game endpoint correctly has no observation yet.
+    qg = calendar.merge(game_values, on=["Season", "Week", "Team_Key"], how="left", validate="one_to_one")
+    qg = qg.sort_values(["Season", "Team_Key", "Week"], kind="stable").reset_index(drop=True)
+    metrics = ("CFBD_QB_Game_PPA", "CFBD_QB_Game_Pass_PPA",
+               "CFBD_QB_Game_Pass_Success", "CFBD_QB_Game_Rush_Success")
+    groups = [qg["Season"], qg["Team_Key"]]
+    for name in metrics:
+        if name not in qg:
+            continue
+        prior = _num(qg[name]).groupby(groups, sort=False).shift(1)
+        qg[name + "_SeasonPrior"] = prior.groupby(groups, sort=False).transform(
+            lambda x: x.expanding(min_periods=1).mean())
+        # Last three *observed games*, not three calendar weeks. Keep only
+        # previously observed values; empty/nonreported weeks are not zeros.
+        qg[name + "_Recent3Prior"] = np.nan
+        for _, positions in qg.groupby(["Season", "Team_Key"], sort=False).indices.items():
+            history = []
+            for pos in positions:
+                qg.at[pos, name + "_Recent3Prior"] = (float(np.mean(history[-3:])) if history else np.nan)
+                observed = _num(pd.Series([qg.at[pos, name]])).iloc[0]
+                if pd.notna(observed):
+                    history.append(float(observed))
+    # Current-week player count is also a postgame observation; never expose it.
+    qg = qg.drop(columns=[*metrics, "CFBD_QB_Game_Count"], errors="ignore")
+    return qg
 
 
 def build_elo_prior(elo: pd.DataFrame, target_rows: pd.DataFrame) -> pd.DataFrame:
+    """Use the latest observed Elo snapshot strictly BEFORE the target week.
+
+    The endpoint can skip a weekly snapshot (especially around championship
+    games). Exact week-1 matching silently loses a previously recorded rating.
+    Never use same-week or later snapshots, and do not cross season boundaries.
+    """
     if elo.empty or target_rows.empty:
         return pd.DataFrame(index=target_rows.index)
     e = elo.copy()
@@ -1105,13 +1145,26 @@ def build_elo_prior(elo: pd.DataFrame, target_rows: pd.DataFrame) -> pd.DataFram
     e["Team_Key"] = _first_col(e, "team").map(_team_key)
     e["snapshot_week"] = _num(_first_col(e, "snapshot_week")).astype("Int64")
     e["elo"] = _num(_first_col(e, "elo"))
-    lookup = {(int(r.Season), str(r.Team_Key), int(r.snapshot_week)): r.elo for r in e.itertuples() if pd.notna(r.Season) and pd.notna(r.snapshot_week)}
-    vals = []
+    # Conflicting ratings for the same team/week cannot be arbitrarily chosen.
+    available = {}
+    for (season, team, week), g in e.dropna(subset=["Season", "Team_Key", "snapshot_week", "elo"]).groupby(
+            ["Season", "Team_Key", "snapshot_week"], sort=False):
+        unique = set(float(x) for x in g["elo"])
+        if len(unique) == 1:
+            available.setdefault((int(season), str(team)), []).append((int(week), next(iter(unique))))
+    for entries in available.values():
+        entries.sort()
+    values = []
     for r in target_rows.itertuples():
-        if pd.isna(r.Season) or pd.isna(r.Week): vals.append(np.nan); continue
-        wk = max(0, int(r.Week) - 1)
-        vals.append(lookup.get((int(r.Season), str(r.Team_Key), wk), np.nan))
-    return pd.DataFrame({"CFBD_Elo_Prior": vals}, index=target_rows.index)
+        season = getattr(r, "Season", None)
+        week = getattr(r, "Week", None)
+        if pd.isna(season) or pd.isna(week):
+            values.append(np.nan)
+            continue
+        earlier = [(w, rating) for w, rating in available.get((int(season), str(r.Team_Key)), ())
+                   if w < int(week)]
+        values.append(earlier[-1][1] if earlier else np.nan)
+    return pd.DataFrame({"CFBD_Elo_Prior": values}, index=target_rows.index)
 
 
 def build_weather_features(weather: pd.DataFrame) -> pd.DataFrame:
@@ -2523,6 +2576,43 @@ def _self_test() -> None:
         assert abs(float(a.iloc[pos]["CFBD_Recent3_Off_PPA_Prior"]) - 0.3) < 1e-12
     assert set(x["Team_Key"]) >= {_team_key(z) for z in "ABCDEFG"}
     assert float(a.iloc[0]["CFBD_Elo_Prior"]) == 1500.0
+
+    # A future week MUST inherit observed QB stats from earlier weeks even
+    # when the player-game endpoint has no row for the upcoming matchup.
+    qb_games = standardize_games(games, 2022)
+    qb_source = pd.DataFrame([
+        {"season": 2022, "week": 1, "team": "A", "averagePPA.all": 1.0},
+        {"season": 2022, "week": 3, "team": "A", "averagePPA.all": 3.0},
+    ])
+    qb_success = pd.DataFrame([
+        {"season": 2022, "week": 1, "team": "A", "passing.plays": 10, "passing.successes": 5},
+        {"season": 2022, "week": 2, "team": "A", "passing.plays": 10, "passing.successes": 8},
+    ])
+    q = build_qb_prior(qb_source, qb_games, qb_success)
+    q = q.loc[q["Team_Key"].eq("a")].set_index("Week")
+    assert pd.isna(q.loc[1, "CFBD_QB_Game_PPA_SeasonPrior"])
+    assert q.loc[3, "CFBD_QB_Game_PPA_SeasonPrior"] == 1.0
+    assert q.loc[4, "CFBD_QB_Game_PPA_SeasonPrior"] == 2.0
+    assert q.loc[5, "CFBD_QB_Game_PPA_SeasonPrior"] == 2.0
+    assert q.loc[4, "CFBD_QB_Game_PPA_Recent3Prior"] == 2.0
+    assert abs(q.loc[4, "CFBD_QB_Game_Pass_Success_SeasonPrior"] - 0.65) < 1e-12
+    assert "CFBD_QB_Game_Count" not in q.columns
+
+    # Elo endpoint gaps must not erase older verified pregame ratings.
+    # A Week 5 snapshot is forbidden for a Week 5 game, however.
+    elo_source = pd.DataFrame([
+        {"year": 2022, "team": "A", "snapshot_week": 0, "elo": 1490},
+        {"year": 2022, "team": "A", "snapshot_week": 2, "elo": 1510},
+        {"year": 2022, "team": "A", "snapshot_week": 5, "elo": 1600},
+    ])
+    games_for_elo = pd.DataFrame([
+        {"Season": 2022, "Week": 1, "Team_Key": "a"},
+        {"Season": 2022, "Week": 4, "Team_Key": "a"},
+        {"Season": 2022, "Week": 5, "Team_Key": "a"},
+        {"Season": 2022, "Week": 6, "Team_Key": "a"},
+    ])
+    ep = build_elo_prior(elo_source, games_for_elo)
+    assert list(ep["CFBD_Elo_Prior"]) == [1490, 1510, 1510, 1600]
 
     # Existing-raw-table mapping: home/away market orientation and grading.
     hg=pd.DataFrame([{"id":99,"season":2020,"week":1,"startDate":"2020-09-01T00:00:00Z","homeTeam":"Alpha","awayTeam":"Beta","homePoints":28,"awayPoints":21,"homeConference":"X","awayConference":"Y","neutralSite":False}])
