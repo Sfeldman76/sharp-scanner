@@ -49,7 +49,7 @@ V55_MINER_MATCHUP_INPUTS=frozenset(
 V55_MINER_ADDITIONAL_PRIORS=frozenset((
     'CFBD_Portal_In_4StarPlus','CFBD_Portal_Out_4StarPlus',
     'CFBD_Portal_Net_Rating','CFBD_Portal_Net_Prior_TotalPPA','CFBD_Portal_Net_Prior_Usage',
-    'CFBD_Portal_Net_PriorPPA_Pct','CFBD_Prior_PPA_Return_Pct','CFBD_Prior_Usage_Return_Pct',
+    'CFBD_Portal_Net_PriorPPA_Pct','CFBD_Portal_Net_PriorUsage_Pct','CFBD_Prior_PPA_Return_Pct','CFBD_Prior_Usage_Return_Pct',
     'CFBD_Returning_Pct_PPA','CFBD_Returning_Pct_Pass_PPA',
     'CFBD_Returning_Pct_Rush_PPA','CFBD_Returning_Pct_Receive_PPA',
     'CFBD_QB_Game_PPA_SeasonPrior','CFBD_Opp_QB_Game_PPA_SeasonPrior',
@@ -2244,7 +2244,7 @@ def _v55_snapshot_prior_market(bq_client, targets, seasons, at):
         team_key(Outcome) AS outcome, feat_Game_Start AS quote_start,
         LOWER(TRIM(Bookmaker)) AS book, Snapshot_Timestamp AS observed,
         IF(LOWER(TRIM(Market)) IN ('spread','spreads'), 'spreads', 'h2h') AS market,
-        First_Line_Value AS opener, Odds_Price AS odds
+        First_Line_Value AS opener, SAFE_CAST(Value AS FLOAT64) AS current_line, Odds_Price AS odds
       FROM `sharplogger.sharp_data.scores_with_features`
       WHERE UPPER(TRIM(Sport)) = 'NCAAF'
         AND feat_Game_Start >= TIMESTAMP_TRUNC(@earliest, HOUR) AND feat_Game_Start < @as_of
@@ -2268,20 +2268,27 @@ def _v55_snapshot_prior_market(bq_client, targets, seasons, at):
       FROM snapshots AS s JOIN identity AS i USING (home, away, quote_start)
       WHERE i.game_id IN UNNEST(@ids) AND s.observed < i.kickoff
     ),
+    expanded AS (
+      SELECT e.* REPLACE (kind AS market) FROM eligible e
+      CROSS JOIN UNNEST(IF(e.market = 'spreads', ['spreads', 'latest_spread'], ['h2h'])) AS kind
+    ),
     pairs AS (
       SELECT DISTINCT h.season, h.game_id, h.kickoff, h.home_team, h.away_team, h.market,
         GREATEST(h.observed, a.observed) AS pair_at,
         ABS(TIMESTAMP_DIFF(h.observed, a.observed, MICROSECOND)) AS pair_gap,
         IF(h.market = 'spreads', h.opener, NULL) AS home_opener,
+        IF(h.market = 'latest_spread', h.current_line, NULL) AS home_latest_spread,
         IF(h.market = 'h2h', h.odds, NULL) AS home_odds,
         IF(h.market = 'h2h', a.odds, NULL) AS away_odds
-      FROM eligible AS h
-      JOIN eligible AS a USING (season, game_id, market, book, home, away, quote_start)
+      FROM expanded AS h
+      JOIN expanded AS a USING (season, game_id, market, book, home, away, quote_start)
       WHERE h.outcome = h.home AND a.outcome = a.away
         AND ABS(TIMESTAMP_DIFF(h.observed, a.observed, MICROSECOND)) <= 120000000
         AND (
           (h.market = 'spreads' AND h.opener BETWEEN -100 AND 100
             AND ABS(h.opener + a.opener) < 0.000001)
+          OR (h.market = 'latest_spread' AND h.current_line BETWEEN -100 AND 100
+            AND ABS(h.current_line + a.current_line) < 0.000001)
           OR (h.market = 'h2h' AND ABS(h.odds) >= 100 AND ABS(a.odds) >= 100
             AND NOT IS_INF(h.odds) AND NOT IS_INF(a.odds))
         )
@@ -2293,7 +2300,7 @@ def _v55_snapshot_prior_market(bq_client, targets, seasons, at):
     QUALIFY DENSE_RANK() OVER (
       PARTITION BY season, game_id, market
       ORDER BY IF(market = 'spreads', pair_at, NULL) ASC,
-               IF(market = 'h2h', pair_at, NULL) DESC, pair_gap ASC
+               IF(market IN ('h2h','latest_spread'), pair_at, NULL) DESC, pair_gap ASC
     ) = 1
     """
     by_side=defaultdict(lambda:defaultdict(set))
@@ -2311,6 +2318,9 @@ def _v55_snapshot_prior_market(bq_client, targets, seasons, at):
             if low is not None and high is not None and low<=opener<=high:
                 bounds_by_side[season,gid,home].add((low,high))
                 bounds_by_side[season,gid,away].add((-high,-low))
+        elif row['market']=='latest_spread' and (line:=num(row['home_latest_spread'])) is not None:
+            by_side[season,gid,home]['latest_spread'].add(line)
+            by_side[season,gid,away]['latest_spread'].add(-line)
         elif row['market']=='h2h':
             hp,ap=profit(row['home_odds']),profit(row['away_odds'])
             if hp is not None and ap is not None:
@@ -2325,7 +2335,7 @@ def _v55_snapshot_prior_market(bq_client, targets, seasons, at):
     fields={key:{name:next(iter(values)) for name,values in results.items() if len(values)==1}
             for key,results in by_side.items()}
     for key,bounds in bounds_by_side.items():
-        if len(by_side[key]['opener'])>1 and len(bounds)==1:
+        if len(bounds)==1:
             fields[key]['ats_opener_bounds']=next(iter(bounds))
     return fields,{'status':'READ' if fields else 'NO_VERIFIED_SNAPSHOT_PAIRS','source':source,
         'sides_with_conflicting_openers_and_ats_bounds':sum(
@@ -2333,6 +2343,7 @@ def _v55_snapshot_prior_market(bq_client, targets, seasons, at):
         'target_games':len(targets),
         'games_with_paired_openers':len({key[:2] for key,values in fields.items() if 'opener' in values}),
         'games_with_paired_moneylines':len({key[:2] for key,values in fields.items() if 'dog' in values}),
+        'games_with_paired_latest_spreads':len({key[:2] for key,values in fields.items() if 'latest_spread' in values}),
         'conflicting_side_fields':sum(len(values)>1 for side in by_side.values() for values in side.values())}
 
 
@@ -2445,6 +2456,9 @@ def _v55_miner_prior_market_context(bq_client, fixtures, seasons, at, teams, hel
                 priced={line for _,line,_,_ in candidates if line is not None}
                 observed_roles={dog for _,_,_,dog in candidates if dog in (0,1)}
                 snapshot=snapshot_fields.get((season,game_id,team),{})
+                if index==0 and not ambiguous_pair and num(snapshot.get('latest_spread')) is not None:
+                    state[prefix+'Prev_Spread_Value']=snapshot['latest_spread']
+                    status['latest_prior_sides_with_paired_spread']+=1
                 snapshot_dog=snapshot.get('dog')
                 snapshot_favorite=snapshot.get('favorite')
                 if (index==0 and not ambiguous_pair and snapshot_dog in (0,1) and
@@ -2483,8 +2497,11 @@ def _v55_miner_prior_market_context(bq_client, fixtures, seasons, at, teams, hel
                     used_bounds=False
                     # Preserve the exact-opener hold. The boolean cover test
                     # can only use these lines when the answer is invariant.
-                    if cover is None and not priced and not ambiguous_pair:
+                    if cover is None and not ambiguous_pair:
                         bounds=snapshot.get('ats_opener_bounds')
+                        if priced:
+                            observed=list(priced)+ (list(bounds) if bounds else [])
+                            bounds=(min(observed),max(observed))
                         if bounds:
                             low,high=bounds
                             if margin+low>0 or margin+high<=0:
@@ -3095,7 +3112,7 @@ def _v55_miner_fill_matchup_fields(row,team,opponent):
                 row[dst]=value
                 recovered.append(dst)
     for field,component in V55_MINER_MATCHUP_COMPONENTS.items():
-        if field in row:
+        if num(row.get(field)) is not None:
             continue
         home,away=num(team.get(component)),num(opponent.get(component))
         mirrored='CFBD_Opp_'+component.removeprefix('CFBD_')
@@ -3602,7 +3619,7 @@ def _v55_miner_bigal_inputs(row):
     # CF3 needs the recorded prior spread used for the expert rule.
     # A prior win already proves that there was no upset loss.
     opp_margin=num(row.get('Opp_Pregame_Prev_SU_Margin'))
-    opp_line=num(row.get('Opp_Prev_Open_Spread'))
+    opp_line=num(row.get('Opp_Prev_Spread_Value'))
     if regular==0 or (opp_margin is not None and opp_margin>=0) or (opp_line is not None and opp_line>-19):
         result['BigAl_CF3_Fade19PlusFavoriteUpsetLoss']=0
     elif regular==1 and opp_margin is not None and opp_line is not None:
@@ -3642,7 +3659,13 @@ def _v55_miner_missing_input_reason(atom,row,pathi_ready,bigal_ready):
         return 'PRIOR_MARKET_OR_CURRENT_SITE_AND_OPENER_CONTEXT_INCOMPLETE'
     if atom=='VS_FCS':
         return 'VERIFIED_OPPONENT_CLASSIFICATION_UNAVAILABLE'
-    if 'IMPLIED_' in atom or 'TOTAL' in atom:
+    if atom.startswith(('CFBD_ELO_','CFBD_PRIORYEAR_')):
+        return 'CFBD_RATING_PRIOR_OR_VERIFIED_MATCHUP_DELTA_UNAVAILABLE'
+    if atom.startswith('CFBD_PORTAL_'):
+        return 'CFBD_TRANSFER_PORTAL_PRIOR_INPUT_UNAVAILABLE'
+    if atom.startswith(('IMPLIED_','SPREAD_TOTAL_RATIO_','BIG_FAVORITE_LOW_','BIG_DOG_LOW_IMPLIED_SCORE')):
+        return 'VERIFIED_PAIRED_OPENING_SPREAD_AND_TOTAL_UNAVAILABLE'
+    if 'TOTAL' in atom:
         return 'VERIFIED_MARKET_LINE_INPUT_UNAVAILABLE'
     return 'FROZEN_PROVIDER_INPUT_UNAVAILABLE'
 
@@ -4044,16 +4067,17 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                 row['Current_'+suffix]=current['line']
                 opener=openers.get((gid,companion_market,current['book'],current['line'],
                                     current['odds'],clock(current['quote_observed_at_utc']),kickoff))
-                if opener is None and companion_market=='spreads' and current['book']==base['book']:
+                if opener is None and current['book']==base['book']:
                     reference=(recorded_first_opening_references.get((gid,kickoff),{})
-                               .get(base['book'],{}).get('spreads'))
+                               .get(base['book'],{}).get(companion_market))
                     if reference and reference[0]<=clock(current['quote_observed_at_utc']):
                         stamp,opener=reference
-                        recorded_same_book_spread={
-                            'book':base['book'],'source':'sharplogger.sharp_data.moves_with_features_merged',
-                            'spread_observed_at_utc':stamp.isoformat(),'opening_spread':opener,
-                        }
-                        recorded_same_book_spread_games.add((gid,mkt))
+                        if companion_market=='spreads':
+                            recorded_same_book_spread={
+                                'book':base['book'],'source':'sharplogger.sharp_data.moves_with_features_merged',
+                                'spread_observed_at_utc':stamp.isoformat(),'opening_spread':opener,
+                            }
+                            recorded_same_book_spread_games.add((gid,mkt))
                 if opener is not None:
                     row['Opening_'+suffix]=opener
             # Role transitions can use another verified sportsbook opener
@@ -4066,6 +4090,9 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                     for name in market_atoms):
                 alternatives=[(stamp,book,line) for stamp,book,kick,line in opening_spreads.get(gid,())
                               if book!=base['book'] and kick==kickoff]
+                if not alternatives:
+                    alternatives=[(stamp,book,line) for book,markets in recorded_opening_references.get((gid,kickoff),{}).items()
+                                  if 'spreads' in markets for stamp,line in [markets['spreads']]]
                 if alternatives:
                     _,alternate_book,line=max(alternatives)
                     role_row={'Opening_Spread':line}
@@ -4256,6 +4283,15 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                     references=recorded_opening_references.get((gid,kickoff),{})
                     recorded_candidates=[]
                     for book,markets in references.items():
+                        markets=dict(markets)
+                        if book==base['book']:
+                            for companion,field in (('spreads','Opening_Spread'),('totals','Opening_Total')):
+                                value=num(row.get(field))
+                                q=books.get((gid,companion,book),{}).get('HOME' if companion=='spreads' else 'OVER')
+                                if companion not in markets and value is not None and q:
+                                    stamp=clock(q.get('quote_observed_at_utc'))
+                                    if stamp and stamp<kickoff and stamp<=at:
+                                        markets[companion]=(stamp,value)
                         if not {'spreads','totals'}<=markets.keys():
                             continue
                         spread_at,spread=markets['spreads']
