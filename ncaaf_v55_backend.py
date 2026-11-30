@@ -3697,6 +3697,19 @@ def _v55_miner_provably_false_role_atoms(row,opening,requested):
     return false_atoms & requested
 
 
+def _v55_miner_verified_neutral_road_false(row, requested):
+    """A verified neutral venue cannot satisfy a *true road* Pathi atom.
+
+    This is a logical disqualifier for the frozen ROAD_SIDE requirement,
+    not a claim that unavailable Pathi inputs or opener-based conditions
+    are known. Unknown site classifications must remain MISSING.
+    """
+    if num(row.get('Neutral_Site')) != 1:
+        return {}
+    return {name: False for name in requested
+            if name.startswith('EXPERT_PATHI_') and name.endswith('_ROAD_SIDE')}
+
+
 def _v55_miner_alternate_opening_totals(books,openers):
     """Index mutually verified same-book opening totals for standalone bands."""
     totals=defaultdict(list)
@@ -3923,6 +3936,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
     recorded_same_book_spread_games=set()
     resolved_role_false=Counter()
     resolved_pathi_false=Counter()
+    resolved_neutral_road_false=Counter()
     pathi_catalog=_v55_miner_pathi_catalog(evaluate_atoms)
     recorded_cross_market_held=0
     alternate_role_spread_games=set()
@@ -4132,6 +4146,16 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                         resolved_pathi_false[name]+=1
             if atoms.get('EXPERT_BIGAL_ANY') is False and len(bigal_fields)<3:
                 atoms.pop('EXPERT_BIGAL_ANY')
+            # The pinned provider does not emit absent road-only Pathi atoms
+            # when the schedule explicitly identifies a neutral venue. In
+            # that verified case the road-site condition is impossible, even
+            # if the independent Pathi calculation or market opener is missing.
+            # Do not fill anything when the true road/neutral status is unknown.
+            neutral_road_false=_v55_miner_verified_neutral_road_false(
+                row,market_atoms-atoms.keys())
+            if neutral_road_false:
+                atoms.update(neutral_road_false)
+                resolved_neutral_road_false.update(neutral_road_false.keys())
             if role_row:
                 role_atoms=V55_MINER_OPENING_ROLE_ATOMS | {
                     name for name in market_atoms if name.startswith(('ROLE_FLIP_','OPP_BOUNCEBACK_','BOUNCEBACK_'))}
@@ -4392,6 +4416,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
     audit['recorded_same_book_spread_opening_game_markets']=len(recorded_same_book_spread_games)
     audit['role_atoms_resolved_false_by_observed_disqualifier']=dict(resolved_role_false)
     audit['pathi_atoms_resolved_false_by_component_bound']=dict(resolved_pathi_false)
+    audit['pathi_road_atoms_resolved_false_by_verified_neutral_site']=dict(resolved_neutral_road_false)
     audit['alternate_cross_market_opening_game_markets']=len(alternate_cross_market_games)
     audit['recorded_cross_market_opening_game_markets']=len(recorded_cross_market_games)
     audit['cross_market_game_markets_without_recorded_reference']=recorded_cross_market_held
