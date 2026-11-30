@@ -780,6 +780,49 @@ def _v55_live_audit_self_test():
 
 
 
+# NCAAF V5.5: current-season CFBD freshness gate shared by audit, weekly and
+# forward-facing Heavy Research. It NEVER refits models or promotes any rules.
+def _v55_ensure_current_cfbd(*, sport, market, log_func, bucket):
+    if str(sport).strip().upper() != "NCAAF":
+        return None
+    route = str(market).strip().lower()
+    protected = {
+        "ncaaf_cfbd_refresh", "ncaaf_v55_live_audit", "ncaaf_production_weekly",
+        "ncaaf_research_heavy", "ncaaf_research_v2",
+        "ncaaf_full_history_v3", "ncaaf_roi_research",
+        "ncaaf_research", "research", "heavy_research",
+    }
+    if route not in protected:
+        return None
+    if os.getenv("NCAAF_CFBD_AUTO_REFRESH", "1").strip().lower() in ("0", "false", "no", "off"):
+        log_func("[NCAAF-CFBD-FRESHNESS] status=DISABLED_BY_OPERATOR")
+        return {"status": "DISABLED_BY_OPERATOR"}
+    # Import at runtime: non-NCAAF jobs must never depend on this loader.
+    # The Cloud Run image must bundle the SAME audited loader as train_job.py.
+    try:
+        import ncaaf_cfbd_warehouse_loader_v2 as loader
+    except ImportError as exc:
+        raise RuntimeError("NCAAF_CFBD_REFRESH_LOADER_NOT_IN_DEPLOYED_IMAGE") from exc
+    from google.cloud import bigquery, storage
+    season = int(os.getenv("NCAAF_CFBD_REFRESH_SEASON", str(datetime.now(timezone.utc).year)))
+    max_age = float(os.getenv("NCAAF_CFBD_MAX_AGE_HOURS", "0.5"))
+    if not 0 < max_age <= 168:
+        raise ValueError("NCAAF_CFBD_INVALID_MAX_AGE_HOURS")
+    project = os.getenv("GCP_PROJECT", "sharplogger")
+    dataset = os.getenv("NCAAF_V55_SOURCE_DATASET", "sharp_data")
+    bq = bigquery.Client(project=project)
+    gcs = storage.Client(project=project)
+    result = loader.ensure_current_season_refresh(
+        season=season, project=project, dataset=dataset, bq_client=bq,
+        storage_client=gcs, bucket=bucket, max_age_hours=max_age,
+        force=os.getenv("NCAAF_CFBD_FORCE_REFRESH", "0").strip().lower() in ("1", "true", "yes", "on"),
+    )
+    log_func("[NCAAF-CFBD-FRESHNESS] " + json.dumps(result, sort_keys=True, default=str))
+    if result.get("status") not in ("PASS_ALREADY_FRESH", "PASS_REFRESHED"):
+        raise RuntimeError("NCAAF_CFBD_REFRESH_NOT_VERIFIED:" + str(result.get("status")))
+    return result
+
+
 def main():
     import json  # initialize function-local binding before any route uses it
     run_id = os.environ.get("TRAIN_RUN_ID") or str(uuid.uuid4())[:8]
@@ -808,7 +851,17 @@ def main():
     if HEADLESS:
         install_streamlit_shim(log_func)
 
-    # Dedicated read-only V5.5 model-to-live-market audit, executed by the
+    # On every backend-driven NCAAF job, check CFBD; refresh at a 30-minute age. Applies to
+    # NCAAF live audit, Weekly Update and Heavy Research; no historical refit.
+    _v55_ensure_current_cfbd(sport=sport, market=market, log_func=log_func, bucket=bucket)
+
+    # Optional maintenance route; normal backend-driven cycles already check CFBD.
+    # No seven-brain audit, training, market scoring or bet publication.
+    if str(sport).upper().strip() == "NCAAF" and str(market).lower().strip() == "ncaaf_cfbd_refresh":
+        log_func("[NCAAF-CFBD-REFRESH-ROUTE] status=COMPLETE no_model_refit=TRUE bet_authority=0")
+        return
+
+    # Dedicated V5.5 model-to-live-market audit, executed by the
     # existing Cloud Run Job image. No Heavy Research, training or bet publication.
     if str(sport).upper().strip() == "NCAAF" and str(market).lower().strip() == "ncaaf_v55_live_audit":
         import json as _json

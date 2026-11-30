@@ -2545,6 +2545,110 @@ def _self_test() -> None:
     print("[CFBD-SELF-TEST] status=PASS leakage_shift1=TRUE completed_game_windows=TRUE schedule_base=TRUE pregame_elo=TRUE raw_history_orientation=TRUE personnel_sidecar=TRUE pbp_context=TRUE prior_ratings_contract=TRUE")
 
 
+# ---------------------------------------------------------------------------
+# Auto-freshness guard for the existing NCAAF training/job routes.
+# ---------------------------------------------------------------------------
+
+def _cfbd_archive_last_games_pull(client, project: str, dataset: str, season: int):
+    """Latest successful source retrieval, not table modification time."""
+    from google.cloud import bigquery
+    sql = (f"SELECT MAX(SAFE_CAST(Retrieved_At AS TIMESTAMP)) AS latest "
+           f"FROM `{project}.{dataset}.{API_ARCHIVE_TABLE}` "
+           "WHERE Endpoint='/games' AND Season=@season")
+    cfg = bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ScalarQueryParameter('season','INT64',int(season))])
+    return next(iter(client.query(sql,job_config=cfg).result())).latest
+
+
+def _cfbd_verify_current_season(client, project: str, dataset: str, table: str, season: int):
+    """Ensure the published season has nonduplicated, two-sided fixture keys."""
+    from google.cloud import bigquery
+    sql=(f"SELECT COUNT(*) AS n, COUNT(DISTINCT CAST(Game_ID AS STRING)) AS games, "
+         "COUNT(DISTINCT CONCAT(CAST(Game_ID AS STRING),'|',CAST(Team_Key AS STRING))) AS sides "
+         f"FROM `{project}.{dataset}.{table}` WHERE Season=@season")
+    cfg=bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ScalarQueryParameter('season','INT64',int(season))])
+    r=next(iter(client.query(sql,job_config=cfg).result()))
+    if not r.games or r.n!=2*r.games or r.sides!=r.n:
+        raise RuntimeError(f"CFBD_CURRENT_SEASON_TWO_SIDE_VERIFICATION_FAILED rows={r.n} games={r.games} sides={r.sides}")
+    return {'games':int(r.games),'team_rows':int(r.n)}
+
+
+def ensure_current_season_refresh(*, season: int, project: str, dataset: str,
+                                  bq_client, storage_client, bucket: str,
+                                  max_age_hours: float = 0.5, force: bool = False,
+                                  table: str = DEFAULT_TABLE) -> dict[str,Any]:
+    """Refresh ONLY the active season when its recorded /games pull is stale.
+
+    Uses an atomic GCS lease to prevent overlapping full-table replacements.
+    Does not create code files, alter frozen rules, or certify bet authority.
+    Does not turn a failed API request into an apparently fresh archive.
+    """
+    from google.api_core.exceptions import PreconditionFailed, NotFound
+    from datetime import timedelta
+    if not 0 < float(max_age_hours) <= 168:
+        raise ValueError('CFBD_MAX_AGE_HOURS_INVALID')
+    now=datetime.now(timezone.utc)
+    latest=_cfbd_archive_last_games_pull(bq_client,project,dataset,season)
+    if latest is not None and latest.tzinfo is None:
+        latest=latest.replace(tzinfo=timezone.utc)
+    age_hours=(now-latest).total_seconds()/3600 if latest is not None else None
+    if not force and age_hours is not None and 0 <= age_hours <= max_age_hours:
+        fixtures=_cfbd_verify_current_season(bq_client,project,dataset,table,season)
+        return {'status':'PASS_ALREADY_FRESH','season':int(season),
+                'latest_games_pull_utc':latest.isoformat(),'age_hours':round(age_hours,3),
+                **fixtures,'api_calls':0}
+    if not os.getenv('CFBD_API_KEY'):
+        raise RuntimeError('CFBD_API_KEY_MISSING_FOR_REQUIRED_REFRESH')
+    lease=storage_client.bucket(bucket).blob('research/ncaaf/v55/cfbd_refresh/active_lease.json')
+    receipt=json.dumps({'started_utc':now.isoformat(),'season':int(season),
+                        'expires_utc':(now+timedelta(minutes=180)).isoformat()},sort_keys=True)
+    try:
+        lease.upload_from_string(receipt,content_type='application/json',if_generation_match=0)
+    except PreconditionFailed:
+        # An abandoned lease is recoverable only through a generation-matched
+        # overwrite; two concurrent refreshes can never own the same generation.
+        lease.reload()
+        previous=json.loads(lease.download_as_text())
+        until=datetime.fromisoformat(str(previous['expires_utc']).replace('Z','+00:00'))
+        if until>now:
+            raise RuntimeError('CFBD_REFRESH_ALREADY_RUNNING__RETRY_AFTER_CURRENT_LEASE')
+        lease.upload_from_string(receipt,content_type='application/json',
+                                 if_generation_match=int(lease.generation))
+    generation=int(lease.generation)
+    try:
+        # Double-check inside the lease: the last job may have just finished.
+        latest=_cfbd_archive_last_games_pull(bq_client,project,dataset,season)
+        if latest is not None and latest.tzinfo is None:
+            latest=latest.replace(tzinfo=timezone.utc)
+        age=(datetime.now(timezone.utc)-latest).total_seconds()/3600 if latest is not None else None
+        if not force and age is not None and 0 <= age <= max_age_hours:
+            fixtures=_cfbd_verify_current_season(bq_client,project,dataset,table,season)
+            return {'status':'PASS_ALREADY_FRESH','season':int(season),
+                    'latest_games_pull_utc':latest.isoformat(),'age_hours':round(age,3),
+                    **fixtures,'api_calls':0}
+        ck=warehouse_preflight(bq_client,project,dataset,table,
+                               require_features=True,require_travel=True,
+                               require_archive_clear=True)
+        if ck['status']!='PASS':
+            raise RuntimeError('CFBD_AUTO_REFRESH_PREFLIGHT_FAILED')
+        result=run([int(season)],project,dataset,table,history_seasons=[],
+                   skip_archive=False,skip_sidecars=True,skip_travel_update=False)
+        latest=_cfbd_archive_last_games_pull(bq_client,project,dataset,season)
+        if latest is None or latest<now:
+            raise RuntimeError('CFBD_AUTO_REFRESH_NO_NEW_ARCHIVED_GAMES_SOURCE')
+        fixtures=_cfbd_verify_current_season(bq_client,project,dataset,table,season)
+        return {'status':'PASS_REFRESHED','season':int(season),
+                'latest_games_pull_utc':latest.isoformat(),
+                'refreshed_rows':len(result),**fixtures}
+    finally:
+        # Never delete a newer job's lease after an expiry takeover.
+        try:
+            lease.delete(if_generation_match=generation)
+        except (PreconditionFailed,NotFound):
+            pass
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--seasons", default="2022-2026", help="Rich CFBD feature seasons, e.g. 2022-2026; empty string disables")
