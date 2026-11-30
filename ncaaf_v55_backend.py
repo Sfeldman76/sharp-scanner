@@ -2916,6 +2916,14 @@ def _v55_miner_rivalry_fields(meetings,fixture,canonical_id,kickoff,at):
 
 
 def _v55_miner_travel_inputs(bq_client, fixtures, features, seasons, at, provider):
+    """Join archived CFBD game travel to the verified forward CFBD fixture.
+
+    The lookup identity is the CFBD game ID (not the sportsbook board ID),
+    integer season, ordered school identities and the original CFBD date.
+    No fuzzy matching, substitution of venue, or historical backfilling.
+
+    Detailed rejection counts distinguish a missing source from a join defect.
+    """
     from google.cloud import bigquery
 
     table=provider.get('NCAAF_TRAVEL_REFERENCE_TABLE','sharplogger.sharp_data.ncaaf_game_travel_reference')
@@ -2943,9 +2951,17 @@ def _v55_miner_travel_inputs(bq_client, fixtures, features, seasons, at, provide
     by_pair=defaultdict(list)
     eastern=ZoneInfo('America/New_York')
     counts=Counter()
+    rejected_examples=[]
+
+    def season_key(value):
+        """Normalize BQ INT64/NUMERIC to one unambiguous integer season."""
+        n=num(value)
+        return int(n) if n is not None and n==int(n) else None
+
     for row in rows:
         counts['reference_rows']+=1
         game_id=_v55_live_id(row['Game_ID'])
+        season=season_key(row['Season'])
         day=s(row['Game_Date'])[:10]
         home={_v55_cfbd_school_key(v) for v in (
             row['Home_School'],row['Home_Team_Norm'],*s(row['Home_Alias_Tokens']).split('|'))}-{''}
@@ -2953,35 +2969,63 @@ def _v55_miner_travel_inputs(bq_client, fixtures, features, seasons, at, provide
             row['Away_School'],row['Away_Team_Norm'],*s(row['Away_Alias_Tokens']).split('|'))}-{''}
         values=tuple(num(row[name]) for name in fields.values())
         entry=(game_id,day,home,away,values)
-        if game_id:
-            by_id[row['Season'],game_id].append(entry)
+        if game_id and season is not None:
+            by_id[season,game_id].append(entry)
         for h in home:
             for a in away-{h}:
-                by_pair[row['Season'],day,h,a].append(entry)
+                by_pair[season,day,h,a].append(entry)
+    counts['reference_distinct_ids']=len(by_id)
+
     result={}
     for gid,fixture in fixtures.items():
         _,home,away,kickoff,_,_=_v55_board_fixture_identity(fixture)
         if not kickoff or kickoff<=at or not home or not away:
+            counts['board_identity_or_kickoff_unavailable']+=1
             continue
-        season=num(fixture.get('Season'))
+        season=season_key(fixture.get('Season'))
         cfbd=features.get(gid,{})
         game_id=_v55_live_id(cfbd.get('cfbd_game_id') or fixture.get('CFBD_Game_ID'))
-        starts=(kickoff,clock(cfbd.get('cfbd_game_date_utc')))
+        original=clock(cfbd.get('cfbd_game_date_utc'))
+        starts=(kickoff,original)
         days={day.isoformat() for t in starts if t for day in (t.date(),t.astimezone(eastern).date())}
-        exact=by_id.get((season,game_id),())
-        choices=exact or [r for day in days for r in by_pair.get((season,day,home,away),())]
-        valid={(g,values) for g,day,h,a,values in choices if day in days and home in h and away in a}
+        exact=by_id.get((season,game_id),()) if game_id and season is not None else ()
+        # Board IDs are not interchangeable with CFBD IDs. A fallback must
+        # still be unique on ordered schools and a verified game date.
+        choices=exact if exact else [r for day in days for r in by_pair.get((season,day,home,away),())]
+        matching_team=[r for r in choices if home in r[2] and away in r[3]]
+        valid={(g,values) for g,day,h,a,values in matching_team if day in days}
         if len(valid)!=1:
+            if not game_id:
+                why='NO_VERIFIED_CFBD_GAME_ID'
+            elif not exact and not choices:
+                why='NO_TRAVEL_ROW_FOR_CFBD_ID_OR_ORDERED_PAIR'
+            elif not matching_team:
+                why='ORDERED_TEAM_IDENTITY_MISMATCH'
+            elif not valid:
+                why='TRAVEL_GAME_DATE_MISMATCH'
+            else:
+                why='AMBIGUOUS_DUPLICATE_TRAVEL_VALUES'
+            counts[why]+=1
             counts['ambiguous_or_unmatched']+=1
+            if len(rejected_examples)<12:
+                rejected_examples.append({
+                    'board_game_id':str(gid),'cfbd_game_id':game_id,
+                    'season':season,'board_home':home,'board_away':away,
+                    'candidate_rows':len(choices),'exact_id_rows':len(exact),
+                    'candidate_days':sorted({r[1] for r in choices})[:6],
+                    'expected_days':sorted(days),'reason':why,
+                })
             continue
         _,values=next(iter(valid))
         matched={k:v for k,v in zip(fields,values) if v is not None}
         if matched.get('Travel_Destination_Resolved')!=1:
+            counts['matched_but_unresolved_destination']+=1
             matched={k:v for k,v in matched.items() if k in ('Neutral_Site','Travel_Destination_Resolved')}
         result[gid]=matched
         counts['games_matched_by_id' if exact else 'games_matched_by_pair']+=1
     return result,{'status':'READ' if result else 'NO_VERIFIED_TRAVEL_REFERENCE_MATCHES',
                    'source':table,'games_by_field':dict(Counter(k for r in result.values() for k in r)),
+                   'rejection_examples':rejected_examples,
                    **dict(counts)}
 
 
