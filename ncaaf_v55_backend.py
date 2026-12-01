@@ -2313,12 +2313,12 @@ def _v55_snapshot_prior_market(bq_client, targets, seasons, at):
     ),
     invariant_sides AS (
       SELECT season, game_id, kickoff, home_team, away_team, book, quote_start, home, away, outcome,
-        MIN(observed) AS first_seen, ANY_VALUE(opener) AS opener
-      FROM eligible
+        MIN(e.observed) AS first_seen, ANY_VALUE(e.opener) AS opener
+      FROM eligible AS e
       WHERE market = 'spreads' AND outcome IN (home, away)
         AND opener BETWEEN -100 AND 100
       GROUP BY season, game_id, kickoff, home_team, away_team, book, quote_start, home, away, outcome
-      HAVING COUNT(DISTINCT opener) = 1
+      HAVING COUNT(DISTINCT e.opener) = 1
     ),
     invariant_pairs AS (
       SELECT h.season, h.game_id, h.kickoff, h.home_team, h.away_team, 'spreads' AS market,
