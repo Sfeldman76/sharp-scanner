@@ -3993,7 +3993,7 @@ def warehouse_historical_inputs(*,client=None,project='sharplogger',dataset='sha
               'ncaaf_v55_original_signal_quote_ledger_v1',
               'ncaaf_v55_bet_event_ledger_v1',
               'ncaaf_v55_canonical_bet_events_v1')
-    candidates=sorted((t for t in schema if ('ncaaf' in t.lower() or t in ('moves_with_features_merged','bigal_game_context'))),
+    candidates=sorted((t for t in schema if ('ncaaf' in t.lower() or t == 'moves_with_features_merged')),
                       key=lambda t:(0 if t in expected else 1,t))
     gaps={t:sorted(essential-schema[t]) for t in candidates}
     diagnostics={'status':'HOLD_WAREHOUSE_ORIGINAL_PREGAME_EVENT_LEDGER_NOT_FOUND',
