@@ -38,6 +38,7 @@ V55_MINER_MATCHUP_COMPONENTS={
     'CFBD_Matchup_Elo_Adv':'CFBD_Elo_Prior',
     'CFBD_Matchup_PriorYear_SP_Adv':'CFBD_PriorYear_SP_Rating',
     'CFBD_Matchup_PriorYear_FPI_Adv':'CFBD_PriorYear_FPI',
+    'CFBD_Matchup_PriorYear_CORE_Adv':'CFBD_PriorYear_CORE_Overall',
     'CFBD_Matchup_Net_PPA_Adv':'CFBD_Season_Net_PPA_Prior',
     'CFBD_Matchup_Net_Success_Adv':'CFBD_Season_Net_Success_Prior',
     'CFBD_Matchup_EarlyDown_PPA_Adv':'CFBD_Season_CFBD_Game_Off_EarlyDown_PPA_Prior',
@@ -1888,7 +1889,7 @@ V55_LIBRARY_MINER_PRODUCER = 'V55_FROZEN_LIBRARY_MARKET_SHADOW'
 
 
 def _v55_recorded_opener_pairs(captures, recorded_lines, *, earliest=False):
-    """Pair genuine, invariant recorded opening lines, with bounded side skew."""
+    """Pair invariant explicit openers; earliest reference is available after both sides appear."""
     grouped=defaultdict(lambda:defaultdict(list))
     for (fixture,mkt,book,kick,stamp),sides in captures.items():
         if not stamp or not kick or stamp>=kick:
@@ -1907,14 +1908,21 @@ def _v55_recorded_opener_pairs(captures, recorded_lines, *, earliest=False):
         a,b=left[0][1],right[0][1]
         if (mkt=='spreads' and (abs(a)>100 or abs(a+b)>1e-6)) or (mkt!='spreads' and (a<=0 or abs(a-b)>1e-6)):
             continue
+        if earliest:
+            # Explicit invariant opening values may be repeated asynchronously.
+            # Both sides must have been observed; their maximum first timestamp
+            # is the earliest defensible availability time. Never use this as
+            # an executable current quote or as evidence before that time.
+            pairs[key]=(max(left[0][0],right[0][0]),a)
+            continue
         stamps=[x[0] for x in right]
         for stamp,_ in left:
             lo=bisect_left(stamps,stamp-timedelta(minutes=15))
             hi=bisect_right(stamps,stamp+timedelta(minutes=15))
             if lo>=hi:
                 continue
-            paired=max(stamp,stamps[lo if earliest else hi-1])
-            if key not in pairs or (paired<pairs[key][0] if earliest else paired>pairs[key][0]):
+            paired=max(stamp,stamps[hi-1])
+            if key not in pairs or paired>pairs[key][0]:
                 pairs[key]=(paired,a)
     return pairs
 
@@ -2034,8 +2042,7 @@ def v55_observed_openers(bq_client, board, quotes, *, now, horizon_days, trace_l
             for (fixture,mkt,book,kick),quote in pairs.items():
                 for gid in fixture_ids[fixture]:
                     reference.setdefault((gid,kick),{}).setdefault(book,{})[mkt]=quote
-            if not earliest:
-                audit['recorded_reference_pairs_by_market']=dict(Counter(key[1] for key in pairs))
+            audit['recorded_first_reference_pairs_by_market' if earliest else 'recorded_reference_pairs_by_market']=dict(Counter(key[1] for key in pairs))
     if trace_limit and len(matched)<len(wanted):
         try:
             sample=[(k,v) for k,v in sorted(wanted.items(),key=lambda item: item[1][0])
@@ -2349,56 +2356,11 @@ def _v55_snapshot_prior_market(bq_client, targets, seasons, at):
 
 def _v55_miner_prior_market_context(bq_client, fixtures, seasons, at, teams, held_teams):
     """Attach recorded openers to consecutive prior CFBD finals for live screening."""
-    from google.cloud import bigquery
     if not seasons or not fixtures or not teams:
         return {}, {'status':'NO_CFBD_PRIOR_GAME_HISTORY'}
-    eastern=ZoneInfo('America/New_York')
-    config=bigquery.QueryJobConfig(query_parameters=[
-        bigquery.ArrayQueryParameter('seasons','INT64',sorted(seasons)),
-        bigquery.ScalarQueryParameter('latest_date','DATE',at.date()),
-    ])
-    table='sharplogger.sharp_data.ncaaf_historical_game_side_context'
-    schema={column.name for column in bq_client.get_table(table).schema}
-    ml_dog='SAFE_CAST(Is_ML_Dog AS FLOAT64)' if 'Is_ML_Dog' in schema else 'CAST(NULL AS FLOAT64)'
-    sql=f"""SELECT Season, Game_Key, Source_Game_ID, Game_Date, Team_Norm,
-                  Canonical_Team_Norm, Is_Home, Opponent_Norm, Opponent_Canonical_Team_Norm,
-                  Opening_Spread, Team_Score, Opponent_Score, {ml_dog} AS Observed_ML_Dog
-           FROM `{table}`
-           WHERE Season IN UNNEST(@seasons) AND Game_Date <= @latest_date
-             AND Game_Key IS NOT NULL AND Team_Score IS NOT NULL
-             AND Opponent_Score IS NOT NULL"""
-    by_id=defaultdict(set)
-    by_pair=defaultdict(set)
     status=Counter()
-    for row in bq_client.query(sql,job_config=config).result():
-        status['historical_rows_read']+=1
-        season=row['Season']
-        date=row['Game_Date']
-        points=num(row['Team_Score'])
-        conceded=num(row['Opponent_Score'])
-        if points is None or conceded is None or min(points,conceded)<0:
-            continue
-        raw_line=num(row['Opening_Spread'])
-        line=raw_line if raw_line is not None and abs(raw_line)<=100 else None
-        side=(str(row['Game_Key']),line,num(row['Is_Home']),num(row['Observed_ML_Dog']))
-        score_date=(season,date,points,conceded)
-        ids={_v55_live_id(row[key]) for key in ('Source_Game_ID','Game_Key')}-{''}
-        if points!=conceded:
-            for game_id in ids:
-                by_id[(*score_date,game_id)].add(side)
-        home_keys={_v55_cfbd_school_key(row[k]) for k in ('Team_Norm','Canonical_Team_Norm')}-{''}
-        opp_keys={_v55_cfbd_school_key(row[k]) for k in ('Opponent_Norm','Opponent_Canonical_Team_Norm')}-{''}
-        for team in home_keys:
-            for opponent in opp_keys-{team}:
-                by_pair[(*score_date,team,opponent)].add(side)
-
-    # CFBD supplies game order and the opponent on the completed fixture.
-    # Sportsbook rows only supply the recorded line for that exact game side.
-    game_teams=defaultdict(set)
-    for (season,team),games in teams.items():
-        for _,game_id,_,_ in games:
-            game_teams[season,game_id].add(team)
-
+    # CFBD completed game history defines the sequence and score. Only verified
+    # prekick sportsbook snapshots supply market information; no legacy feed.
     # Use the same sequence for the scan and the evaluator. Include the
     # eleventh game only to detect ambiguous ordering at the ten-game boundary.
     prior_by_team={}
@@ -2444,17 +2406,9 @@ def _v55_miner_prior_market_context(bq_client, fixtures, seasons, at, teams, hel
             for index,(played,game_id,points,conceded) in enumerate(prior[:10]):
                 if index+1<len(prior) and played==prior[index+1][0]:
                     break
-                id_matches=set()
-                pair_matches=set()
-                for day in {played.date(),played.astimezone(eastern).date()}:
-                    score_date=(season,day,points,conceded)
-                    id_matches.update(by_id.get((*score_date,game_id),()))
-                    for opponent in game_teams[season,game_id]-{team}:
-                        pair_matches.update(by_pair.get((*score_date,team,opponent),()))
-                ambiguous_pair=not id_matches and len({key for key,_,_,_ in pair_matches})>1
-                candidates=id_matches or pair_matches
-                priced={line for _,line,_,_ in candidates if line is not None}
-                observed_roles={dog for _,_,_,dog in candidates if dog in (0,1)}
+                ambiguous_pair=False  # snapshot reader already holds ambiguous identities
+                priced=set()
+                observed_roles=set()
                 snapshot=snapshot_fields.get((season,game_id,team),{})
                 if index==0 and not ambiguous_pair and num(snapshot.get('latest_spread')) is not None:
                     state[prefix+'Prev_Spread_Value']=snapshot['latest_spread']
@@ -2470,26 +2424,20 @@ def _v55_miner_prior_market_context(bq_client, fixtures, seasons, at, teams, hel
                     status['prior_sides_with_snapshot_moneyline']+=1
                 dogs.append(next(iter(observed_roles)) if len(observed_roles)==1 and not ambiguous_pair else None)
                 if index==0 and not ambiguous_pair:
-                    roles={role for _,_,role,_ in candidates if role in (0,1)}
+                    roles=set()
                     if not roles and snapshot.get('home') is not None:
                         roles.add(snapshot['home'])
                     if len(roles)==1:
                         prior_home=next(iter(roles))
                 snapshot_opener=snapshot.get('opener')
-                if len(priced)==1 and not ambiguous_pair:
-                    lines.append(next(iter(priced)))
-                    if index<2:
-                        status['prior_games_matched_by_id' if id_matches else 'prior_games_matched_by_pair']+=1
-                elif not priced and not ambiguous_pair and snapshot_opener is not None:
+                if snapshot_opener is not None:
                     lines.append(snapshot_opener)
                     if index<2:
                         status['prior_games_matched_by_snapshot']+=1
                 else:
                     lines.append(None)
                     if index<2:
-                        status['prior_games_with_ambiguous_pair' if ambiguous_pair else
-                               'prior_games_with_conflicting_openers' if priced else
-                               'prior_games_without_verified_opener']+=1
+                        status['prior_games_without_verified_opener']+=1
                 if not prefix and index<2:
                     margin=points-conceded
                     line=lines[-1]
@@ -2561,7 +2509,7 @@ def _v55_miner_prior_market_context(bq_client, fixtures, seasons, at, teams, hel
         if state:
             result[gid]=state
     return result, {'status':'READ' if result else 'NO_VERIFIED_PRIOR_MARKET_ROWS',
-                    'source':'ncaaf_historical_game_side_context',
+                    'source':'CFBD_FINALS_AND_VERIFIED_SCORES_WITH_FEATURES',
                     'snapshot_fallback':snapshot_audit,
                     'chronology':'CONSECUTIVE_CFBD_FINALS_AND_MATCHED_RECORDED_OPEN',
                     **dict(status)}
@@ -4101,10 +4049,12 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                     ('ROLE_FLIP_','OPP_BOUNCEBACK_','BOUNCEBACK_','CURRENT_','FAV_','DOG_'))
                     for name in market_atoms):
                 alternatives=[(stamp,book,line) for stamp,book,kick,line in opening_spreads.get(gid,())
-                              if book!=base['book'] and kick==kickoff]
+                              if book!=base['book'] and kick==kickoff
+                              and stamp<=clock(base['quote_observed_at_utc'])]
                 if not alternatives:
-                    alternatives=[(stamp,book,line) for book,markets in recorded_opening_references.get((gid,kickoff),{}).items()
-                                  if 'spreads' in markets for stamp,line in [markets['spreads']]]
+                    alternatives=[(stamp,book,line) for book,markets in recorded_first_opening_references.get((gid,kickoff),{}).items()
+                                  if 'spreads' in markets for stamp,line in [markets['spreads']]
+                                  if stamp<=clock(base['quote_observed_at_utc'])]
                 if alternatives:
                     _,alternate_book,line=max(alternatives)
                     role_row={'Opening_Spread':line}
@@ -4232,8 +4182,8 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
             spread_band_atoms=(market_atoms & V55_MINER_OPENING_ROLE_ATOMS)-atoms.keys()
             if spread_band_atoms and num(row.get('Opening_Spread')) is None:
                 candidates=[(*values['spreads'],book)
-                            for book,values in recorded_opening_references.get((gid,kickoff),{}).items()
-                            if 'spreads' in values]
+                            for book,values in recorded_first_opening_references.get((gid,kickoff),{}).items()
+                            if 'spreads' in values and values['spreads'][0]<=clock(base['quote_observed_at_utc'])]
                 if candidates:
                     stamp,spread,book=max(candidates,key=lambda item:(item[0],item[2]))
                     spread_results={r['name']:bool(r['mask'][0]) for r in evaluate_atoms(
@@ -4254,11 +4204,12 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
             total_atoms=(market_atoms & V55_MINER_OPENING_TOTAL_ATOMS)-atoms.keys()
             if total_atoms and num(row.get('Opening_Total')) is None:
                 alternatives=[(stamp,book,line) for stamp,book,kick,line in opening_totals.get(gid,())
-                              if book!=base['book'] and kick==kickoff]
+                              if book!=base['book'] and kick==kickoff
+                              and stamp<=clock(base['quote_observed_at_utc'])]
                 if not alternatives:
                     candidates=[(book==base['book'],*values['totals'],book)
-                                for book,values in recorded_opening_references.get((gid,kickoff),{}).items()
-                                if 'totals' in values]
+                                for book,values in recorded_first_opening_references.get((gid,kickoff),{}).items()
+                                if 'totals' in values and values['totals'][0]<=clock(base['quote_observed_at_utc'])]
                     if candidates:
                         _,stamp,line,book=max(candidates)
                         alternatives=[(stamp,book,line)]
