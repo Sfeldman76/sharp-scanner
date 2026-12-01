@@ -3111,6 +3111,11 @@ def _v55_miner_fill_matchup_fields(row,team,opponent):
             if dst not in row and (value:=num(alternate)) is not None:
                 row[dst]=value
                 recovered.append(dst)
+    if num(row.get('CFBD_Matchup_PriorYear_CORE_Adv')) is None:
+        away_core=num(opponent.get('CFBD_Matchup_PriorYear_CORE_Adv'))
+        if away_core is not None:
+            row['CFBD_Matchup_PriorYear_CORE_Adv']=-away_core
+            recovered.append('CFBD_Matchup_PriorYear_CORE_Adv')
     for field,component in V55_MINER_MATCHUP_COMPONENTS.items():
         if num(row.get(field)) is not None:
             continue
@@ -4080,6 +4085,13 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                             recorded_same_book_spread_games.add((gid,mkt))
                 if opener is not None:
                     row['Opening_'+suffix]=opener
+            # Recorded opening structure does not require a current companion quote.
+            # Do not populate Current_* or fabricate line movement from these references.
+            for companion_market,suffix in (('spreads','Spread'),('totals','Total')):
+                ref=recorded_first_opening_references.get((gid,kickoff),{}).get(base['book'],{}).get(companion_market)
+                if (num(row.get('Opening_'+suffix)) is None and ref
+                        and ref[0]<=clock(base['quote_observed_at_utc'])):
+                    row['Opening_'+suffix]=ref[1]
             # Role transitions can use another verified sportsbook opener
             # for the same matchup. Keep movement atoms on same-book inputs.
             role_row={}
@@ -4275,12 +4287,12 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                             for name in market_atoms-atoms.keys())
                     and (num(row.get('Opening_Spread')) is None or num(row.get('Opening_Total')) is None)):
                 spreads={book:(stamp,line) for stamp,book,kick,line in opening_spreads.get(gid,())
-                         if kick==kickoff and abs(line)<=100}
+                         if kick==kickoff and abs(line)<=100 and stamp<=clock(base['quote_observed_at_utc'])}
                 compatible=[(min(stamp,spreads[book][0]),book,spreads[book][1],total)
                             for stamp,book,kick,total in opening_totals.get(gid,())
-                            if kick==kickoff and book in spreads and book!=base['book']]
+                            if kick==kickoff and book in spreads and stamp<=clock(base['quote_observed_at_utc'])]
                 if not compatible:
-                    references=recorded_opening_references.get((gid,kickoff),{})
+                    references=recorded_first_opening_references.get((gid,kickoff),{})
                     recorded_candidates=[]
                     for book,markets in references.items():
                         markets=dict(markets)
@@ -4296,6 +4308,8 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                             continue
                         spread_at,spread=markets['spreads']
                         total_at,total=markets['totals']
+                        if max(spread_at,total_at)>clock(base['quote_observed_at_utc']):
+                            continue
                         if book==base['book'] and any(
                                 num(row.get(field)) is not None and abs(num(row[field])-line)>1e-6
                                 for field,line in (('Opening_Spread',spread),('Opening_Total',total))):
