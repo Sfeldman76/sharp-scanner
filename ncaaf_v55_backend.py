@@ -2306,7 +2306,7 @@ def _v55_snapshot_prior_market(bq_client, targets, seasons, at):
           OR (h.market = 'h2h' AND ABS(h.odds) >= 100 AND ABS(a.odds) >= 100
             AND NOT IS_INF(h.odds) AND NOT IS_INF(a.odds))
         )
-    )
+    ),
     invariant_sides AS (
       SELECT season, game_id, kickoff, home_team, away_team, book, quote_start, home, away, outcome,
         MIN(observed) AS first_seen, ANY_VALUE(opener) AS opener
