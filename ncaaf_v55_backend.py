@@ -2215,17 +2215,21 @@ def _v55_snapshot_prior_market(bq_client, targets, seasons, at):
       REGEXP_REPLACE(NORMALIZE_AND_CASEFOLD(COALESCE(s, ''), NFKD), r'[^a-z0-9]', '')
     );
     WITH finals AS (
-      SELECT season, game_id, ANY_VALUE(home_team) AS home_team,
-        ANY_VALUE(away_team) AS away_team
+      SELECT src.season, src.game_id,
+        ANY_VALUE(src.home_team) AS home_team,
+        ANY_VALUE(src.away_team) AS away_team
       FROM (
         SELECT season, game_id, home_team, away_team, home_points, away_points, api_completed
         FROM `sharplogger.sharp_data.ncaaf_cfbd_postgame_finals_v1`
         WHERE season IN UNNEST(@seasons) AND ingested_at <= @as_of
         QUALIFY DENSE_RANK() OVER (PARTITION BY season, game_id ORDER BY ingested_at DESC) = 1
-      )
-      GROUP BY season, game_id
-      HAVING COUNT(DISTINCT TO_JSON_STRING(STRUCT(home_team, away_team, home_points, away_points, api_completed))) = 1
-        AND LOGICAL_AND(api_completed IS TRUE)
+      ) AS src
+      GROUP BY src.season, src.game_id
+      HAVING COUNT(DISTINCT TO_JSON_STRING(STRUCT(
+        src.home_team, src.away_team,
+        src.home_points, src.away_points, src.api_completed
+      ))) = 1
+        AND LOGICAL_AND(src.api_completed IS TRUE)
     ),
     kickoffs AS (
       SELECT season, game_id, MIN(kickoff_at) AS kickoff
