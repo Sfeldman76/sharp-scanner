@@ -2456,6 +2456,20 @@ def _v55_miner_prior_market_context(bq_client, fixtures, seasons, at, teams, hel
         snapshot_audit={'status':'HOLD_HISTORICAL_SNAPSHOTS','source':'scores_with_features',
                         'error':type(exc).__name__+':'+str(exc)[:240]}
 
+    try:
+        refs,provider_audit=_v55_prior_cfbd_provider_recovery(bq_client,targets,seasons,at,teams)
+        for key,values in refs.items():
+            existing=snapshot_fields.setdefault(key,{})
+            # Do not overwrite any observed snapshot or bypass conflicting bounds.
+            for field,bound in (('opener','ats_opener_bounds'),('latest_spread','latest_spread_bounds')):
+                if field not in existing and bound not in existing:
+                    if bound in values:existing[bound]=values[bound]
+                    if field in values:existing[field]=values[field]
+            if 'home' not in existing:existing['home']=values['home']
+        snapshot_audit['cfbd_provider_reference_recovery']=provider_audit
+    except Exception as exc:
+        snapshot_audit['cfbd_provider_reference_recovery']={'status':'HOLD_PROVIDER_REFERENCE','error':type(exc).__name__+':'+str(exc)[:240]}
+
     result={}
     for gid,fixture in fixtures.items():
         _,home,away,kickoff,_,_=_v55_board_fixture_identity(fixture)
@@ -3170,6 +3184,367 @@ V55_CFBD_STATIC_RECOVERY_FIELDS=frozenset((
     'CFBD_Portal_Net_Prior_Usage','CFBD_Portal_Net_PriorPPA_Pct',
     'CFBD_Portal_Net_PriorUsage_Pct',
 ))
+
+
+
+
+# Exact CFBD loader v2 pure feature recipes; no loader execution or warehouse writes.
+import numpy as np
+import pandas as pd
+import unicodedata
+from typing import Any, Iterable
+
+def _v55_raw__team_key(x: Any) -> str:
+    s = '' if x is None else str(x)
+    s = unicodedata.normalize('NFKD', s).encode('ascii', 'ignore').decode('ascii')
+    s = s.lower().replace('&', ' and ')
+    s = re.sub('[^a-z0-9]+', ' ', s).strip()
+    replacements = {'st': 'state', 'mich': 'michigan', 'fla': 'florida', 'ill': 'illinois', 'ind': 'indiana', 'mass': 'massachusetts', 'miss': 'mississippi', 'mo': 'missouri', 'tenn': 'tennessee', 'tex': 'texas', 'va': 'virginia', 'wash': 'washington', 'wis': 'wisconsin', 'conn': 'connecticut', 'colo': 'colorado', 'ark': 'arkansas', 'cal': 'california', 'neb': 'nebraska'}
+    toks = [replacements.get(t, t) for t in s.split()]
+    s = ' '.join(toks)
+    aliases = {'nc state': 'north carolina state', 'n c state': 'north carolina state', 'sc state': 'south carolina state', 's c state': 'south carolina state', 'e michigan': 'eastern michigan', 'w michigan': 'western michigan', 'c michigan': 'central michigan', 'n illinois': 'northern illinois', 's mississippi': 'southern mississippi', 'southern miss': 'southern mississippi'}
+    return aliases.get(s, s)
+
+def _v55_raw__person_key(x: Any) -> str:
+    """Conservative player-name key; unlike team keys, do not expand abbreviations."""
+    s = '' if x is None else str(x)
+    s = unicodedata.normalize('NFKD', s).encode('ascii', 'ignore').decode('ascii')
+    return re.sub('[^a-z0-9]+', ' ', s.lower()).strip()
+
+def _v55_raw__num(s: pd.Series | Iterable[Any]) -> pd.Series:
+    return pd.to_numeric(s, errors='coerce')
+
+def _v55_raw__first_col(df: pd.DataFrame, *names: str, default=np.nan) -> pd.Series:
+    for name in names:
+        if name in df.columns:
+            return df[name]
+    return pd.Series(default, index=df.index)
+
+def _v55_raw__prior_player_value_table(ppa: pd.DataFrame, usage: pd.DataFrame) -> pd.DataFrame:
+    """Normalize previous-season player PPA/usage for portal value matching."""
+    parts = []
+    if ppa is not None and (not ppa.empty):
+        x = ppa.copy()
+        z = pd.DataFrame(index=x.index)
+        z['Team_Key'] = _v55_raw__first_col(x, 'team').map(_v55_raw__team_key)
+        z['Player_Key'] = _v55_raw__first_col(x, 'name').map(_v55_raw__person_key)
+        z['Position'] = _v55_raw__first_col(x, 'position').astype(str).str.upper().str.strip()
+        z['Prior_Total_PPA'] = _v55_raw__num(_v55_raw__first_col(x, 'totalPPA.all', 'totalPPA.total', 'total_ppa_all'))
+        z['Prior_Avg_PPA'] = _v55_raw__num(_v55_raw__first_col(x, 'averagePPA.all', 'averagePPA.total', 'average_ppa_all'))
+        parts.append(z)
+    base = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=['Team_Key', 'Player_Key', 'Position', 'Prior_Total_PPA', 'Prior_Avg_PPA'])
+    if usage is not None and (not usage.empty):
+        u = usage.copy()
+        uz = pd.DataFrame(index=u.index)
+        uz['Team_Key'] = _v55_raw__first_col(u, 'team').map(_v55_raw__team_key)
+        uz['Player_Key'] = _v55_raw__first_col(u, 'name').map(_v55_raw__person_key)
+        uz['Prior_Usage'] = _v55_raw__num(_v55_raw__first_col(u, 'usage.overall', 'usage_all', 'overall'))
+        if base.empty:
+            base = uz
+        else:
+            base = base.merge(uz.drop_duplicates(['Team_Key', 'Player_Key'], keep='last'), on=['Team_Key', 'Player_Key'], how='outer')
+    if 'Prior_Usage' not in base.columns:
+        base['Prior_Usage'] = np.nan
+    for c in ('Prior_Total_PPA', 'Prior_Avg_PPA'):
+        if c not in base.columns:
+            base[c] = np.nan
+    if 'Position' not in base.columns:
+        base['Position'] = ''
+    return base.loc[base['Team_Key'].ne('') & base['Player_Key'].ne('')].drop_duplicates(['Team_Key', 'Player_Key'], keep='last')
+
+def _v55_raw_build_portal_features(df: pd.DataFrame, year: int, prior_player_ppa: pd.DataFrame | None=None, prior_player_usage: pd.DataFrame | None=None, season_start: pd.Timestamp | None=None) -> pd.DataFrame:
+    if df.empty:
+        return pd.DataFrame(columns=['Season', 'Team_Key'])
+    x = df.copy()
+    x['origin_key'] = _v55_raw__first_col(x, 'origin').map(_v55_raw__team_key)
+    x['destination_key'] = _v55_raw__first_col(x, 'destination').map(_v55_raw__team_key)
+    x['player_key'] = (_v55_raw__first_col(x, 'firstName').astype(str).str.strip() + ' ' + _v55_raw__first_col(x, 'lastName').astype(str).str.strip()).map(_v55_raw__person_key)
+    x['rating_num'] = _v55_raw__num(_v55_raw__first_col(x, 'rating'))
+    x['stars_num'] = _v55_raw__num(_v55_raw__first_col(x, 'stars'))
+    x['position_u'] = _v55_raw__first_col(x, 'position').astype(str).str.upper().str.strip()
+    x['eligibility_u'] = _v55_raw__first_col(x, 'eligibility').astype(str).str.upper().str.strip()
+    x['transfer_date'] = pd.to_datetime(_v55_raw__first_col(x, 'transferDate'), errors='coerce', utc=True)
+    x = x.loc[~x['eligibility_u'].eq('WITHDRAWN')].copy()
+    if season_start is not None and pd.notna(season_start):
+        cutoff = pd.Timestamp(season_start)
+        if cutoff.tzinfo is None:
+            cutoff = cutoff.tz_localize('UTC')
+        else:
+            cutoff = cutoff.tz_convert('UTC')
+        x = x.loc[x['transfer_date'].notna() & x['transfer_date'].lt(cutoff)].copy()
+    pv = _v55_raw__prior_player_value_table(prior_player_ppa if prior_player_ppa is not None else pd.DataFrame(), prior_player_usage if prior_player_usage is not None else pd.DataFrame())
+    if not pv.empty:
+        j = pv.rename(columns={'Team_Key': 'origin_key', 'Player_Key': 'player_key', 'Position': 'prior_position'})
+        x = x.merge(j[['origin_key', 'player_key', 'Prior_Total_PPA', 'Prior_Avg_PPA', 'Prior_Usage']], on=['origin_key', 'player_key'], how='left')
+    else:
+        x['Prior_Total_PPA'] = np.nan
+        x['Prior_Avg_PPA'] = np.nan
+        x['Prior_Usage'] = np.nan
+    teams = sorted((set(x['origin_key']) | set(x['destination_key'])) - {''})
+    rows = []
+    for tk in teams:
+        inc = x[x['destination_key'].eq(tk)]
+        out = x[x['origin_key'].eq(tk)]
+
+        def avg(s):
+            z = _v55_raw__num(s).dropna()
+            return float(z.mean()) if len(z) else np.nan
+
+        def mx(s):
+            z = _v55_raw__num(s).dropna()
+            return float(z.max()) if len(z) else np.nan
+
+        def sm(s):
+            z = _v55_raw__num(s).dropna()
+            return float(z.sum()) if len(z) else np.nan
+
+        def flow_sum(frame, col):
+            if frame is None or len(frame) == 0:
+                return 0.0
+            z = _v55_raw__num(frame[col]).dropna()
+            return float(z.sum()) if len(z) else np.nan
+        rec = {'Season': year, 'Team_Key': tk, 'CFBD_Portal_In_Count': int(len(inc)), 'CFBD_Portal_Out_Count': int(len(out)), 'CFBD_Portal_Net_Count': int(len(inc) - len(out)), 'CFBD_Portal_In_Avg_Rating': avg(inc['rating_num']), 'CFBD_Portal_Out_Avg_Rating': avg(out['rating_num']), 'CFBD_Portal_In_Max_Rating': mx(inc['rating_num']), 'CFBD_Portal_Out_Max_Rating': mx(out['rating_num']), 'CFBD_Portal_In_4StarPlus': int((inc['stars_num'] >= 4).sum()), 'CFBD_Portal_Out_4StarPlus': int((out['stars_num'] >= 4).sum()), 'CFBD_Portal_In_QB_Count': int(inc['position_u'].eq('QB').sum()), 'CFBD_Portal_Out_QB_Count': int(out['position_u'].eq('QB').sum()), 'CFBD_Portal_In_QB_Best_Rating': mx(inc.loc[inc['position_u'].eq('QB'), 'rating_num']), 'CFBD_Portal_Out_QB_Best_Rating': mx(out.loc[out['position_u'].eq('QB'), 'rating_num']), 'CFBD_Portal_In_Prior_TotalPPA': flow_sum(inc, 'Prior_Total_PPA'), 'CFBD_Portal_Out_Prior_TotalPPA': flow_sum(out, 'Prior_Total_PPA'), 'CFBD_Portal_In_Prior_Usage': flow_sum(inc, 'Prior_Usage'), 'CFBD_Portal_Out_Prior_Usage': flow_sum(out, 'Prior_Usage'), 'CFBD_Portal_In_QB_Prior_TotalPPA': flow_sum(inc.loc[inc['position_u'].eq('QB')], 'Prior_Total_PPA'), 'CFBD_Portal_Out_QB_Prior_TotalPPA': flow_sum(out.loc[out['position_u'].eq('QB')], 'Prior_Total_PPA'), 'CFBD_Portal_Prior_Value_Matched_In': int(inc['Prior_Total_PPA'].notna().sum()), 'CFBD_Portal_Prior_Value_Matched_Out': int(out['Prior_Total_PPA'].notna().sum())}
+        rec['CFBD_Portal_Net_Rating'] = rec['CFBD_Portal_In_Avg_Rating'] - rec['CFBD_Portal_Out_Avg_Rating'] if np.isfinite(rec['CFBD_Portal_In_Avg_Rating']) and np.isfinite(rec['CFBD_Portal_Out_Avg_Rating']) else np.nan
+        rec['CFBD_Portal_Net_Prior_TotalPPA'] = rec['CFBD_Portal_In_Prior_TotalPPA'] - rec['CFBD_Portal_Out_Prior_TotalPPA'] if np.isfinite(rec['CFBD_Portal_In_Prior_TotalPPA']) and np.isfinite(rec['CFBD_Portal_Out_Prior_TotalPPA']) else np.nan
+        rec['CFBD_Portal_Net_Prior_Usage'] = rec['CFBD_Portal_In_Prior_Usage'] - rec['CFBD_Portal_Out_Prior_Usage'] if np.isfinite(rec['CFBD_Portal_In_Prior_Usage']) and np.isfinite(rec['CFBD_Portal_Out_Prior_Usage']) else np.nan
+        rows.append(rec)
+    outdf = pd.DataFrame(rows)
+    if not outdf.empty:
+        outdf['CFBD_Portal_Net_PriorPPA_Pct'] = _v55_raw__num(outdf['CFBD_Portal_Net_Prior_TotalPPA']).rank(pct=True, method='average')
+        outdf['CFBD_Portal_Net_PriorUsage_Pct'] = _v55_raw__num(outdf['CFBD_Portal_Net_Prior_Usage']).rank(pct=True, method='average')
+    return outdf
+
+def _v55_raw_build_prior_rating_features(sp: pd.DataFrame, srs: pd.DataFrame, fpi: pd.DataFrame, core: pd.DataFrame, target_year: int) -> pd.DataFrame:
+    """Use only year-1 season ratings as static target-year context."""
+    parts = []
+    if sp is not None and (not sp.empty):
+        x = sp.copy()
+        z = pd.DataFrame(index=x.index)
+        z['Team_Key'] = _v55_raw__first_col(x, 'team').map(_v55_raw__team_key)
+        for dst, src in {'CFBD_PriorYear_SP_Rating': 'rating', 'CFBD_PriorYear_SP_Rank': 'ranking', 'CFBD_PriorYear_SP_SOS': 'sos', 'CFBD_PriorYear_SP_SecondOrderWins': 'secondOrderWins', 'CFBD_PriorYear_SP_Off_Rating': 'offense.rating', 'CFBD_PriorYear_SP_Off_Success': 'offense.success', 'CFBD_PriorYear_SP_Off_Explosiveness': 'offense.explosiveness', 'CFBD_PriorYear_SP_Off_Pace': 'offense.pace', 'CFBD_PriorYear_SP_Def_Rating': 'defense.rating', 'CFBD_PriorYear_SP_Def_Success': 'defense.success', 'CFBD_PriorYear_SP_Def_Explosiveness': 'defense.explosiveness', 'CFBD_PriorYear_SP_Def_Havoc': 'defense.havoc.total', 'CFBD_PriorYear_SP_ST_Rating': 'specialTeams.rating'}.items():
+            z[dst] = _v55_raw__num(_v55_raw__first_col(x, src))
+        parts.append(z.drop_duplicates('Team_Key', keep='last'))
+    if srs is not None and (not srs.empty):
+        x = srs.copy()
+        z = pd.DataFrame(index=x.index)
+        z['Team_Key'] = _v55_raw__first_col(x, 'team').map(_v55_raw__team_key)
+        z['CFBD_PriorYear_SRS_Rating'] = _v55_raw__num(_v55_raw__first_col(x, 'rating'))
+        z['CFBD_PriorYear_SRS_Rank'] = _v55_raw__num(_v55_raw__first_col(x, 'ranking'))
+        parts.append(z.drop_duplicates('Team_Key', keep='last'))
+    if fpi is not None and (not fpi.empty):
+        x = fpi.copy()
+        z = pd.DataFrame(index=x.index)
+        z['Team_Key'] = _v55_raw__first_col(x, 'team').map(_v55_raw__team_key)
+        for dst, src in {'CFBD_PriorYear_FPI': 'fpi', 'CFBD_PriorYear_FPI_Eff_Overall': 'efficiencies.overall', 'CFBD_PriorYear_FPI_Eff_Offense': 'efficiencies.offense', 'CFBD_PriorYear_FPI_Eff_Defense': 'efficiencies.defense', 'CFBD_PriorYear_FPI_Eff_ST': 'efficiencies.specialTeams', 'CFBD_PriorYear_FPI_SOS': 'resumeRanks.strengthOfSchedule', 'CFBD_PriorYear_FPI_SOR': 'resumeRanks.strengthOfRecord', 'CFBD_PriorYear_FPI_GameControl': 'resumeRanks.gameControl'}.items():
+            z[dst] = _v55_raw__num(_v55_raw__first_col(x, src))
+        parts.append(z.drop_duplicates('Team_Key', keep='last'))
+    if core is not None and (not core.empty):
+        x = core.copy()
+        x['throughWeek_num'] = _v55_raw__num(_v55_raw__first_col(x, 'throughWeek'))
+        z = pd.DataFrame(index=x.index)
+        z['Team_Key'] = _v55_raw__first_col(x, 'team').map(_v55_raw__team_key)
+        z['throughWeek_num'] = _v55_raw__num(_v55_raw__first_col(x, 'throughWeek'))
+        z['CFBD_PriorYear_CORE_Overall'] = _v55_raw__num(_v55_raw__first_col(x, 'overall'))
+        z['CFBD_PriorYear_CORE_Offense'] = _v55_raw__num(_v55_raw__first_col(x, 'offense'))
+        z['CFBD_PriorYear_CORE_Defense'] = _v55_raw__num(_v55_raw__first_col(x, 'defense'))
+        z['CFBD_PriorYear_CORE_Off_Plays'] = _v55_raw__num(_v55_raw__first_col(x, 'offensePlays'))
+        z['CFBD_PriorYear_CORE_Def_Plays'] = _v55_raw__num(_v55_raw__first_col(x, 'defensePlays'))
+        z = z.sort_values(['Team_Key', 'throughWeek_num']).drop_duplicates('Team_Key', keep='last').drop(columns='throughWeek_num')
+        parts.append(z)
+    if not parts:
+        return pd.DataFrame(columns=['Season', 'Team_Key'])
+    out = parts[0]
+    for z in parts[1:]:
+        out = out.merge(z, on='Team_Key', how='outer')
+    out['Season'] = int(target_year)
+    return out.loc[out['Team_Key'].ne('')]
+
+def _v55_raw_build_elo_prior(elo: pd.DataFrame, target_rows: pd.DataFrame) -> pd.DataFrame:
+    """Use the latest observed Elo snapshot strictly BEFORE the target week.
+
+    The endpoint can skip a weekly snapshot (especially around championship
+    games). Exact week-1 matching silently loses a previously recorded rating.
+    Never use same-week or later snapshots, and do not cross season boundaries.
+    """
+    if elo.empty or target_rows.empty:
+        return pd.DataFrame(index=target_rows.index)
+    e = elo.copy()
+    e['Season'] = _v55_raw__num(_v55_raw__first_col(e, 'year', 'season')).astype('Int64')
+    e['Team_Key'] = _v55_raw__first_col(e, 'team').map(_v55_raw__team_key)
+    e['snapshot_week'] = _v55_raw__num(_v55_raw__first_col(e, 'snapshot_week')).astype('Int64')
+    e['elo'] = _v55_raw__num(_v55_raw__first_col(e, 'elo'))
+    available = {}
+    for (season, team, week), g in e.dropna(subset=['Season', 'Team_Key', 'snapshot_week', 'elo']).groupby(['Season', 'Team_Key', 'snapshot_week'], sort=False):
+        unique = set((float(x) for x in g['elo']))
+        if len(unique) == 1:
+            available.setdefault((int(season), str(team)), []).append((int(week), next(iter(unique))))
+    for entries in available.values():
+        entries.sort()
+    values = []
+    for r in target_rows.itertuples():
+        season = getattr(r, 'Season', None)
+        week = getattr(r, 'Week', None)
+        if pd.isna(season) or pd.isna(week):
+            values.append(np.nan)
+            continue
+        earlier = [(w, rating) for w, rating in available.get((int(season), str(r.Team_Key)), ()) if w < int(week)]
+        values.append(earlier[-1][1] if earlier else np.nan)
+    return pd.DataFrame({'CFBD_Elo_Prior': values}, index=target_rows.index)
+
+
+def _v55_raw_cfbd_recovery(bq, fixtures, features, seasons, at, static):
+    """Read original CFBD payloads, no API calls or writes; shadow evidence only."""
+    from google.cloud import bigquery
+    endpoints=['/games','/player/portal','/ppa/players/season','/player/usage',
+               '/ratings/elo','/ratings/sp','/ratings/fpi','/ratings/core']
+    cfg=bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ArrayQueryParameter('years','INT64',sorted(set(seasons)|{y-1 for y in seasons})),
+        bigquery.ArrayQueryParameter('endpoints','STRING',endpoints),
+        bigquery.ScalarQueryParameter('at','TIMESTAMP',at)])
+    sql="""SELECT Season, Endpoint, Params_JSON, Archive_Batch_ID, Row_Index, Retrieved_At, Payload_JSON
+    FROM `sharplogger.sharp_data.ncaaf_cfbd_api_archive`
+    WHERE Season IN UNNEST(@years) AND Endpoint IN UNNEST(@endpoints) AND Retrieved_At<=@at"""
+    batches=defaultdict(list); allrows=defaultdict(list); counts=Counter()
+    for r in bq.query(sql,job_config=cfg).result():
+        try:
+            y=int(r['Season']); ep=r['Endpoint']; params=json.loads(r['Params_JSON']); payload=json.loads(r['Payload_JSON']); seen=clock(r['Retrieved_At'])
+            if not isinstance(payload,dict) or not isinstance(params,dict) or int(params.get('year',-1))!=y or not seen or seen>at:continue
+            allrows[y,ep].append((params,payload,seen))
+            batches[y,ep,str(r['Params_JSON']),str(r['Archive_Batch_ID'])].append((int(r['Row_Index']),payload,seen))
+        except (ValueError,TypeError,KeyError):counts['invalid_archive_rows']+=1
+    def frame(y,ep,params):
+        # Archive content deduplication may leave incomplete later batches.
+        # Never union different portal snapshots (withdrawals/changes would double count).
+        choices=[]
+        for (yr,path,p,bid),rows in batches.items():
+            if (yr,path)!=(y,ep) or json.loads(p)!=params:continue
+            indices=sorted(x[0] for x in rows)
+            if indices!=list(range(len(rows))):continue
+            choices.append((max(x[2] for x in rows),bid,rows))
+        if not choices:return pd.DataFrame()
+        _,_,rows=max(choices,key=lambda z:(z[0],z[1]))
+        return pd.json_normalize([x[1] for x in sorted(rows,key=lambda x:x[0])],sep='.')
+    target=defaultdict(set)
+    for f in fixtures.values():
+        _,h,a,_,_,_=_v55_board_fixture_identity(f); y=num(f.get('Season'))
+        if y in seasons:target[int(y)].update((h,a))
+    stat={}; elo={}; reports={}
+    portal_fields={x for x in V55_CFBD_STATIC_RECOVERY_FIELDS if 'Portal' in x}
+    rating_fields={x for x in V55_CFBD_STATIC_RECOVERY_FIELDS if 'PriorYear' in x}
+    def put(y,t,values):
+        for field,value in values.items():
+            if num(value) is not None and num(static.get((y,t),{}).get(field)) is None:
+                stat.setdefault((y,t),{})[field]=float(value)
+    for y in sorted(seasons):
+        report=reports[str(y)]={}; teams=target[y]
+        # Use the original season-wide transfer population and first kickoff.
+        game_rows=[p for q,p,_ in allrows[y,'/games'] if q.get('classification')=='fbs' and q.get('seasonType')=='both']
+        starts=[clock(p.get('startDate')) for p in game_rows]; starts=[v for v in starts if v]
+        portal=frame(y,'/player/portal',{'year':y})
+        ppa=frame(y-1,'/ppa/players/season',{'year':y-1,'excludeGarbageTime':'true'})
+        usage=frame(y-1,'/player/usage',{'year':y-1,'excludeGarbageTime':'true'})
+        report['portal_source_rows']={'portal':len(portal),'ppa':len(ppa),'usage':len(usage),'games':len(game_rows)}
+        if starts and min(starts)<at and len(portal)>=100 and len(ppa)>=100 and len(usage)>=100:
+            rebuilt=_v55_raw_build_portal_features(portal,y,ppa,usage,pd.Timestamp(min(starts)))
+            # Require agreement with populated original fields before using a
+            # reconstructed season percentile from a potentially partial archive.
+            matches=0; conflicts=0; candidates={}
+            for r in rebuilt.to_dict('records'):
+                t=_v55_cfbd_school_key(r.get('Team_Key'))
+                if t not in teams:continue
+                vals={k:num(r.get(k)) for k in portal_fields}; candidates[t]=vals
+                for k,v in vals.items():
+                    old=num(static.get((y,t),{}).get(k))
+                    if old is not None and v is not None:
+                        if math.isclose(old,v,rel_tol=1e-8,abs_tol=1e-8):matches+=1
+                        else:conflicts+=1
+            report['portal_anchor_matches']=matches;report['portal_anchor_conflicts']=conflicts
+            if matches>=8 and conflicts==0:
+                for t,v in candidates.items():put(y,t,v)
+                report['portal_status']='RECONSTRUCTED_ORIGINAL_RECIPE_SHADOW'
+            else:report['portal_status']='HOLD_ARCHIVE_POPULATION_NOT_RECONCILED'
+        else:report['portal_status']='HOLD_INCOMPLETE_RAW_SEASON_SOURCES'
+        # Prior-season ratings: select only exact team and exact endpoint season.
+        for ep,field,raw in [('/ratings/sp','CFBD_PriorYear_SP_Rating','rating'),('/ratings/fpi','CFBD_PriorYear_FPI','fpi'),('/ratings/core','CFBD_PriorYear_CORE_Overall','overall')]:
+            by_team=defaultdict(lambda:defaultdict(set))
+            for params,payload,seen in allrows[y-1,ep]:
+                if params!={'year':y-1}:continue
+                t=_v55_cfbd_school_key(payload.get('team')); val=num(payload.get(raw)); week=num(payload.get('throughWeek')) if ep.endswith('/core') else 0
+                if t in teams and val is not None and week is not None:by_team[t][week].add(val)
+            recovered=0
+            for t,ws in by_team.items():
+                vals=ws[max(ws)]
+                if len(vals)==1:put(y,t,{field:next(iter(vals))});recovered+=1
+            report[ep]={'teams_with_unambiguous_value':recovered,'missing_teams':sorted(teams-set(t for t,ws in by_team.items() if len(ws[max(ws)])==1))}
+        # Original Elo recipe: exact game value first, then latest prior-week
+        # same-season snapshot (including explicit preseason week zero).
+        es=[]
+        for params,payload,seen in allrows[y,'/ratings/elo']:
+            if params.get('seasonType')!='regular':continue
+            w=0 if str(params.get('preseason','')).lower()=='true' else num(params.get('week'))
+            if w is None or w<0 or w!=int(w):continue
+            if num(payload.get('year',payload.get('season',y)))!=y:continue
+            es.append(dict(payload,year=y,snapshot_week=int(w)))
+        ed=pd.DataFrame(es); report['elo_snapshot_rows']=len(ed)
+        for gid,f in fixtures.items():
+            if num(f.get('Season'))!=y:continue
+            _,h,a,kick,_,_=_v55_board_fixture_identity(f)
+            cid=_v55_live_id(features.get(gid,{}).get('cfbd_game_id')) or _v55_live_id(f.get('CFBD_Game_ID')) or _v55_live_id(gid)
+            if not kick or kick<=at:continue
+            exact=defaultdict(set); weeks=set()
+            for params,p,seen in allrows[y,'/games']:
+                if _v55_live_id(p.get('id'))!=cid or clock(p.get('startDate'))!=kick:continue
+                ph,pa=(_v55_cfbd_school_key(p.get(x)) for x in ('homeTeam','awayTeam'))
+                if (ph,pa)!=(h,a) and not (p.get('neutralSite') is True and (ph,pa)==(a,h)):continue
+                w=num(p.get('week'))
+                if w is not None:weeks.add(w)
+                for t,k in ((ph,'homePregameElo'),(pa,'awayPregameElo')):
+                    v=num(p.get(k))
+                    if v is not None:exact[t].add(v)
+            if len(weeks)!=1:continue
+            for t in (h,a):
+                vals=exact[t]
+                if len(vals)==1:elo[gid,t]=next(iter(vals));continue
+                if len(vals)>1 or ed.empty:continue
+                # Match original loader's team normalization, while keeping
+                # exact canonical fixture identity for the output key.
+                ed2=ed.copy();ed2['team']=ed2['team'].map(_v55_cfbd_school_key)
+                out=_v55_raw_build_elo_prior(ed2,pd.DataFrame([{'Season':y,'Week':next(iter(weeks)),'Team_Key':t}]))
+                val=num(out.iloc[0].get('CFBD_Elo_Prior')) if len(out) else None
+                if val is not None:elo[gid,t]=val
+    return stat,elo,{'status':'READ_RAW_CFBD_RESEARCH_ONLY','by_season':reports,'recovered_static_cells':sum(len(v) for v in stat.values()),'elo_sides':len(elo),'counts':dict(counts),'archive_batch_completeness_certified':False,'authority':0}
+
+
+def _v55_prior_cfbd_provider_recovery(bq, targets, seasons, at, teams):
+    """Reference only: original CFBD /lines, not executable original bet prices."""
+    from google.cloud import bigquery
+    cfg=bigquery.QueryJobConfig(query_parameters=[bigquery.ArrayQueryParameter('years','INT64',sorted(seasons)),bigquery.ArrayQueryParameter('ids','STRING',list(targets))])
+    schedule,_=_v55_power_schedule(bq,seasons,at,include_finals=True)
+    sql="""SELECT season,game_id,home_team,away_team,provider,spread_open,spread_quoted
+    FROM `sharplogger.sharp_data.ncaaf_archive_market_provider_quotes_v1`
+    WHERE season IN UNNEST(@years) AND game_id IN UNNEST(@ids) AND source_endpoint='/lines'"""
+    seen=defaultdict(lambda:defaultdict(set)); identities={}
+    for r in bq.query(sql,job_config=cfg).result():
+        y=num(r['season']); gid=_v55_live_id(r['game_id']); meta=schedule.get((y,gid))
+        if not meta or gid not in targets or clock(meta[0])!=targets[gid]:continue
+        h,a=(_v55_cfbd_school_key(r[k]) for k in ('home_team','away_team'))
+        if (h,a)!=meta[1:3] or not s(r['provider']):continue
+        identities[y,gid]=(h,a)
+        for field,key in [('opener','spread_open'),('latest_spread','spread_quoted')]:
+            v=num(r[key])
+            if v is not None and abs(v)<=100:seen[y,gid,field][s(r['provider']).lower()].add(v)
+    result=defaultdict(dict)
+    for (y,gid,field),books in seen.items():
+        if any(len(v)!=1 for v in books.values()):continue
+        vals=[next(iter(v)) for v in books.values()]
+        if not vals or max(vals)-min(vals)>7:continue
+        h,a=identities[y,gid]
+        for t,sign in ((h,1),(a,-1)):
+            z=sorted(sign*v for v in vals); out=result[y,gid,t];out['home']=int(t==h)
+            # Only invariant references, never choose a convenient provider.
+            out['ats_opener_bounds' if field=='opener' else 'latest_spread_bounds']=(z[0],z[-1])
+            if z[0]==z[-1]:out[field]=z[0]
+    return dict(result),{'status':'READ_CFBD_PROVIDER_REFERENCE_ONLY','sides':len(result),'original_capture_certified':False}
 
 
 def _v55_miner_static_prior_inputs(bq_client, fixtures, seasons, at):
@@ -4197,6 +4572,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
     travel_fields={}
     returning_fields={}
     static_prior_fields={}
+    raw_elo_fields={}
     teams={}
     held_teams=set()
     prior_meetings={}
@@ -4228,6 +4604,12 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                 audit['travel_inputs']={'status':'HOLD_TRAVEL_REFERENCE','error':type(exc).__name__+':'+str(exc)[:240]}
             try:
                 static_prior_fields,audit['static_prior_recovery']=_v55_miner_static_prior_inputs(bq_client,relevant,seasons,at)
+                try:
+                    raw_static,raw_elo_fields,audit['raw_cfbd_recovery']=_v55_raw_cfbd_recovery(bq_client,relevant,features,seasons,at,static_prior_fields)
+                    for key,values in raw_static.items():
+                        static_prior_fields.setdefault(key,{}).update({k:v for k,v in values.items() if num(static_prior_fields.get(key,{}).get(k)) is None})
+                except Exception as exc:
+                    audit['raw_cfbd_recovery']={'status':'HOLD_RAW_CFBD_SOURCE','error':type(exc).__name__+':'+str(exc)[:240]}
             except Exception as exc:
                 audit['static_prior_recovery']={'status':'HOLD_STATIC_PRIOR_SOURCE','error':type(exc).__name__+':'+str(exc)[:240]}
             try:
@@ -4381,6 +4763,9 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                 season=num(fixture.get('Season'))
                 hp=dict(home_priors); ap=dict(side_priors.get('AWAY',{}))
                 for target,team_key in ((hp,home_key),(ap,away_key)):
+                    if num(target.get('CFBD_Elo_Prior')) is None and (v:=num(raw_elo_fields.get((gid,team_key)))) is not None:
+                        target['CFBD_Elo_Prior']=v
+                        recovered_fields['RAW_CFBD_ELO'].add(gid)
                     for field,value in static_prior_fields.get((season,team_key),{}).items():
                         if num(target.get(field)) is None:
                             target[field]=value
@@ -6118,32 +6503,28 @@ def grade_v55_live_picks_from_history(gcs, bucket, signals, verified_quotes, *,
             'reconstructed_historical_games':len(reconstructed.get(origin,{})),
             'eligible_2026_historical_games':sum(season_2026.values()),
             'bet_authority':0})
-    # A combination must have exact same-side historical co-occurrences.
-    # Keep one unambiguous system per distinct dependency and brain per quote.
+    # Exact independent pairwise cross-brain research intersections. Multiple
+    # same-family systems do not invalidate an otherwise independent pair.
+    from itertools import combinations as choose_pairs
     by_quote=defaultdict(list)
     for origin,key in picks:
         by_quote[key].append(origin)
     combinations=[]
-    for key,components in by_quote.items():
+    for key,origins_at_quote in by_quote.items():
         gid,market_name,book,side,line,odds,quoted,_=key
-        if len(components)<2 or len(quote_sides[(gid,market_name)])!=1:
-            continue
-        dep=[dependencies[(origin,key)] for origin in components]
-        if (len({o[0] for o in components})!=len(components)
-                or any(len(d)!=1 or '' in d for d in dep)
-                or len(set().union(*dep))!=len(components)):
-            continue
-        components=sorted(components)
-        observed=max(picks[(origin,key)] for origin in components)
-        evidence_sets=[asof_grades(origin,observed,gid) for origin in components]
-        first=evidence_sets[0]
-        shared={game:entry for game,entry in first.items()
-                if all(group.get(game)==entry for group in evidence_sets[1:])}
-        evidence=summarize(shared)
-        combinations.append({'game_id':gid,'market':market_name,'book':book,'side':side,
-            'line':line,'odds':odds,'quote_observed_at_utc':quoted.isoformat(),
-            'components':components,'history':evidence,
-            'estimated_ev_per_unit':price_evidence(evidence,odds),'bet_authority':0})
+        for components in choose_pairs(sorted(set(origins_at_quote)),2):
+            if components[0][0]==components[1][0]:continue
+            dep=[dependencies[(origin,key)] for origin in components]
+            if any(len(d)!=1 or '' in d for d in dep) or len(set().union(*dep))!=2:continue
+            observed=max(picks[(origin,key)] for origin in components)
+            first,second=[asof_grades(origin,observed,gid) for origin in components]
+            shared={game:entry for game,entry in first.items() if second.get(game)==entry}
+            evidence=summarize(shared)
+            combinations.append({'game_id':gid,'market':market_name,'book':book,'side':side,
+                'line':line,'odds':odds,'quote_observed_at_utc':quoted.isoformat(),
+                'components':components,'history':evidence,
+                'conflicting_current_sides':len(quote_sides[(gid,market_name)])!=1,
+                'research_only':True,'estimated_ev_per_unit':price_evidence(evidence,odds),'bet_authority':0})
     graded_picks=sum(row['grade_status']=='GRADED' for row in result)
     family_coverage={fam:{'exact_current_picks':sum(r['source_family']==fam for r in result),
                           'graded_current_picks':sum(r['source_family']==fam and r['grade_status']=='GRADED'
