@@ -3840,6 +3840,222 @@ def _v55_miner_alternate_opening_totals(books,openers):
     return totals
 
 
+# Fixed-recipe Power/SOS inference and explicit one-time fitting. No other
+# feature feed or legacy football context is consulted. All game metadata,
+# outcomes and archived provider opening spreads come directly from CFBD.
+def _v55_power_schedule(bq,seasons,at,*,include_finals=False):
+    from google.cloud import bigquery
+    config=bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ArrayQueryParameter('seasons','INT64',sorted(seasons)),
+        bigquery.ScalarQueryParameter('at','TIMESTAMP',at),
+    ])
+    final_cols=(""", SAFE_CAST(JSON_VALUE(Payload_JSON,'$.homePoints') AS INT64) AS hp,
+        SAFE_CAST(JSON_VALUE(Payload_JSON,'$.awayPoints') AS INT64) AS ap,
+        SAFE_CAST(JSON_VALUE(Payload_JSON,'$.completed') AS BOOL) AS completed""" if include_finals else '')
+    sql=f"""SELECT Season AS season, JSON_VALUE(Payload_JSON,'$.id') AS game_id,
+        SAFE_CAST(JSON_VALUE(Payload_JSON,'$.startDate') AS TIMESTAMP) AS kickoff,
+        JSON_VALUE(Payload_JSON,'$.homeTeam') AS home,
+        JSON_VALUE(Payload_JSON,'$.awayTeam') AS away,
+        JSON_VALUE(Payload_JSON,'$.homeConference') AS home_conf,
+        JSON_VALUE(Payload_JSON,'$.awayConference') AS away_conf,
+        JSON_VALUE(Payload_JSON,'$.homeClassification') AS home_class,
+        JSON_VALUE(Payload_JSON,'$.awayClassification') AS away_class,
+        SAFE_CAST(JSON_VALUE(Payload_JSON,'$.neutralSite') AS BOOL) AS neutral,
+        Retrieved_At AS observed {final_cols}
+        FROM `sharplogger.sharp_data.ncaaf_cfbd_api_archive`
+        WHERE Season IN UNNEST(@seasons) AND Endpoint='/games'
+          AND Retrieved_At <= @at"""
+    selected={}; conflicts=set(); holds=Counter()
+    for rr in bq.query(sql,job_config=config).result():
+        r=dict(rr.items()); gid=_v55_live_id(r.get('game_id')); year=num(r.get('season'))
+        kick,seen=clock(r.get('kickoff')),clock(r.get('observed'))
+        home,away=(_v55_cfbd_school_key(r.get(k)) for k in ('home','away'))
+        if year not in seasons or not gid or not kick or not seen or seen>at or not home or not away or home==away:
+            holds['INVALID_CFBD_SCHEDULE_ROW']+=1;continue
+        key=(int(year),gid)
+        if include_finals:
+            hp,ap=num(r.get('hp')),num(r.get('ap'))
+            if r.get('completed') is not True or hp is None or ap is None or min(hp,ap)<0 or kick>=at:
+                continue
+        else:hp=ap=None
+        neutral=r.get('neutral')
+        if neutral not in (True,False):
+            holds['UNKNOWN_CFBD_NEUTRAL_STATUS']+=1;continue
+        record=(kick.isoformat(),home,away,s(r.get('home_conf')),s(r.get('away_conf')),bool(neutral),hp,ap,
+                s(r.get('home_class')).upper(),s(r.get('away_class')).upper())
+        previous=selected.get(key)
+        if previous is None or seen>previous[0]:
+            selected[key]=(seen,record);conflicts.discard(key)
+        elif seen==previous[0] and record!=previous[1]:
+            conflicts.add(key)
+    holds['CONFLICTING_LATEST_CFBD_GAMES']=len(conflicts)
+    return {k:v[1] for k,v in selected.items() if k not in conflicts},dict(holds)
+
+
+def _v55_power_row(year,gid,meta,home_margin=None,home_spread=None):
+    kickoff,home,away,hc,ac,neutral,_,_=meta[:8]
+    # Original historical anchor is home, or lexical first side at a neutral
+    # site. Convert the edge back to HOME after inference on the same anchor.
+    flip=bool(neutral and away<home)
+    if flip:home,away,hc,ac=away,home,ac,hc
+    sign=-1 if flip else 1
+    return {'Season':int(year),'Source_Game_ID':str(gid),'Game_Date':kickoff,
+        'Team_Norm':home,'Opponent_Norm':away,'Conference':hc,'Opponent_Conference':ac,
+        'Is_Home':int(not neutral),'Is_Away':0,'Is_Neutral':int(neutral),
+        'Actual_Margin':None if home_margin is None else sign*home_margin,
+        'Market_Open_Margin':None if home_spread is None else -sign*home_spread,
+        'home_orientation_sign':sign}
+
+
+def _v55_power_training_records(bq,gcs,bucket,at):
+    """CFBD-only historical fit inputs; provider openers are not closing quotes."""
+    import statistics
+    from google.cloud import bigquery
+    seasons={2022,2023,2024,2025}
+    schedule,holds=_v55_power_schedule(bq,seasons,at,include_finals=True)
+    table='sharplogger.sharp_data.ncaaf_archive_market_provider_quotes_v1'
+    required={'season','game_id','home_team','away_team','provider','spread_open','source_endpoint'}
+    present={field.name for field in bq.get_table(table).schema}
+    if not required<=present:
+        raise ValueError('POWER_SOS_CFBD_OPENER_SCHEMA_MISSING:'+str(sorted(required-present)))
+    cfg=bigquery.QueryJobConfig(query_parameters=[bigquery.ArrayQueryParameter('seasons','INT64',sorted(seasons))])
+    sql=f"""SELECT season,game_id,home_team,away_team,provider,spread_open
+        FROM `{table}` WHERE SAFE_CAST(season AS INT64) IN UNNEST(@seasons)
+        AND TRIM(CAST(source_endpoint AS STRING))='/lines' AND spread_open IS NOT NULL"""
+    providers=defaultdict(lambda:defaultdict(set)); counts=Counter()
+    for rr in bq.query(sql,job_config=cfg).result():
+        r=dict(rr.items()); year=num(r.get('season')); gid=_v55_live_id(r.get('game_id'))
+        if year not in seasons:continue
+        key=(int(year),gid); meta=schedule.get(key)
+        if not meta:
+            counts['OPENER_WITHOUT_CFBD_FINAL']+=1;continue
+        home,away=(_v55_cfbd_school_key(r.get(k)) for k in ('home_team','away_team'))
+        if (home,away)!=meta[1:3]:
+            counts['OPENER_ORDERED_TEAM_IDENTITY_HOLD']+=1;continue
+        line=num(r.get('spread_open')); book=s(r.get('provider')).lower()
+        if line is None or abs(line)>100 or not book:
+            counts['INVALID_CFBD_OPENER']+=1;continue
+        # CFBD /lines spread and spreadOpen are signed from the home side.
+        # Verify the ordered CFBD team identity; never use spread_quoted as an opener.
+        providers[key][book].add(line)
+    openers={}
+    for key,books in providers.items():
+        valid=[next(iter(values)) for values in books.values() if len(values)==1]
+        counts['CONFLICTING_PROVIDER_OPENERS']+=sum(len(v)!=1 for v in books.values())
+        if not valid or max(valid)-min(valid)>7:
+            counts['CROSS_PROVIDER_OPENING_DISPERSION_HOLD']+=1;continue
+        openers[key]=float(statistics.median(valid))
+        counts['ACCEPTED_PROVIDER_OPENERS']+=len(valid)
+    out=[]
+    for (yr,gid),meta in sorted(schedule.items()):
+        kickoff,home,away,hc,ac,neutral,hp,ap=meta[:8]
+        # Keep the FBS-involved population, including FCS opponents. Explicit
+        # CFBD provider opener evidence also admits a priced game whose old
+        # schedule lacks classification. No legacy classification inference.
+        if (yr,gid) not in openers and 'FBS' not in meta[8:10]:
+            counts['UNPRICED_NON_FBS_OR_UNKNOWN_CLASSIFICATION']+=1;continue
+        spread=openers.get((yr,gid))
+        out.append(_v55_power_row(yr,gid,meta,hp-ap,spread))
+        counts[f'CFBD_FINALS_{yr}']+=1
+        if spread is not None:counts[f'PRICED_{yr}']+=1
+    return out,{'schedule_holds':holds,'counts':dict(counts),
+                'source':'CFBD_API_ARCHIVE_GAMES_AND_CFBD_PROVIDER_SPREAD_OPEN',
+                'opening_source':table,'historical_reference_capture_certified':False,
+                'opening_aggregation':'MEDIAN_OF_NONCONFLICTING_CFBD_PROVIDER_OPENERS',
+                'spread_orientation':'CFBD_HOME_SIGN__ORDERED_TEAM_IDENTITY_MATCHED'}
+
+
+def _v55_power_live_inputs(bq,gcs,bucket,at,fixtures,features,first_refs):
+    import statistics
+    import ncaaf_v55_research as research
+    artifact=research.v55_power_load(gcs,bucket)
+    fitted=False
+    if artifact is None:
+        if os.getenv('NCAAF_V55_POWER_SOS_REFIT_ONCE','').strip()!='1':
+            return {},{'status':'HOLD_POWER_SOS_ARTIFACT_NOT_FITTED','bet_authority':0}
+        records,train_audit=_v55_power_training_records(bq,gcs,bucket,at)
+        try:
+            artifact=research.v55_power_fit(records)
+        except Exception as exc:
+            return {},{'status':'HOLD_POWER_SOS_FIXED_RECIPE_FIT',
+                'training_audit':train_audit,'fit_performed':False,
+                'error':type(exc).__name__+':'+str(exc)[:500],'bet_authority':0}
+        artifact['training_audit']=train_audit
+        artifact=research.v55_power_publish(gcs,bucket,artifact)
+        fitted=True
+    audit={'status':'READ','fit_performed':fitted,'training_end_season':2025,
+           'training_counts':artifact['training_counts'],'training_audit':artifact.get('training_audit'),
+           'artifact_uri':f'gs://{bucket}/{research.V55_POWER_KEY}',
+           'history_sha256':artifact['history_sha256'],'artifact_sha256':artifact.get('artifact_sha256'),
+           'feature_count':len(research.V55_POWER_RECIPE['features']),
+           'chronology_policy':artifact.get('chronology_policy'),'bet_authority':0}
+    schedule,holds=_v55_power_schedule(bq,{2026},at)
+    # Current year outcomes are used solely for live rating state, not fitting.
+    # Use already-verified CFBD final versions visible at the actual cutoff.
+    teams,held,final_counts=_v55_miner_score_history(_v55_read_miner_score_history(bq,{2026},at),at)
+    records=[];target={};skips=Counter()
+    matched_team_finals=defaultdict(set)
+    non_fbs_final_ids=set()
+    for (year,gid),meta in schedule.items():
+        kickoff,home,away,*_=meta
+        played=clock(kickoff)
+        if not played or played>=at:continue
+        if 'FBS' not in meta[8:10] and all(meta[8:10]):
+            non_fbs_final_ids.add(gid);continue
+        if (year,home) in held or (year,away) in held:
+            skips['HELD_CFBD_FINAL_IDENTITY']+=1;continue
+        home_rows=[g for g in teams.get((year,home),()) if g[1]==gid and g[0]==played]
+        away_rows=[g for g in teams.get((year,away),()) if g[1]==gid and g[0]==played]
+        if len(home_rows)!=1 or len(away_rows)!=1 or home_rows[0][2:]!=away_rows[0][2:][::-1]:
+            skips['NO_MATCHING_VISIBLE_CFBD_FINAL']+=1;continue
+        records.append(_v55_power_row(year,gid,meta,home_rows[0][2]-home_rows[0][3]))
+        for team in (home,away):matched_team_finals[(year,team)].add(gid)
+    for gid,fixture in fixtures.items():
+        _,home,away,kick,_,_=_v55_board_fixture_identity(fixture)
+        canonical=_v55_live_id(features.get(gid,{}).get('cfbd_game_id') or fixture.get('CFBD_Game_ID'))
+        if not canonical or not kick or kick<=at or num(fixture.get('Season'))!=2026:
+            skips['INVALID_LIVE_FIXTURE']+=1;continue
+        meta=schedule.get((2026,canonical))
+        if not meta or meta[1:3]!=(home,away) or clock(meta[0])!=kick:
+            skips['CFBD_LIVE_SCHEDULE_IDENTITY_HOLD']+=1;continue
+        # Use one explicit, verified recorded opener per book for the same
+        # fixture. No current spread substituted for an absent opener.
+        by_book=defaultdict(set)
+        for book,markets in first_refs.get((gid,kick),{}).items():
+            if 'spreads' in markets:
+                stamp,line=markets['spreads']
+                if stamp<=at and num(line) is not None and abs(line)<=100:
+                    by_book[book].add(float(line))
+        valid=[next(iter(v)) for v in by_book.values() if len(v)==1]
+        if not valid or max(valid)-min(valid)>7:
+            skips['NO_CONSISTENT_RECORDED_LIVE_OPENER']+=1;continue
+        opener=float(statistics.median(valid))
+        # Missing own current-season result history is not equivalent to a
+        # verified first game. Do not silently score a midseason fixture from
+        # zero-initialized state.
+        team_keys=((2026,home),(2026,away))
+        if any(key in held or not matched_team_finals[key] for key in team_keys):
+            skips['NO_VERIFIED_CURRENT_SEASON_TEAM_HISTORY']+=1;continue
+        expected=[{g[1] for g in teams.get(key,()) if g[0]<at}-non_fbs_final_ids for key in team_keys]
+        if any(ids-matched_team_finals[key] for key,ids in zip(team_keys,expected)):
+            skips['UNMATCHED_CURRENT_TEAM_FINAL_HISTORY']+=1;continue
+        record=_v55_power_row(2026,canonical,meta,None,opener)
+        record['rating_asof_utc']=at.isoformat()
+        if canonical in target:raise ValueError('POWER_SOS_DUPLICATE_FORWARD_IDENTITY')
+        records.append(record)
+        target[canonical]=(gid,record['home_orientation_sign'],opener,len(valid))
+    edges=research.v55_power_edges(artifact,records)
+    fields={gid:{'_V29_SPEC_POWER_SOS_CONTEXT_EDGE_POINTS':sign*edges[cid]}
+            for cid,(gid,sign,opener,n) in target.items() if cid in edges}
+    audit.update(status='PASS' if fields else 'HOLD_NO_POWER_SOS_LIVE_EDGES',
+        schedule_holds=holds,final_counts=final_counts,live_holds=dict(skips),
+        games_with_edges=len(fields),current_year_final_rows=len(records)-len(target),
+        live_inputs={gid:{'cfbd_game_id':cid,'home_open_spread':opener,'verified_opening_books':n,
+             'home_edge_points':fields[gid]['_V29_SPEC_POWER_SOS_CONTEXT_EDGE_POINTS']}
+             for cid,(gid,sign,opener,n) in target.items() if gid in fields})
+    return fields,audit
+
+
 def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, bucket,
                                  bq_client=None, horizon_days=7, now=None):
     """Evaluate the published full-history library with its pinned atom provider."""
@@ -4066,6 +4282,16 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
         opener=openers.get((gid,mkt,book,q['line'],q['odds'],stamp,kick))
         if opener is not None:
             opening_spreads[gid].append((stamp,book,kick,opener))
+    power_fields={}
+    if bq_client is not None and pairs and any(
+            'SPEC_POWER_SOS_CONTEXT_EDGE_OPP_2PLUS' in r['atoms'] for r in rules):
+        try:
+            power_fields,audit['power_sos_specialist']=_v55_power_live_inputs(
+                bq_client,storage_client,bucket,at,{gid:fixtures[gid] for gid,_ in pairs},
+                features,recorded_first_opening_references)
+        except Exception as exc:
+            audit['power_sos_specialist']={'status':'HOLD_POWER_SOS_SPECIALIST',
+                'error':type(exc).__name__+':'+str(exc)[:500],'bet_authority':0}
     try:
         from ncaaf_v55_research import add_pathi_football_key_features as pathi_generator
     except ImportError as exc:
@@ -4261,6 +4487,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                         pt_games.add(gid)
                         pt_ref=ref
                         pt_slate=slate
+            row.update(power_fields.get(gid,{}))
             atoms={r['name']:bool(r['mask'][0]) for r in evaluate_atoms(
                 pd.DataFrame([row]).dropna(axis=1,how='all'),for_live=True,
                 market=mkt,enforce_support_floor=False)}
@@ -4469,6 +4696,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                     'pt_snapshot_matched':gid in pt_rows,
                     'pt_frozen_atom_fields':gid in pt_games,
                     'expert_context':bool(expert_refs) or any(k.startswith(('Pathi_FB_','BigAl_CF')) for k in row),
+                    'power_sos_fixed_recipe':gid in power_fields,
                     'opponent_adjusted_ypp':gid in ypp_fields,
                     'prior_meeting':bool(rivalry),
                     'verified_prior_market':'Prev_Open_Spread' in prior_market,
@@ -4554,6 +4782,12 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                         any(a.startswith(('PTIDX_','META_PT_')) for a in rule['atoms']) else {}),
                     'quote_capture_ref':q.get('quote_capture_ref') or
                         'bq://sharplogger.sharp_data.sharp_moves_master#'+sha(exact[:-1]),
+                    **({'power_sos_fixed_recipe_provenance':{
+                        'artifact_uri':audit['power_sos_specialist'].get('artifact_uri'),
+                        'history_sha256':audit['power_sos_specialist'].get('history_sha256'),
+                        'artifact_sha256':audit['power_sos_specialist'].get('artifact_sha256'),
+                        'live_input':audit['power_sos_specialist'].get('live_inputs',{}).get(gid)}}
+                       if gid in power_fields and any(a.startswith('SPEC_POWER_SOS_CONTEXT_') for a in rule['atoms']) else {}),
                     'qualification_level':'HISTORICAL_SCREEN_ONLY','capture_id':cid,'bet_authority':0})
         stats['missing_atoms']=dict(missing)
         stats['rules_by_id']={rid:{**counts,'missing_atoms':dict(rule_missing[rid])}

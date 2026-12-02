@@ -10121,4 +10121,282 @@ PATHI_ROLE_CONTEXT_COLS = (
     "Pathi_FB_Dog_TotalSpread_Gap_LE10",
 )
 
+
+# V55 fixed-recipe Power/SOS recovery. The frozen atom evaluator is untouched.
+# Original CORE Challenger V2 numeric recipe, not a new discovery run.
+V55_POWER_POWER_K=0.16
+V55_POWER_POWER_MARGIN_CAP=35.0
+V55_POWER_OFFSEASON_SHRINK=0.68
+V55_POWER_CONF_K=0.08
+V55_POWER_CONF_OFFSEASON_SHRINK=0.60
+V55_POWER_RECIPE={'type': 'NUMERIC', 'name': 'POWER_SOS_CONTEXT', 'features': ['Context_Intercept', 'Expert_TeamPower', 'Expert_OppPower', 'Expert_PowerDiff', 'Expert_TeamSOS', 'Expert_OppSOS', 'Expert_SOSDiff', 'Expert_ConferenceMemberPowerDiff', 'Expert_CrossConferenceRatingDiff', 'Expert_TeamVsConference', 'Expert_OppVsConference', 'Expert_HomeRole', 'Expert_RestDiffDays', 'Expert_SameConference', 'Expert_TeamGamesPrior', 'Expert_OppGamesPrior', 'Expert_MinGamesPrior', 'Expert_EarlyGame', 'Expert_AbsOpenMargin', 'Expert_PowerVsMarket', 'Expert_ConferenceVsMarket', 'Expert_PowerUncertainty'], 'alpha': 96.0, 'blend': 0.75}
+V55_POWER_KEY='research/ncaaf/v55/power_sos_fixed_recipe/v1/specialist.pkl'
+V55_POWER_SCHEMA='V55_POWER_SOS_CFBD_REFIT_2022_2025_V1'
+
+def _v55_power_num(df: pd.DataFrame, col: str) -> pd.Series:
+    if col not in df.columns:
+        return pd.Series(np.nan, index=df.index, dtype=float)
+    return pd.to_numeric(df[col], errors="coerce")
+
+def _v55_power_safe(v, default=float("nan")):
+    try:
+        z = float(v)
+        return z if np.isfinite(z) else default
+    except Exception:
+        return default
+
+def _v55_power_norm_text(v) -> str:
+    s=str(v or "").strip().lower()
+    return "" if s in {"nan","none","<na>"} else s
+
+def _v55_power_role_home(row: pd.Series) -> float:
+    h=_v55_power_safe(row.get("Is_Home"),0.0); a=_v55_power_safe(row.get("Is_Away"),0.0); n=_v55_power_safe(row.get("Is_Neutral"),0.0)
+    if n >= 0.5: return 0.0
+    if h >= 0.5: return 1.0
+    if a >= 0.5: return -1.0
+    return 0.0
+
+def _v55_power_conference_member_mean(team_rating: dict[str,float], team_conf: dict[str,str], conf: str) -> float:
+    if not conf: return float("nan")
+    vals=[float(team_rating.get(t,0.0)) for t,c in team_conf.items() if c==conf and np.isfinite(team_rating.get(t,0.0))]
+    return float(np.mean(vals)) if vals else float("nan")
+
+def _v55_power_add_strength_context(g: pd.DataFrame) -> tuple[pd.DataFrame, list[str], dict[str,Any]]:
+    """Create prior-only team/program, SOS, conference and rest state.
+
+    The frame contains one oriented row per physical game. Ratings are recorded
+    before each game. When historical completion times are absent, release
+    outcomes after a conservative 24-hour kickoff embargo; this is a research
+    guard, not an asserted observed timestamp or certified feature vintage.
+    """
+    z=g.copy()
+    z["__orig_idx"]=np.arange(len(z))
+    z["Game_Date"]=pd.to_datetime(z.get("Game_Date"),errors="coerce",utc=True)
+    z=z.sort_values(["Game_Date","Season","Source_Game_ID"],kind="stable").reset_index(drop=True)
+
+    team_rating: dict[str,float]={}
+    team_conf: dict[str,str]={}
+    # Conference membership is schedule metadata, not an outcome. Preload each
+    # season's membership so realignment/new members are correct from Week 0.
+    season_conf_maps: dict[int,dict[str,str]]={}
+    for _,_r in z.iterrows():
+        _sy=int(_v55_power_safe(_r.get("Season"),-1)); _m=season_conf_maps.setdefault(_sy,{})
+        _t=_v55_power_norm_text(_r.get("Team_Norm")); _o=_v55_power_norm_text(_r.get("Opponent_Norm")); _tc=_v55_power_norm_text(_r.get("Conference")); _oc=_v55_power_norm_text(_r.get("Opponent_Conference"))
+        if _t and _tc: _m[_t]=_tc
+        if _o and _oc: _m[_o]=_oc
+    conf_resid: dict[str,float]={}
+    sos_sum: dict[str,float]={}; sos_n: dict[str,int]={}
+    last_date: dict[str,pd.Timestamp]={}
+    season_games: dict[str,int]={}
+    current_season=None
+    rows=[]
+    pending=[]
+
+    def release(cutoff):
+        # Original numerical updates, released only after the chronology guard.
+        # Use pregame opponent ratings for SOS and error; add deltas to current
+        # state rather than overwriting a newer update.
+        while pending and pending[0][0]<=cutoff:
+            _,gd,t,o,tc,oc,tr,orr,actual=pending.pop(0)
+            err=float(np.clip(actual-(tr-orr),-V55_POWER_POWER_MARGIN_CAP,V55_POWER_POWER_MARGIN_CAP))
+            d=V55_POWER_POWER_K*err
+            team_rating[t]=float(team_rating.get(t,0.0)+d)
+            team_rating[o]=float(team_rating.get(o,0.0)-d)
+            if tc and oc and tc!=oc:
+                cd=V55_POWER_CONF_K*err
+                conf_resid[tc]=float(conf_resid.get(tc,0.0)+cd)
+                conf_resid[oc]=float(conf_resid.get(oc,0.0)-cd)
+            sos_sum[t]=float(sos_sum.get(t,0.0)+orr); sos_n[t]=int(sos_n.get(t,0)+1)
+            sos_sum[o]=float(sos_sum.get(o,0.0)+tr); sos_n[o]=int(sos_n.get(o,0)+1)
+            season_games[t]=int(season_games.get(t,0)+1); season_games[o]=int(season_games.get(o,0)+1)
+            last_date[t]=gd; last_date[o]=gd
+
+    for _,r in z.iterrows():
+        sy=int(_v55_power_safe(r.get("Season"),-1))
+        gd=r.get('Game_Date')
+        explicit=pd.to_datetime(r.get('rating_asof_utc'),utc=True,errors='coerce')
+        cutoff=min(gd,explicit) if pd.notna(explicit) else gd
+        release(cutoff)
+        if current_season is None:
+            current_season=sy
+            team_conf.update(season_conf_maps.get(sy,{}))
+        elif sy != current_season:
+            if pending:
+                raise ValueError('POWER_SOS_SEASON_TRANSITION_WITH_UNRELEASED_FINALS')
+            team_rating={k:V55_POWER_OFFSEASON_SHRINK*float(v) for k,v in team_rating.items()}
+            conf_resid={k:V55_POWER_CONF_OFFSEASON_SHRINK*float(v) for k,v in conf_resid.items()}
+            sos_sum={}; sos_n={}; last_date={}; season_games={}
+            current_season=sy
+            team_conf.update(season_conf_maps.get(sy,{}))
+
+        t=_v55_power_norm_text(r.get("Team_Norm")); o=_v55_power_norm_text(r.get("Opponent_Norm"))
+        tc=_v55_power_norm_text(r.get("Conference")); oc=_v55_power_norm_text(r.get("Opponent_Conference"))
+        if t and tc: team_conf[t]=tc
+        if o and oc: team_conf[o]=oc
+        tr=float(team_rating.get(t,0.0)); orr=float(team_rating.get(o,0.0))
+        pwr=tr-orr
+        t_sos=(sos_sum.get(t,0.0)/sos_n[t]) if sos_n.get(t,0)>0 else np.nan
+        o_sos=(sos_sum.get(o,0.0)/sos_n[o]) if sos_n.get(o,0)>0 else np.nan
+        tcm=_v55_power_conference_member_mean(team_rating,team_conf,tc)
+        ocm=_v55_power_conference_member_mean(team_rating,team_conf,oc)
+        cavg=(tcm-ocm) if np.isfinite(tcm) and np.isfinite(ocm) else np.nan
+        cres=float(conf_resid.get(tc,0.0)-conf_resid.get(oc,0.0)) if tc and oc else np.nan
+        gd=r.get("Game_Date")
+        rt=(gd-last_date[t]).total_seconds()/86400.0 if t in last_date and pd.notna(gd) else np.nan
+        ro=(gd-last_date[o]).total_seconds()/86400.0 if o in last_date and pd.notna(gd) else np.nan
+        rest_diff=float(np.clip(rt-ro,-14.0,14.0)) if np.isfinite(rt) and np.isfinite(ro) else np.nan
+        gp_t=float(season_games.get(t,0)); gp_o=float(season_games.get(o,0))
+        mkt=_v55_power_safe(r.get("Market_Open_Margin"))
+        home=_v55_power_role_home(r)
+        same_conf=float(tc==oc) if tc and oc else np.nan
+        rec={
+            "Expert_TeamPower":tr,
+            "Expert_OppPower":orr,
+            "Expert_PowerDiff":pwr,
+            "Expert_TeamSOS":t_sos,
+            "Expert_OppSOS":o_sos,
+            "Expert_SOSDiff":t_sos-o_sos if np.isfinite(t_sos) and np.isfinite(o_sos) else np.nan,
+            "Expert_ConferenceMemberPowerDiff":cavg,
+            "Expert_CrossConferenceRatingDiff":cres,
+            "Expert_TeamVsConference":tr-tcm if np.isfinite(tcm) else np.nan,
+            "Expert_OppVsConference":orr-ocm if np.isfinite(ocm) else np.nan,
+            "Expert_HomeRole":home,
+            "Expert_RestDiffDays":rest_diff,
+            "Expert_SameConference":same_conf,
+            "Expert_TeamGamesPrior":gp_t,
+            "Expert_OppGamesPrior":gp_o,
+            "Expert_MinGamesPrior":min(gp_t,gp_o),
+            "Expert_EarlyGame":float(min(gp_t,gp_o)<=1.0),
+            "Expert_OpenMargin":mkt,
+            "Expert_AbsOpenMargin":abs(mkt) if np.isfinite(mkt) else np.nan,
+            "Expert_FavoriteRole":float(mkt>0) if np.isfinite(mkt) else np.nan,
+            "Expert_PowerVsMarket":pwr-mkt if np.isfinite(mkt) else np.nan,
+            "Expert_ConferenceVsMarket":cavg-mkt if np.isfinite(cavg) and np.isfinite(mkt) else np.nan,
+            "Expert_PowerUncertainty":1.0/np.sqrt(1.0+min(gp_t,gp_o)),
+        }
+        rows.append(rec)
+
+        # Queue the final after recording the pregame state. Never update
+        # another game's features with a simultaneous or overlapping result.
+        actual=_v55_power_safe(r.get("Actual_Margin"))
+        if np.isfinite(actual) and t and o:
+            pending.append((gd+pd.Timedelta(hours=24),gd,t,o,tc,oc,tr,orr,actual))
+
+    expert=pd.DataFrame(rows,index=z.index)
+    for c in expert.columns: z[c]=pd.to_numeric(expert[c],errors="coerce")
+    z=z.sort_values("__orig_idx").drop(columns=["__orig_idx"]).reset_index(drop=True)
+    cols=list(expert.columns)
+    cov={c:float(pd.to_numeric(z[c],errors="coerce").notna().mean()) for c in cols}
+    return z,cols,{"feature_count":len(cols),"coverage":cov,"power_k":V55_POWER_POWER_K,"offseason_shrink":V55_POWER_OFFSEASON_SHRINK,"conference_k":V55_POWER_CONF_K}
+
+def _v55_power_new_numeric_models(alpha: float):
+    from sklearn.pipeline import Pipeline
+    from sklearn.impute import SimpleImputer
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.linear_model import Ridge
+    from sklearn.ensemble import HistGradientBoostingRegressor
+    ridge=Pipeline([
+        ("imputer",SimpleImputer(strategy="median",add_indicator=True)),
+        ("scale",StandardScaler()),
+        ("ridge",Ridge(alpha=float(alpha))),
+    ])
+    hgb=Pipeline([
+        ("imputer",SimpleImputer(strategy="median",add_indicator=False)),
+        ("hgb",HistGradientBoostingRegressor(
+            loss="squared_error",learning_rate=0.03,max_iter=160,max_leaf_nodes=12,max_depth=3,
+            min_samples_leaf=35,l2_regularization=6.0,random_state=2605,
+        )),
+    ])
+    return ridge,hgb
+
+
+def v55_power_context(records):
+    """Original feature equations with a historical overlap embargo."""
+    frame=pd.DataFrame(records)
+    if frame.empty:
+        raise ValueError('POWER_SOS_NO_GAMES')
+    if frame.duplicated(['Season','Source_Game_ID']).any():
+        raise ValueError('POWER_SOS_DUPLICATE_GAME')
+    if pd.to_datetime(frame['Game_Date'],utc=True,errors='coerce').isna().any():
+        raise ValueError('POWER_SOS_INVALID_KICKOFF')
+    frame['Context_Intercept']=0.0
+    context,_,_=_v55_power_add_strength_context(frame)
+    return context
+
+
+def v55_power_fit(records):
+    """One fixed fit only, on CFBD finals and explicitly archived openers."""
+    if any(int(r['Season']) not in (2022,2023,2024,2025) for r in records):
+        raise ValueError('POWER_SOS_TRAINING_SEASON_OUTSIDE_SEAL')
+    context=v55_power_context(records)
+    features=V55_POWER_RECIPE['features']
+    y=pd.to_numeric(context.Actual_Margin,errors='coerce')-pd.to_numeric(context.Market_Open_Margin,errors='coerce')
+    good=np.isfinite(y)
+    counts=context.loc[good].groupby('Season').size().to_dict()
+    if set(counts)!={2022,2023,2024,2025} or min(counts.values())<100:
+        raise ValueError('POWER_SOS_INSUFFICIENT_YEAR_COVERAGE:'+str(counts))
+    X=context.loc[good,features]
+    if not X.notna().any(axis=0).all():
+        raise ValueError('POWER_SOS_ALL_NULL_TRAINING_FEATURE:'+str(X.columns[~X.notna().any()].tolist()))
+    import sklearn
+    from threadpoolctl import threadpool_limits
+    ridge,hgb=_v55_power_new_numeric_models(96.0)
+    with threadpool_limits(limits=2):
+        ridge.fit(X,y.loc[good].to_numpy(float)); hgb.fit(X,y.loc[good].to_numpy(float))
+    return {'schema':V55_POWER_SCHEMA,'recipe':V55_POWER_RECIPE,'ridge':ridge,'hgb':hgb,
+            'history':records,'training_counts':counts,'training_end_season':2025,
+            'source_policy':'CFBD_GAMES_AND_EXPLICIT_CFBD_PROVIDER_SPREAD_OPEN',
+            'chronology_policy':'HISTORICAL_KICKOFF_PLUS_24H_EMBARGO__LIVE_FINALS_VISIBLE_AT_AUDIT',
+            'sklearn_version':sklearn.__version__,
+            'bet_authority':0,'history_sha256':digest(records)}
+
+
+def v55_power_edges(artifact, records):
+    if artifact.get('schema')!=V55_POWER_SCHEMA or artifact.get('recipe')!=V55_POWER_RECIPE or artifact.get('training_end_season')!=2025 or artifact.get('bet_authority')!=0:
+        raise ValueError('POWER_SOS_ARTIFACT_CONTRACT_MISMATCH')
+    if artifact.get('chronology_policy')!='HISTORICAL_KICKOFF_PLUS_24H_EMBARGO__LIVE_FINALS_VISIBLE_AT_AUDIT':
+        raise ValueError('POWER_SOS_CHRONOLOGY_POLICY_MISMATCH')
+    if any(int(r['Season'])!=2026 for r in records):
+        raise ValueError('POWER_SOS_LIVE_SEASON_OUTSIDE_SCOPE')
+    if digest(artifact['history'])!=artifact.get('history_sha256'):
+        raise ValueError('POWER_SOS_HISTORY_HASH_MISMATCH')
+    context=v55_power_context(artifact['history']+records)
+    future=context.loc[context['Actual_Margin'].isna() & context['Season'].eq(2026) & context['Market_Open_Margin'].notna()]
+    if future.empty:return {}
+    X=future[V55_POWER_RECIPE['features']]
+    from threadpoolctl import threadpool_limits
+    with threadpool_limits(limits=2):
+        pred=.75*artifact['ridge'].predict(X)+.25*artifact['hgb'].predict(X)
+    return {str(gid):float(edge) for gid,edge in zip(future.Source_Game_ID,pred) if np.isfinite(edge)}
+
+
+def v55_power_load(storage_client,bucket):
+    import pickle, sklearn
+    blob=storage_client.bucket(bucket).blob(V55_POWER_KEY)
+    if not blob.exists():return None
+    blob.reload()
+    generation=blob.generation
+    payload=blob.download_as_bytes(if_generation_match=generation)
+    sha=hashlib.sha256(payload).hexdigest()
+    if sha!=(blob.metadata or {}).get('sha256'):
+        raise ValueError('POWER_SOS_ARTIFACT_SHA256_MISMATCH')
+    artifact=pickle.loads(payload)  # trusted project-owned immutable artifact
+    artifact['artifact_sha256']=sha
+    if artifact.get('schema')!=V55_POWER_SCHEMA or artifact.get('recipe')!=V55_POWER_RECIPE:
+        raise ValueError('POWER_SOS_ARTIFACT_SCHEMA_MISMATCH')
+    if artifact.get('sklearn_version')!=sklearn.__version__:
+        raise ValueError('POWER_SOS_SKLEARN_VERSION_MISMATCH')
+    return artifact
+
+
+def v55_power_publish(storage_client,bucket,artifact):
+    import pickle
+    payload=pickle.dumps(artifact,protocol=4)
+    blob=storage_client.bucket(bucket).blob(V55_POWER_KEY)
+    blob.metadata={'sha256':hashlib.sha256(payload).hexdigest(),'schema':V55_POWER_SCHEMA}
+    # Never replace an existing specialist, even with the explicit fit flag.
+    blob.upload_from_string(payload,content_type='application/octet-stream',if_generation_match=0)
+    return v55_power_load(storage_client,bucket)
+
+
 if __name__=='__main__':raise SystemExit(main())
