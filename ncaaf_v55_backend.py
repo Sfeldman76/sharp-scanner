@@ -3493,6 +3493,25 @@ def _v55_cfbd_collect_complete_sources(season, token, *, reader=None, now=None):
         for ep in ('/ppa/players/season','/player/usage'):
             pull(ep,{**national,'team':school})
         pull('/roster',{'year':prior,'team':school})
+    # Evidence-only requests. Unfiltered production is NOT a substitute for
+    # the frozen garbage-time-filtered fields. Positive play stats are not snaps.
+    for t in sorted({'georgia','indiana'} & schools.keys()):
+        school=schools[t]
+        for ep in ('/ppa/players/season','/player/usage'):
+            pull(ep,{'year':prior,'excludeGarbageTime':'false','team':school})
+        pull('/stats/player/season',{'year':prior,'team':school,'seasonType':'both'})
+    # Request player-linked play stats only for unresolved targeted transfers
+    # with verified athlete identities. API caps results at 2,000; no absence inference.
+    if starts and portal_rows:
+        current_index={_v55_cfbd_request_key(r['endpoint'],r['params']):r for r in responses}
+        _,identity=_v55_portal_identity_values(pd.json_normalize(portal_rows,sep='.'),
+            pd.json_normalize(rows('/ppa/players/season',national),sep='.'),
+            pd.json_normalize(rows('/player/usage',national),sep='.'),current_index,prior,min(starts))
+        wanted={(r['origin'],r['athlete_id']) for r in identity['target_and_conflict_player_details']
+            if r['origin'] in ('georgia','indiana') and r['athlete_id'] and str(r['athlete_id']).isdigit()
+            and any(v=='NO_RECORDED_PRODUCTION_UNVERIFIED' for v in r['states'].values())}
+        for t,aid in sorted(wanted):
+            if t in schools:pull('/plays/stats',{'year':prior,'team':schools[t],'athleteId':int(aid),'seasonType':'both'})
     # SP's national response contains non-FBS labels, so absence alone does
     # not certify its scope. Request the specific newly promoted FBS school.
     current=rows('/teams/fbs',{'year':season})
@@ -3635,16 +3654,23 @@ def _v55_cfbd_source_team_classification(index,season):
     return {t:next(iter(cs)) if len(cs)==1 else 'CLASSIFICATION_CONFLICT' for t,cs in seen.items()}
 
 
+def _v55_cfbd_rating_row_identity(row,year):
+    # CFBD team SP/CORE/FPI response schema identifies the team and year.
+    # Never attribute a national-average row to the requested school.
+    if num(row.get('year',row.get('season'))) != year:return ''
+    return _v55_cfbd_school_key(row.get('team'))
+
+
 def _v55_cfbd_rating_source_state(index,year,team,ep,raw,classification):
     r=_v55_cfbd_full_response(index,ep,{'year':year})
     if not r:return 'SOURCE_NOT_INGESTED'
     if r.get('status')=='SOURCE_REQUEST_FAILED':return 'SOURCE_REQUEST_FAILED'
     rows=r.get('rows',[])
-    matched=[x for x in rows if _v55_cfbd_school_key(x.get('team'))==team]
+    matched=[x for x in rows if _v55_cfbd_rating_row_identity(x,year)==team]
     for e in index.values():
         q=e.get('params',{})
         if e.get('endpoint')==ep and q.get('year')==year and _v55_cfbd_school_key(q.get('team'))==team and e.get('status')=='SUCCESS':
-            matched.extend(x for x in e['rows'] if _v55_cfbd_school_key(x.get('team'))==team)
+            matched.extend(x for x in e['rows'] if _v55_cfbd_rating_row_identity(x,year)==team)
     if matched:
         if ep=='/ratings/core':
             weeks=[num(x.get('throughWeek')) for x in matched]
@@ -3668,8 +3694,42 @@ def _v55_cfbd_rating_source_state(index,year,team,ep,raw,classification):
         if len(specific)==1 and specific[0].get('status')=='SUCCESS_EMPTY':
             return 'STRUCTURAL_UNAVAILABLE_IN_VERIFIED_RESPONSE'
         if specific and any(e.get('status')=='SOURCE_REQUEST_FAILED' for e in specific):return 'SOURCE_REQUEST_FAILED'
+        if specific and all(e.get('status') in ('SUCCESS','SUCCESS_EMPTY') for e in specific):
+            returned=[p for e in specific for p in e.get('rows',[])]
+            # SP sometimes returns a league aggregate. This is not the team rating.
+            if returned and all(_v55_cfbd_rating_row_identity(p,year) in ('nationalaverage','fbsaverage','average') for p in returned):
+                return 'SOURCE_TEAM_OMITTED_TARGETED_RESPONSE_AGGREGATE_ONLY'
+            if returned:return 'SOURCE_TARGETED_RESPONSE_IDENTITY_MISMATCH'
         return 'SOURCE_TEAM_ABSENT_VERIFIED_FCS_SCOPE_UNCERTIFIED' 
     return 'SOURCE_TEAM_ABSENT_UNVERIFIED'
+
+
+def _v55_portal_participation_evidence(index,year,detail):
+    team=_v55_cfbd_school_key(detail['origin']); aid=_v55_live_id(detail.get('athlete_id'))
+    result={'status':'UNVERIFIED_MISSING','eligible_zero_certified':False,'sources':[]}
+    for e in index.values():
+        q=e.get('params',{}); ep=e.get('endpoint')
+        if q.get('year')!=year or _v55_cfbd_school_key(q.get('team'))!=team:continue
+        if ep not in ('/ppa/players/season','/player/usage','/stats/player/season','/plays/stats'):continue
+        if ep in ('/ppa/players/season','/player/usage') and q.get('excludeGarbageTime')!='false':continue
+        if ep=='/plays/stats' and _v55_live_id(q.get('athleteId'))!=aid:continue
+        matches=[]
+        for p in e.get('rows',[]):
+            ids={_v55_live_id(p.get(k)) for k in ('athleteId','playerId','id')}-{''}
+            if not aid or ids!={aid} or _v55_cfbd_school_key(p.get('team'))!=team:continue
+            if any(k in p and num(p[k])!=year for k in ('season','year')):continue
+            matches.append(p)
+        rec={'endpoint':ep,'params':q,'status':e.get('status'),'response_rows':e.get('row_count'),
+             'matched_rows':len(matches),'stat_types':sorted({s(p.get('statType') or p.get('stat_type') or p.get('category')) for p in matches}-{''}),
+             'potentially_truncated':ep=='/plays/stats' and (e.get('row_count') or 0)>=2000}
+        if ep in ('/ppa/players/season','/player/usage'):
+            rec['observations']=matches
+        result['sources'].append(rec)
+    if any(r['matched_rows'] and r['endpoint'] in ('/ppa/players/season','/player/usage') for r in result['sources']):
+        result['status']='UNFILTERED_PRODUCTION_PRESENT_FILTERED_ABSENCE_UNRESOLVED'
+    elif any(r['matched_rows'] for r in result['sources']):result['status']='RECORDED_ACTIVITY_PRESENT_ELIGIBLE_PRODUCTION_UNVERIFIED'
+    elif result['sources']:result['status']='NO_MATCHED_ACTIVITY_NOT_PROOF_OF_ZERO'
+    return result
 
 
 def _v55_portal_identity_values(portal, ppa, usage, index, year, cutoff):
@@ -3742,6 +3802,8 @@ def _v55_portal_identity_values(portal, ppa, usage, index, year, cutoff):
             states[metric]=state;counts[state]+=1
         if t in ('georgia','indiana') or 'SOURCE_CONFLICT' in states.values():
             detail.append({'origin':t,'destination':clean(r.get('destination')),'player':n,'athlete_id':i or None,'explicit_portal_athlete_id':explicit or None,'states':states,'values':values[ix]})
+    for d in detail:
+        d['participation_evidence']=_v55_portal_participation_evidence(index,year,d)
     return values,{'counts':dict(counts),'target_and_conflict_player_details':detail,'no_production_is_not_zero':True,'ranking_population_recomputed':True,'historical_vintage_certified':False}
 
 
@@ -3843,7 +3905,23 @@ def _v55_raw_cfbd_recovery(bq, fixtures, features, seasons, at, static, complete
             if full_inputs and any(e.get('endpoint')=='/roster' and e.get('status')=='SUCCESS' and e.get('params',{}).get('year')==y-1 for e in complete_sources.values()):
                 resolved,report['portal_player_identity_recovery']=_v55_portal_identity_values(portal,ppa,usage,complete_sources,y-1,min(starts))
                 report['portal_duplicate_key_policy']='EXACT_ATHLETE_ID_OR_UNAMBIGUOUS_NAME_CONFLICTS_UNKNOWN'
-            rebuilt=_v55_raw_build_portal_features(portal,y,ppa,usage,pd.Timestamp(min(starts)),resolved_values=resolved)
+            rebuilt=_v55_raw_build_portal_features(portal,y,ppa,usage,pd.Timestamp(min(starts)))
+            if resolved is not None:
+                corrected=_v55_raw_build_portal_features(portal,y,ppa,usage,pd.Timestamp(min(starts)),resolved_values=resolved)
+                def records(frame):
+                    return [{k:(v if k=='Team_Key' else num(v)) for k,v in r.items()} for r in frame.to_dict('records')]
+                original_records=records(rebuilt); corrected_records=records(corrected)
+                old_by={r['Team_Key']:r for r in original_records}
+                differences=[]
+                for r in corrected_records:
+                    old=old_by.get(r['Team_Key'],{})
+                    fields={k:{'original':old.get(k),'corrected':r.get(k)} for k in portal_fields if old.get(k)!=r.get(k)}
+                    if fields:differences.append({'team':r['Team_Key'],'fields':fields})
+                report['portal_corrected_identity_candidate']={'status':'RESEARCH_ONLY_NOT_APPLIED_TO_FROZEN_RULES',
+                    'original_population_sha256':sha(original_records),'corrected_population_sha256':sha(corrected_records),
+                    'population_team_count':len(corrected_records),'differences':differences,
+                    'corrected_population':corrected_records,'historical_vintage_certified':False}
+                report['portal_duplicate_key_policy']='ORIGINAL_RECIPE_FOR_FROZEN_SCREEN__IDENTITY_CORRECTED_SEPARATE_RESEARCH'
             # Require agreement with populated original fields before using a
             # reconstructed season percentile from a potentially partial archive.
             matches=0; conflicts=0; candidates={}; full_candidates={}; details={}
@@ -3893,7 +3971,7 @@ def _v55_raw_cfbd_recovery(bq, fixtures, features, seasons, at, static, complete
             by_team=defaultdict(lambda:defaultdict(set))
             for params,payload,seen in allrows[y-1,ep]:
                 if params.get('year')!=y-1 or set(params)-{'year','team'}:continue
-                t=_v55_cfbd_school_key(payload.get('team'))
+                t=_v55_cfbd_rating_row_identity(payload,y-1)
                 if 'team' in params and _v55_cfbd_school_key(params['team'])!=t:continue
                 val=num(payload.get(raw)); week=num(payload.get('throughWeek')) if ep.endswith('/core') else 0
                 if t in teams and val is not None and week is not None:by_team[t][week].add(val)
@@ -3902,6 +3980,12 @@ def _v55_raw_cfbd_recovery(bq, fixtures, features, seasons, at, static, complete
                 vals=ws[max(ws)]
                 if len(vals)==1:put(y,t,{field:next(iter(vals))});recovered+=1
             report[ep]={'teams_with_unambiguous_value':recovered,'missing_teams':sorted(teams-set(t for t,ws in by_team.items() if len(ws[max(ws)])==1))}
+            report[ep]['team_specific_response_details']=[{'requested_team':q.get('team'),
+                'status':e.get('status'),'rows':[{'team':p.get('team'),'year':p.get('year'),
+                'rating_value':num(p.get(raw)),'identity_matches':_v55_cfbd_rating_row_identity(p,y-1)==_v55_cfbd_school_key(q.get('team')),
+                'payload_keys':sorted(p)} for p in e.get('rows',[])]}
+                for e in complete_sources.values() if e.get('endpoint')==ep
+                and (q:=e.get('params',{})).get('year')==y-1 and q.get('team')]
             report[ep]['source_availability_by_team']={t:_v55_cfbd_rating_source_state(
                 complete_sources,y-1,t,ep,raw,prior_classes.get(t)) for t in sorted(teams)}
             for t in teams:
