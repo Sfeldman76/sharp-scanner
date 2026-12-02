@@ -1948,7 +1948,7 @@ def v55_observed_openers(bq_client, board, quotes, *, now, horizon_days, trace_l
     quoted=[ts for ts in quoted if ts]
     if not quoted:
         return {},{'status':'NO_VERIFIED_QUOTES'}
-    lookback_days=21 if as_of else 0
+    lookback_days=90 if as_of else 0
     first=min(quoted)-timedelta(days=lookback_days)
     cfg=bigquery.QueryJobConfig(query_parameters=[
         bigquery.ScalarQueryParameter('now','TIMESTAMP',now),
@@ -1990,7 +1990,13 @@ def v55_observed_openers(bq_client, board, quotes, *, now, horizon_days, trace_l
         for key, identity in wanted.items():
             # Ordered fixture and kickoff identify the event. Book and outcome
             # keep the opener on the same side of the same sportsbook market.
-            as_of_targets[(*key[:5],key[-1])].append((key,identity))
+            as_of_targets[(*key[:5],key[-1])].append((key,identity,1))
+            # Explicit same-book away opener can establish the signed home
+            # opener for an already verified two-sided current spread. Any
+            # disagreement with the recorded home opener holds the quote.
+            if key[2]=='spreads' and key[3]==key[0]:
+                as_of_targets[(key[0],key[1],key[2],key[1],key[4],key[-1])].append((key,identity,-1))
+    opposite_matches=set()
     exact_matches=set()
     captures=defaultdict(lambda:defaultdict(set))
     recorded_lines=defaultdict(set)
@@ -2014,10 +2020,14 @@ def v55_observed_openers(bq_client, board, quotes, *, now, horizon_days, trace_l
             if fixture in requested_fixtures and home and away and home!=away and book and side in expected_sides:
                 captures[fixture,mkt,book,kick,captured][side].add(opener)
                 recorded_lines[fixture,mkt,book,kick,side].add(opener)
-        for expected, identity in as_of_targets.get((*key[:5],key[-1]),()):
+        for expected, identity, sign in as_of_targets.get((*key[:5],key[-1]),()):
             if expected[-2] is None or captured>expected[-2]:
                 continue
-            candidates[identity].add(opener)
+            if expected[2]=='spreads' and (abs(opener)>100 or round(opener*2)!=opener*2):
+                continue
+            candidates[identity].add(sign*opener)
+            if sign==-1:
+                opposite_matches.add(identity)
             if key==expected:
                 exact_matches.add(identity)
     matched={key:next(iter(lines)) for key,lines in candidates.items() if len(lines)==1}
@@ -2030,6 +2040,7 @@ def v55_observed_openers(bq_client, board, quotes, *, now, horizon_days, trace_l
         audit.update(join_policy='RECORDED_SAME_FIXTURE_BOOK_SIDE_AS_OF_QUOTE',
                      opener_lookback_days=lookback_days,
                      matched_without_exact_current_snapshot=len(matched.keys()-exact_matches),
+                     matched_with_recorded_opposite_side=len(matched.keys() & opposite_matches),
                      missing_opener_quotes=len(wanted)-len(candidates))
     if paired_reference is not None or paired_first_reference is not None:
         fixture_ids=defaultdict(list)
@@ -2301,7 +2312,7 @@ def _v55_snapshot_prior_market(bq_client, targets, seasons, at):
       FROM expanded AS h
       JOIN expanded AS a USING (season, game_id, market, book, home, away, quote_start)
       WHERE h.outcome = h.home AND a.outcome = a.away
-        AND ABS(TIMESTAMP_DIFF(h.observed, a.observed, MICROSECOND)) <= 120000000
+        AND ABS(TIMESTAMP_DIFF(h.observed, a.observed, MICROSECOND)) <= 900000000
         AND (
           (h.market = 'spreads' AND h.opener BETWEEN -100 AND 100
             AND ABS(h.opener + a.opener) < 0.000001)
@@ -2333,6 +2344,11 @@ def _v55_snapshot_prior_market(bq_client, targets, seasons, at):
     ),
     pairs AS (
       SELECT * FROM synchronous_pairs
+      QUALIFY pair_gap <= 120000000 OR
+        MIN(pair_gap) OVER (PARTITION BY season, game_id, market) > 120000000
+    ),
+    all_pairs AS (
+      SELECT * FROM pairs
       UNION DISTINCT SELECT * FROM invariant_pairs
     ),
     ranked AS (
@@ -2341,7 +2357,7 @@ def _v55_snapshot_prior_market(bq_client, targets, seasons, at):
         MAX(home_opener) OVER (PARTITION BY season, game_id, market) AS home_opener_max,
         MIN(home_latest_spread) OVER (PARTITION BY season, game_id, market) AS latest_spread_min,
         MAX(home_latest_spread) OVER (PARTITION BY season, game_id, market) AS latest_spread_max
-      FROM pairs
+      FROM all_pairs
       QUALIFY DENSE_RANK() OVER (
         PARTITION BY season, game_id, market
         ORDER BY IF(market = 'spreads', pair_at, NULL) ASC,
@@ -2462,6 +2478,7 @@ def _v55_miner_prior_market_context(bq_client, fixtures, seasons, at, teams, hel
             prior_home=None
             prior_moneyline_role=None
             prior_role_from_bounds=False
+            prior_role_from_latest_bounds=False
             for index,(played,game_id,points,conceded) in enumerate(prior[:10]):
                 if index+1<len(prior) and played==prior[index+1][0]:
                     break
@@ -2500,6 +2517,10 @@ def _v55_miner_prior_market_context(bq_client, fixtures, seasons, at, teams, hel
                     latest_bounds=snapshot.get('latest_spread_bounds')
                     if latest_bounds:
                         low,high=latest_bounds
+                        if snapshot_opener is None and prior_moneyline_role is None and (high<0 or low>0 or low==high==0):
+                            prior_moneyline_role=(int(high<0),int(low>0))
+                            prior_role_from_latest_bounds=True
+                            status['latest_prior_sides_with_invariant_paired_spread_role']+=1
                         if low>-19 or high<=-19:
                             state[prefix+'Verified_Prev_Spread_LE_NEG19']=int(high<=-19)
                             status['latest_prior_sides_with_invariant_19pt_band']+=1
@@ -2567,6 +2588,8 @@ def _v55_miner_prior_market_context(bq_client, fixtures, seasons, at, teams, hel
                                   prefix+'Prev_Is_ML_Dog':dog})
                     if prior_role_from_bounds:
                         state[prefix+'Prior_Role_From_Verified_Opener_Bounds']=1
+                    elif prior_role_from_latest_bounds:
+                        state[prefix+'Prior_Role_From_Verified_Paired_Spread_Bounds']=1
                     else:
                         state[prefix+'Prior_Role_From_Verified_Moneyline']=1
                         status['latest_prior_sides_with_moneyline_role_fallback']+=1
@@ -3062,8 +3085,19 @@ def _v55_miner_travel_inputs(bq_client, fixtures, features, seasons, at, provide
         # Board IDs are not interchangeable with CFBD IDs. A fallback must
         # still be unique on ordered schools and a verified game date.
         choices=exact if exact else [r for day in days for r in by_pair.get((season,day,home,away),())]
-        matching_team=[r for r in choices if home in r[2] and away in r[3]]
+        matching_team=[r for r in choices if home in r[2] and away in r[3]
+                       and home not in r[3] and away not in r[2]]
+        # Only an exact CFBD ID and an explicitly neutral destination permit
+        # reorientation. Non-neutral reversed rows may describe the wrong venue.
+        reversed_team=[r for r in exact if r[1] in days and home in r[3]
+                       and away in r[2] and home not in r[2] and away not in r[3]
+                       and r[4][8]==1 and r[4][9]==1]
         valid={(g,values) for g,day,h,a,values in matching_team if day in days}
+        for g,day,h,a,values in reversed_team:
+            swapped=tuple(values[i] for i in (1,0,3,2,5,4,7,6,8,9))
+            valid.add((g,swapped))
+        if reversed_team and len(valid)==1:
+            counts['neutral_exact_id_orientation_recovered']+=1
         if len(valid)!=1:
             if not game_id:
                 why='NO_VERIFIED_CFBD_GAME_ID'
@@ -3083,6 +3117,9 @@ def _v55_miner_travel_inputs(bq_client, fixtures, features, seasons, at, provide
                     'season':season,'board_home':home,'board_away':away,
                     'candidate_rows':len(choices),'exact_id_rows':len(exact),
                     'candidate_days':sorted({r[1] for r in choices})[:6],
+                    'candidate_home_keys':sorted({v for r in choices for v in r[2]}),
+                    'candidate_away_keys':sorted({v for r in choices for v in r[3]}),
+                    'candidate_neutral_flags':sorted({str(r[4][8]) for r in choices}),
                     'expected_days':sorted(days),'reason':why,
                 })
             continue
@@ -3136,39 +3173,60 @@ V55_CFBD_STATIC_RECOVERY_FIELDS=frozenset((
 
 
 def _v55_miner_static_prior_inputs(bq_client, fixtures, seasons, at):
-    """Recover only invariant season-level fields; never reuse an earlier Elo."""
+    """Recover invariant preseason fields only, with cross-source agreement.
+
+    CFBD archive tables are consulted solely for named season-static priors
+    on already elapsed games; never for current Elo, game outcomes, or dynamic
+    postgame statistics. No cross-season substitution or missing-as-zero.
+    """
     from google.cloud import bigquery
-    table='sharplogger.sharp_data.ncaaf_cfbd_miner_features_v1'
-    schema={f.name for f in bq_client.get_table(table).schema}
-    fields=sorted(V55_CFBD_STATIC_RECOVERY_FIELDS & schema)
-    if not fields:
-        return {}, {'status':'NO_STATIC_FIELDS','source':table}
+    sources=('ncaaf_cfbd_miner_features_v1','ncaaf_cfbd_miner_features_postgame_v1',
+             'ncaaf_cfbd_archive_research_v1')
     teams={team for fixture in fixtures.values() for team in _v55_board_fixture_identity(fixture)[1:3] if team}
     if not teams or not seasons:
-        return {}, {'status':'NO_TARGET_TEAMS','source':table}
+        return {}, {'status':'NO_TARGET_TEAMS'}
+    aliases={'olemississippi':'olemiss','southernmississippi':'southernmiss',
+             'northcarolinastate':'ncstate','texasaandm':'texasam'}
+    keys=sorted(teams | {k for k,v in aliases.items() if v in teams})
     config=bigquery.QueryJobConfig(query_parameters=[
         bigquery.ArrayQueryParameter('seasons','INT64',sorted(seasons)),
-        bigquery.ArrayQueryParameter('teams','STRING',sorted(teams)),
+        bigquery.ArrayQueryParameter('teams','STRING',keys),
         bigquery.ScalarQueryParameter('at','TIMESTAMP',at)])
-    cols=','.join('`'+field+'`' for field in fields)
-    query=f"""SELECT Season, Team_Key, Game_ID, Game_Date, {cols}
-        FROM `{table}` WHERE Season IN UNNEST(@seasons) AND Game_Date < @at
-        AND REGEXP_REPLACE(NORMALIZE_AND_CASEFOLD(CAST(Team_Key AS STRING), NFKD), r'[^a-z0-9]', '') IN UNNEST(@teams)"""
-    candidates=defaultdict(lambda:defaultdict(set))
-    for r in bq_client.query(query,job_config=config).result():
-        season=num(r['Season']); team=_v55_cfbd_school_key(r['Team_Key'])
-        if season not in seasons or team not in teams or not clock(r['Game_Date']) or clock(r['Game_Date'])>=at:
-            continue
-        for field in fields:
-            value=num(r[field])
-            if value is not None:
-                candidates[season,team][field].add(value)
+    candidates=defaultdict(lambda:defaultdict(set)); source_audit={}
+    for name in sources:
+        table='sharplogger.sharp_data.'+name
+        try:
+            schema={f.name for f in bq_client.get_table(table).schema}
+            fields=sorted(V55_CFBD_STATIC_RECOVERY_FIELDS & schema)
+            if not fields or not {'Season','Team_Key','Game_Date'}<=schema:
+                source_audit[name]={'status':'FIELDS_UNAVAILABLE'};continue
+            cols=','.join('`'+field+'`' for field in fields)
+            query=f"""SELECT Season, Team_Key, Game_Date, {cols}
+                FROM `{table}` WHERE SAFE_CAST(Season AS INT64) IN UNNEST(@seasons)
+                AND SAFE_CAST(Game_Date AS TIMESTAMP) < @at
+                AND REGEXP_REPLACE(NORMALIZE_AND_CASEFOLD(CAST(Team_Key AS STRING), NFKD), r'[^a-z0-9]', '') IN UNNEST(@teams)"""
+            count=Counter()
+            for r in bq_client.query(query,job_config=config).result():
+                season=num(r['Season']); team=_v55_cfbd_school_key(r['Team_Key'])
+                if season not in seasons or team not in teams or not clock(r['Game_Date']) or clock(r['Game_Date'])>=at:
+                    continue
+                for field in fields:
+                    value=num(r[field])
+                    if value is not None:
+                        candidates[season,team][field].add(value);count[field]+=1
+            source_audit[name]={'status':'READ','observations_by_field':dict(count)}
+        except Exception as exc:
+            source_audit[name]={'status':'HOLD_SOURCE_READ','error':type(exc).__name__+':'+str(exc)[:180]}
     out={key:{field:next(iter(values)) for field,values in data.items() if len(values)==1}
          for key,data in candidates.items()}
-    return out, {'status':'READ','source':table,'shadow_only':True,
+    return out, {'status':'READ' if any(v.get('status')=='READ' for v in source_audit.values()) else 'HOLD_STATIC_SOURCES',
+                 'source':'CFBD_SEASON_STATIC_PRIORS_ONLY','sources':source_audit,'shadow_only':True,
                  'historical_feature_vintage_certified':False,
                  'coverage_by_field':dict(Counter(field for data in out.values() for field in data)),
-                 'conflict_by_field':dict(Counter(field for data in candidates.values() for field,values in data.items() if len(values)>1))}
+                 'conflict_by_field':dict(Counter(field for data in candidates.values() for field,values in data.items() if len(values)>1)),
+                 'missing_by_team':[{'season':int(y),'team':t,'fields':sorted(V55_CFBD_STATIC_RECOVERY_FIELDS-set(out.get((y,t),{})))}
+                                    for y in sorted(seasons) for t in sorted(teams)
+                                    if V55_CFBD_STATIC_RECOVERY_FIELDS-set(out.get((y,t),{}))]}
 
 
 def _v55_miner_fill_matchup_fields(row,team,opponent):
