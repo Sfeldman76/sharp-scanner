@@ -5,8 +5,9 @@ Consumes one original live signal stream, one same-book two-sided price stream,
 and the sealed ROI research registry. One authoritative output ledger. All 7
 brains may originate. Research ML manifests are audited in shadow only; no
 model receives betting authority without independently validated evidence.
-This module does NOT fetch sports odds, produce CFBD features or place wagers.
-Those upstream data services must feed canonical source records.
+This module does NOT fetch live sportsbook odds or place wagers.
+The explicit recover-cfbd-sources CLI captures complete original CFBD responses;
+normal scoring only reads the configured immutable source bundle.
 """
 from __future__ import annotations
 import argparse, csv, hashlib, io, json, math, os, sys, uuid
@@ -2428,7 +2429,7 @@ def _v55_snapshot_prior_market(bq_client, targets, seasons, at):
         'conflicting_side_fields':sum(len(values)>1 for side in by_side.values() for values in side.values())}
 
 
-def _v55_miner_prior_market_context(bq_client, fixtures, seasons, at, teams, held_teams):
+def _v55_miner_prior_market_context(bq_client, fixtures, seasons, at, teams, held_teams, complete_sources=None):
     """Attach recorded openers to consecutive prior CFBD finals for live screening."""
     if not seasons or not fixtures or not teams:
         return {}, {'status':'NO_CFBD_PRIOR_GAME_HISTORY'}
@@ -2457,7 +2458,7 @@ def _v55_miner_prior_market_context(bq_client, fixtures, seasons, at, teams, hel
                         'error':type(exc).__name__+':'+str(exc)[:240]}
 
     try:
-        refs,provider_audit=_v55_prior_cfbd_provider_recovery(bq_client,targets,seasons,at,teams)
+        refs,provider_audit=_v55_prior_cfbd_provider_recovery(bq_client,targets,seasons,at,teams,complete_sources)
         for key,values in refs.items():
             existing=snapshot_fields.setdefault(key,{})
             # Do not overwrite any observed snapshot or bypass conflicting bounds.
@@ -2465,6 +2466,7 @@ def _v55_miner_prior_market_context(bq_client, fixtures, seasons, at, teams, hel
                 if field not in existing and bound not in existing:
                     if bound in values:existing[bound]=values[bound]
                     if field in values:existing[field]=values[field]
+                    if field in values or bound in values:existing['cfbd_archived_provider_reference']=True;existing['cfbd_archive_'+field]=True
             if 'home' not in existing:existing['home']=values['home']
         snapshot_audit['cfbd_provider_reference_recovery']=provider_audit
     except Exception as exc:
@@ -2500,9 +2502,17 @@ def _v55_miner_prior_market_context(bq_client, fixtures, seasons, at, teams, hel
                 priced=set()
                 observed_roles=set()
                 snapshot=snapshot_fields.get((season,game_id,team),{})
+                if snapshot.get('cfbd_archived_provider_reference'):
+                    status['prior_sides_with_archived_provider_reference']+=1
+                    if index==0:
+                        state['CFBD_Prior_Market_Archive_Reference_Used']=1
+                        if snapshot.get('cfbd_archive_latest_spread'):
+                            state[prefix+'CFBD_Prev_Spread_Archive_Reference_Used']=1
+                    if index<2 and not prefix and snapshot.get('cfbd_archive_opener'):
+                        state['CFBD_Prior_ATS_Archive_Reference_Used']=1
                 if index==0 and not ambiguous_pair and num(snapshot.get('latest_spread')) is not None:
                     state[prefix+'Prev_Spread_Value']=snapshot['latest_spread']
-                    status['latest_prior_sides_with_paired_spread']+=1
+                    status['latest_prior_sides_with_archived_spread_reference' if snapshot.get('cfbd_archive_latest_spread') else 'latest_prior_sides_with_paired_spread']+=1
                 snapshot_dog=snapshot.get('dog')
                 snapshot_favorite=snapshot.get('favorite')
                 if (index==0 and not ambiguous_pair and snapshot_dog in (0,1) and
@@ -2534,7 +2544,7 @@ def _v55_miner_prior_market_context(bq_client, fixtures, seasons, at, teams, hel
                         if snapshot_opener is None and prior_moneyline_role is None and (high<0 or low>0 or low==high==0):
                             prior_moneyline_role=(int(high<0),int(low>0))
                             prior_role_from_latest_bounds=True
-                            status['latest_prior_sides_with_invariant_paired_spread_role']+=1
+                            status['latest_prior_sides_with_invariant_archived_spread_role' if snapshot.get('cfbd_archive_latest_spread') else 'latest_prior_sides_with_invariant_paired_spread_role']+=1
                         if low>-19 or high<=-19:
                             state[prefix+'Verified_Prev_Spread_LE_NEG19']=int(high<=-19)
                             status['latest_prior_sides_with_invariant_19pt_band']+=1
@@ -3392,7 +3402,207 @@ def _v55_raw_build_elo_prior(elo: pd.DataFrame, target_rows: pd.DataFrame) -> pd
     return pd.DataFrame({'CFBD_Elo_Prior': values}, index=target_rows.index)
 
 
-def _v55_raw_cfbd_recovery(bq, fixtures, features, seasons, at, static):
+# Complete original response snapshots. The content-addressed row archive is
+# not a batch-membership ledger: later batches can omit unchanged rows.
+V55_CFBD_FULL_SOURCE_PREFIX='research/ncaaf/v55/cfbd_complete_source_recovery/'
+V55_CFBD_FULL_SOURCE_SCHEMA='NCAAF_V55_CFBD_COMPLETE_RESPONSES_V1'
+
+
+def _v55_cfbd_request_key(path, params):
+    return (path, json.dumps(params,sort_keys=True,separators=(',',':')))
+
+
+def _v55_cfbd_recovery_requests(season, games, at):
+    prior=season-1
+    requests=[('/player/portal',{'year':season}),
+              ('/ppa/players/season',{'year':prior,'excludeGarbageTime':'true'}),
+              ('/player/usage',{'year':prior,'excludeGarbageTime':'true'}),
+              ('/ratings/sp',{'year':prior}),('/ratings/fpi',{'year':prior}),
+              ('/ratings/core',{'year':prior}),('/teams/fbs',{'year':prior}),
+              ('/teams/fbs',{'year':season}),
+              ('/games',{'year':prior,'seasonType':'both','classification':'fcs'}),
+              ('/lines',{'year':season,'seasonType':'both'}),
+              ('/ratings/elo',{'year':season,'seasonType':'regular','preseason':'true'})]
+    # Request only observed regular-season calendar weeks before at least one
+    # future fixture week. Never use a same-week or postseason snapshot.
+    target_weeks=[int(w) for g in games if (k:=clock(g.get('startDate'))) and k>at
+                  and (w:=num(g.get('week'))) is not None and w==int(w) and w>=1]
+    max_week=max(target_weeks,default=0)
+    completed_weeks=sorted({int(w) for g in games if g.get('completed') is True
+        and s(g.get('seasonType')).lower()=='regular' and (k:=clock(g.get('startDate')))
+        and k<at and (w:=num(g.get('week'))) is not None and w==int(w) and 1<=w<max_week})
+    requests.extend(('/ratings/elo',{'year':season,'week':w,'seasonType':'regular'}) for w in completed_weeks)
+    return requests
+
+
+def _v55_cfbd_collect_complete_sources(season, token, *, reader=None, now=None):
+    reader=reader or _v55_qb_cfbd_read
+    at=clock(now) if now is not None else datetime.now(timezone.utc)
+    if not at or not token:raise ValueError('CFBD_RECOVERY_REQUIRES_AWARE_TIME_AND_API_KEY')
+    responses=[]
+    def pull(path,params):
+        try:
+            rows=reader(path,params,token)
+            if not isinstance(rows,list) or not all(isinstance(r,dict) for r in rows):
+                raise ValueError('INVALID_COMPLETE_RESPONSE_SHAPE')
+            entry={'endpoint':path,'params':params,'status':'SUCCESS' if rows else 'SUCCESS_EMPTY',
+                   'retrieved_at':datetime.now(timezone.utc).isoformat(),'row_count':len(rows),
+                   'payload_sha256':sha(rows),'rows':rows}
+        except Exception as exc:
+            entry={'endpoint':path,'params':params,'status':'SOURCE_REQUEST_FAILED',
+                   'retrieved_at':datetime.now(timezone.utc).isoformat(),
+                   'error_type':type(exc).__name__,'http_status':getattr(exc,'code',None)}
+        responses.append(entry)
+        return entry.get('rows',[])
+    games=pull('/games',{'year':season,'seasonType':'both','classification':'fbs'})
+    for path,params in _v55_cfbd_recovery_requests(season,games,at):pull(path,params)
+    return {'schema':V55_CFBD_FULL_SOURCE_SCHEMA,'season':season,'started_at':at.isoformat(),
+            'completed_at':datetime.now(timezone.utc).isoformat(),'responses':responses,
+            'complete_response_bodies_not_content_deduplicated':True,
+            'historical_vintage_certified':False,'bet_authority':0}
+
+
+def _v55_cfbd_validate_complete_sources(doc, at):
+    if (not isinstance(doc,dict) or doc.get('schema')!=V55_CFBD_FULL_SOURCE_SCHEMA
+        or doc.get('bet_authority')!=0 or doc.get('historical_vintage_certified') is not False
+        or not doc.get('complete_response_bodies_not_content_deduplicated')):
+        raise ValueError('INVALID_CFBD_COMPLETE_SOURCE_SCHEMA')
+    started,completed=clock(doc.get('started_at')),clock(doc.get('completed_at'))
+    if not started or not completed or not started<=completed<=at:
+        raise ValueError('CFBD_COMPLETE_SOURCE_NOT_VISIBLE_AS_OF_AUDIT')
+    indexed={}
+    for r in doc.get('responses',[]):
+        path,params=r.get('endpoint'),r.get('params')
+        if not isinstance(path,str) or not isinstance(params,dict):raise ValueError('INVALID_CFBD_RESPONSE_IDENTITY')
+        key=_v55_cfbd_request_key(path,params); observed=clock(r.get('retrieved_at'))
+        if key in indexed or not observed or not started<=observed<=completed:
+            raise ValueError('CFBD_COMPLETE_SOURCE_DUPLICATE_OR_INVALID_TIMESTAMP')
+        if r.get('status') in ('SUCCESS','SUCCESS_EMPTY'):
+            rows=r.get('rows')
+            if (not isinstance(rows,list) or not all(isinstance(x,dict) for x in rows)
+                or len(rows)!=r.get('row_count') or sha(rows)!=r.get('payload_sha256')
+                or bool(rows)!=(r['status']=='SUCCESS')):
+                raise ValueError('CFBD_COMPLETE_SOURCE_PAYLOAD_HASH_OR_COUNT_MISMATCH')
+        elif r.get('status')!='SOURCE_REQUEST_FAILED':raise ValueError('INVALID_CFBD_RESPONSE_STATUS')
+        indexed[key]=r
+    return indexed
+
+
+def recover_cfbd_sources_main(argv=None):
+    parser=argparse.ArgumentParser(description='Collect immutable full CFBD source responses, without model training or warehouse mutation')
+    parser.add_argument('--season',type=int,required=True)
+    parser.add_argument('--bucket',default=os.getenv('MODEL_BUCKET','sharp-models'))
+    args=parser.parse_args(argv)
+    token=os.getenv('CFBD_API_KEY','')
+    if not token:parser.error('CFBD_API_KEY must be set in the environment')
+    from google.cloud import storage
+    doc=_v55_cfbd_collect_complete_sources(args.season,token)
+    _v55_cfbd_validate_complete_sources(doc,datetime.now(timezone.utc))
+    report=_v55_persist_complete_cfbd_sources(storage.Client(project='sharplogger'),args.bucket,doc)
+    print(json.dumps(report,sort_keys=True),file=sys.stderr)
+    # stdout is the URI only so Cloud Shell may save it without scraping logs.
+    print(report['uri'])
+    return 0
+
+
+def _v55_persist_complete_cfbd_sources(storage_client,bucket,doc):
+    _v55_cfbd_validate_complete_sources(doc,datetime.now(timezone.utc))
+    payload=json.dumps(doc,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
+    stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+    key=V55_CFBD_FULL_SOURCE_PREFIX+str(doc['season'])+'/'+stamp+'_'+hashlib.sha256(payload).hexdigest()+'.json'
+    blob=storage_client.bucket(bucket).blob(key)
+    blob.upload_from_string(payload,content_type='application/json',if_generation_match=0)
+    if hashlib.sha256(blob.download_as_bytes()).digest()!=hashlib.sha256(payload).digest():
+        raise RuntimeError('CFBD_COMPLETE_SOURCE_READBACK_HASH_MISMATCH')
+    report=[{k:v for k,v in r.items() if k!='rows'} for r in doc['responses']]
+    return {'status':'COMPLETE_RESPONSE_CAPTURED','uri':'gs://'+bucket+'/'+key,
+            'requests':report,'request_count':len(report),'bet_authority':0,
+            'failed_requests':sum(r['status']=='SOURCE_REQUEST_FAILED' for r in report),
+            'historical_vintage_certified':False}
+
+
+def _v55_collect_cfbd_sources_for_audit(storage_client,bucket,season):
+    """Explicit one-time job option. Never runs in the normal scanner."""
+    if not truth(os.getenv('NCAAF_V55_CFBD_RECOVER_COMPLETE_SOURCES')):
+        return {'status':'NOT_REQUESTED','api_calls':0}
+    if (s(os.getenv('SPORT')).upper()!='NCAAF' or
+            s(os.getenv('MARKET')).lower()!='ncaaf_v55_live_audit'):
+        return {'status':'HOLD_SOURCE_RECOVERY_REQUIRES_EXPLICIT_LIVE_AUDIT_MODE','api_calls':0}
+    token=s(os.getenv('CFBD_API_KEY'))
+    if not token:return {'status':'HOLD_CFBD_API_KEY_NOT_CONFIGURED','api_calls':0}
+    doc=_v55_cfbd_collect_complete_sources(season,token)
+    return _v55_persist_complete_cfbd_sources(storage_client,bucket,doc)
+
+
+def _v55_read_cfbd_complete_sources(storage_client,bucket,at):
+    uri=s(os.getenv('NCAAF_V55_CFBD_SOURCE_RECOVERY_URI'))
+    if not uri:return {},{'status':'NOT_CONFIGURED'}
+    prefix='gs://'+bucket+'/'+V55_CFBD_FULL_SOURCE_PREFIX
+    if not uri.startswith(prefix) or not uri.endswith('.json'):
+        raise ValueError('CFBD_COMPLETE_SOURCE_URI_OUTSIDE_APPROVED_BUCKET_PREFIX')
+    key=uri[len('gs://'+bucket+'/'):]
+    payload=storage_client.bucket(bucket).blob(key).download_as_bytes()
+    if hashlib.sha256(payload).hexdigest()!=key.rsplit('_',1)[-1].removesuffix('.json'):
+        raise ValueError('CFBD_COMPLETE_SOURCE_OBJECT_HASH_MISMATCH')
+    doc=json.loads(payload); index=_v55_cfbd_validate_complete_sources(doc,at)
+    return index,{'status':'VERIFIED_COMPLETE_RESPONSES','uri':uri,'season':doc['season'],
+                  'completed_at':doc['completed_at'],'historical_vintage_certified':False,
+                  'requests':[{k:v for k,v in r.items() if k!='rows'} for r in index.values()]}
+
+
+def _v55_cfbd_full_response(index,path,params):
+    return index.get(_v55_cfbd_request_key(path,params),{})
+
+
+def _v55_cfbd_full_rows(index,path,params):
+    r=_v55_cfbd_full_response(index,path,params)
+    return r.get('rows',[]) if r.get('status') in ('SUCCESS','SUCCESS_EMPTY') else []
+
+
+def _v55_cfbd_source_team_classification(index,season):
+    # Positive classification from actual game participants, not inferred from
+    # the absence of a team in a list. Conflicting classifications stay unknown.
+    seen=defaultdict(set)
+    for classification in ('fbs','fcs'):
+        for g in _v55_cfbd_full_rows(index,'/games',{'year':season,'seasonType':'both','classification':classification}):
+            for side in ('home','away'):
+                t=_v55_cfbd_school_key(g.get(side+'Team')); c=s(g.get(side+'Classification')).upper()
+                if t and c in ('FBS','FCS'):seen[t].add(c)
+    for g in _v55_cfbd_full_rows(index,'/teams/fbs',{'year':season}):
+        t=_v55_cfbd_school_key(g.get('school') or g.get('team'))
+        if t:seen[t].add('FBS')
+    return {t:next(iter(cs)) if len(cs)==1 else 'CLASSIFICATION_CONFLICT' for t,cs in seen.items()}
+
+
+def _v55_cfbd_rating_source_state(index,year,team,ep,raw,classification):
+    r=_v55_cfbd_full_response(index,ep,{'year':year})
+    if not r:return 'SOURCE_NOT_INGESTED'
+    if r.get('status')=='SOURCE_REQUEST_FAILED':return 'SOURCE_REQUEST_FAILED'
+    rows=r.get('rows',[])
+    matched=[x for x in rows if _v55_cfbd_school_key(x.get('team'))==team]
+    if matched:
+        if ep=='/ratings/core':
+            weeks=[num(x.get('throughWeek')) for x in matched]
+            known=[w for w in weeks if w is not None]
+            if known:matched=[x for x in matched if num(x.get('throughWeek'))==max(known)]
+        values={v for x in matched if (v:=num(x.get(raw))) is not None}
+        return 'AVAILABLE' if len(values)==1 else 'SOURCE_CONFLICT' if len(values)>1 else 'SOURCE_FIELD_NULL'
+    if not rows:return 'SOURCE_RESPONSE_EMPTY_UNVERIFIED'
+    # A successful full response and verified FCS classification establish the
+    # observed omission; not a permanent assertion about every CFBD product.
+    fbs={_v55_cfbd_school_key(x.get('school') or x.get('team')) for x in
+         _v55_cfbd_full_rows(index,'/teams/fbs',{'year':year})}
+    fbs.discard('')
+    rated={_v55_cfbd_school_key(x.get('team')) for x in rows if _v55_cfbd_school_key(x.get('team'))}
+    rated-= {'nationalaverage','fbsaverage','average'}
+    if (classification=='FCS' and team not in fbs and len(fbs)>=100 and rated
+            and rated<=fbs and len(rated)/len(fbs)>=.95):
+        return 'STRUCTURAL_UNAVAILABLE_IN_VERIFIED_RESPONSE'
+    if classification=='FCS':return 'SOURCE_TEAM_ABSENT_VERIFIED_FCS_SCOPE_UNCERTIFIED'
+    return 'SOURCE_TEAM_ABSENT_UNVERIFIED'
+
+
+def _v55_raw_cfbd_recovery(bq, fixtures, features, seasons, at, static, complete_sources=None):
     """Read original CFBD payloads, no API calls or writes; shadow evidence only."""
     from google.cloud import bigquery
     endpoints=['/games','/player/portal','/ppa/players/season','/player/usage',
@@ -3404,6 +3614,7 @@ def _v55_raw_cfbd_recovery(bq, fixtures, features, seasons, at, static):
     sql="""SELECT Season, Endpoint, Params_JSON, Archive_Batch_ID, Row_Index, Retrieved_At, Payload_JSON
     FROM `sharplogger.sharp_data.ncaaf_cfbd_api_archive`
     WHERE Season IN UNNEST(@years) AND Endpoint IN UNNEST(@endpoints) AND Retrieved_At<=@at"""
+    complete_sources=complete_sources or {}
     batches=defaultdict(list); allrows=defaultdict(list); counts=Counter()
     for r in bq.query(sql,job_config=cfg).result():
         try:
@@ -3412,7 +3623,19 @@ def _v55_raw_cfbd_recovery(bq, fixtures, features, seasons, at, static):
             allrows[y,ep].append((params,payload,seen))
             batches[y,ep,str(r['Params_JSON']),str(r['Archive_Batch_ID'])].append((int(r['Row_Index']),payload,seen))
         except (ValueError,TypeError,KeyError):counts['invalid_archive_rows']+=1
+    # Successful explicit complete responses are a separate evidence source.
+    # For the same endpoint+parameters, do not mix conflicting archived versions.
+    for entry in complete_sources.values():
+        params=entry['params']; y=num(params.get('year')); ep=entry['endpoint']
+        if y is None or entry.get('status') not in ('SUCCESS','SUCCESS_EMPTY'):continue
+        y=int(y); seen=clock(entry['retrieved_at'])
+        if not seen or seen>at:continue
+        allrows[y,ep]=[(q,p,t) for q,p,t in allrows[y,ep] if q!=params]
+        allrows[y,ep].extend((params,p,seen) for p in entry['rows'])
     def frame(y,ep,params):
+        full=_v55_cfbd_full_response(complete_sources,ep,params)
+        if full.get('status') in ('SUCCESS','SUCCESS_EMPTY'):
+            return pd.json_normalize(full['rows'],sep='.')
         # Archive content deduplication may leave incomplete later batches.
         # Never union different portal snapshots (withdrawals/changes would double count).
         choices=[]
@@ -3428,7 +3651,7 @@ def _v55_raw_cfbd_recovery(bq, fixtures, features, seasons, at, static):
     for f in fixtures.values():
         _,h,a,_,_,_=_v55_board_fixture_identity(f); y=num(f.get('Season'))
         if y in seasons:target[int(y)].update((h,a))
-    stat={}; elo={}; reports={}
+    stat={}; elo={}; reports={}; coherent_portal={}
     portal_fields={x for x in V55_CFBD_STATIC_RECOVERY_FIELDS if 'Portal' in x}
     rating_fields={x for x in V55_CFBD_STATIC_RECOVERY_FIELDS if 'PriorYear' in x}
     def put(y,t,values):
@@ -3444,26 +3667,79 @@ def _v55_raw_cfbd_recovery(bq, fixtures, features, seasons, at, static):
         ppa=frame(y-1,'/ppa/players/season',{'year':y-1,'excludeGarbageTime':'true'})
         usage=frame(y-1,'/player/usage',{'year':y-1,'excludeGarbageTime':'true'})
         report['portal_source_rows']={'portal':len(portal),'ppa':len(ppa),'usage':len(usage),'games':len(game_rows)}
+        full_requests=[('/games',{'year':y,'seasonType':'both','classification':'fbs'}),
+            ('/player/portal',{'year':y}),('/ppa/players/season',{'year':y-1,'excludeGarbageTime':'true'}),
+            ('/player/usage',{'year':y-1,'excludeGarbageTime':'true'})]
+        full_inputs=all(_v55_cfbd_full_response(complete_sources,ep,q).get('status')=='SUCCESS' for ep,q in full_requests)
+        if full_inputs:
+            # Only the exact original full FBS schedule population sets cutoff.
+            game_rows=_v55_cfbd_full_rows(complete_sources,*full_requests[0])
+            starts=[v for g in game_rows if (v:=clock(g.get('startDate')))]
+        # Successful HTTP retrieval alone does not establish provider-side
+        # population completeness. Reject missing required schema/season scope.
+        if full_inputs:
+            required=(('origin','destination','firstName','lastName','transferDate'),
+                      ('team','name'),('team','name'))
+            full_inputs=(all(set(fields)<=set(f.columns) for f,fields in zip((portal,ppa,usage),required))
+                         and any(c in ppa for c in ('totalPPA.all','totalPPA.total','total_ppa_all'))
+                         and any(c in usage for c in ('usage.overall','usage_all','overall'))
+                         and all(clock(g.get('startDate')) and num(g.get('season',y))==y for g in game_rows))
+        report['complete_response_inputs']=full_inputs
+        report['portal_season_cutoff']=min(starts).isoformat() if starts else None
         if starts and min(starts)<at and len(portal)>=100 and len(ppa)>=100 and len(usage)>=100:
+            player_conflicts=0
+            for f,cols in ((ppa,('totalPPA.all','totalPPA.total','total_ppa_all')),
+                           (usage,('usage.overall','usage_all','overall'))):
+                player=pd.DataFrame({'team':_v55_raw__first_col(f,'team').map(_v55_raw__team_key),
+                    'name':_v55_raw__first_col(f,'name').map(_v55_raw__person_key),
+                    'value':_v55_raw__num(_v55_raw__first_col(f,*cols))})
+                player_conflicts+=int(player.dropna(subset=['value']).groupby(['team','name'])['value'].nunique().gt(1).sum())
+            report['portal_conflicting_player_keys']=player_conflicts
+            report['portal_duplicate_key_policy']='ORIGINAL_LOADER_KEEP_LAST_RESPONSE_ORDER_SHADOW_ONLY'
             rebuilt=_v55_raw_build_portal_features(portal,y,ppa,usage,pd.Timestamp(min(starts)))
             # Require agreement with populated original fields before using a
             # reconstructed season percentile from a potentially partial archive.
-            matches=0; conflicts=0; candidates={}
+            matches=0; conflicts=0; candidates={}; full_candidates={}; details={}
             for r in rebuilt.to_dict('records'):
                 t=_v55_cfbd_school_key(r.get('Team_Key'))
                 if t not in teams:continue
                 vals={k:num(r.get(k)) for k in portal_fields}; candidates[t]=vals
+                full_candidates[t]={k:num(v) for k,v in r.items() if k.startswith('CFBD_Portal_')}
+                details[t]={k:num(r.get(k)) for k in ('CFBD_Portal_In_Count','CFBD_Portal_Out_Count',
+                    'CFBD_Portal_Prior_Value_Matched_In','CFBD_Portal_Prior_Value_Matched_Out',
+                    'CFBD_Portal_In_Prior_TotalPPA','CFBD_Portal_Out_Prior_TotalPPA',
+                    'CFBD_Portal_In_Prior_Usage','CFBD_Portal_Out_Prior_Usage')}
+                details[t]['fields']={k:('AVAILABLE' if v is not None else 'SOURCE_PLAYER_VALUE_UNMATCHED') for k,v in vals.items()}
+                details[t]['reconstructed_values']=vals
                 for k,v in vals.items():
                     old=num(static.get((y,t),{}).get(k))
                     if old is not None and v is not None:
                         if math.isclose(old,v,rel_tol=1e-8,abs_tol=1e-8):matches+=1
                         else:conflicts+=1
             report['portal_anchor_matches']=matches;report['portal_anchor_conflicts']=conflicts
-            if matches>=8 and conflicts==0:
+            report['portal_population_teams']=len(rebuilt)
+            report['portal_team_details']=details
+            report['portal_teams_without_preseason_transfer_rows']=sorted(teams-candidates.keys())
+            if full_inputs:
+                # This is a newly observed full-population calculation, not the
+                # original historical vintage. Use every field together in the
+                # shadow screen, including explicit nulls; never mix percentile
+                # populations. A separate capture guard below holds these rules.
+                for t in teams:coherent_portal[y,t]=full_candidates.get(t,{})
+                report['portal_complete_response_available_target_values']=sum(v is not None for t in teams for v in candidates.get(t,{}).values())
+                report['portal_status']='RECONSTRUCTED_COMPLETE_RESPONSE_SHADOW_ONLY'
+                report['portal_population_changed_vs_stored']=bool(conflicts)
+                report['portal_historical_vintage_certified']=False
+            elif matches>=8 and conflicts==0 and not player_conflicts:
                 for t,v in candidates.items():put(y,t,v)
                 report['portal_status']='RECONSTRUCTED_ORIGINAL_RECIPE_SHADOW'
             else:report['portal_status']='HOLD_ARCHIVE_POPULATION_NOT_RECONCILED'
         else:report['portal_status']='HOLD_INCOMPLETE_RAW_SEASON_SOURCES'
+        report['portal_source_response_states']={ep:_v55_cfbd_full_response(complete_sources,ep,q).get('status','SOURCE_NOT_INGESTED') for ep,q in full_requests}
+        prior_classes=_v55_cfbd_source_team_classification(complete_sources,y-1)
+        current_classes=_v55_cfbd_source_team_classification(complete_sources,y)
+        report['classification_by_team']={t:{'prior_season':prior_classes.get(t,'UNVERIFIED'),
+            'current_season':current_classes.get(t,'UNVERIFIED')} for t in sorted(teams)}
         # Prior-season ratings: select only exact team and exact endpoint season.
         for ep,field,raw in [('/ratings/sp','CFBD_PriorYear_SP_Rating','rating'),('/ratings/fpi','CFBD_PriorYear_FPI','fpi'),('/ratings/core','CFBD_PriorYear_CORE_Overall','overall')]:
             by_team=defaultdict(lambda:defaultdict(set))
@@ -3476,6 +3752,13 @@ def _v55_raw_cfbd_recovery(bq, fixtures, features, seasons, at, static):
                 vals=ws[max(ws)]
                 if len(vals)==1:put(y,t,{field:next(iter(vals))});recovered+=1
             report[ep]={'teams_with_unambiguous_value':recovered,'missing_teams':sorted(teams-set(t for t,ws in by_team.items() if len(ws[max(ws)])==1))}
+            report[ep]['source_availability_by_team']={t:_v55_cfbd_rating_source_state(
+                complete_sources,y-1,t,ep,raw,prior_classes.get(t)) for t in sorted(teams)}
+            for t in teams:
+                if t in by_team and len(by_team[t][max(by_team[t])])==1:
+                    if report[ep]['source_availability_by_team'][t]!='AVAILABLE':
+                        report[ep]['source_availability_by_team'][t]='AVAILABLE_ARCHIVE_REFERENCE'
+
         # Original Elo recipe: exact game value first, then latest prior-week
         # same-season snapshot (including explicit preseason week zero).
         es=[]
@@ -3485,7 +3768,7 @@ def _v55_raw_cfbd_recovery(bq, fixtures, features, seasons, at, static):
             if w is None or w<0 or w!=int(w):continue
             if num(payload.get('year',payload.get('season',y)))!=y:continue
             es.append(dict(payload,year=y,snapshot_week=int(w)))
-        ed=pd.DataFrame(es); report['elo_snapshot_rows']=len(ed)
+        ed=pd.DataFrame(es); report['elo_snapshot_rows']=len(ed); report['elo_by_game_side']={}
         for gid,f in fixtures.items():
             if num(f.get('Season'))!=y:continue
             _,h,a,kick,_,_=_v55_board_fixture_identity(f)
@@ -3501,30 +3784,94 @@ def _v55_raw_cfbd_recovery(bq, fixtures, features, seasons, at, static):
                 for t,k in ((ph,'homePregameElo'),(pa,'awayPregameElo')):
                     v=num(p.get(k))
                     if v is not None:exact[t].add(v)
-            if len(weeks)!=1:continue
+            if len(weeks)!=1:
+                for t in (h,a):report['elo_by_game_side'][gid+'|'+t]='GAME_WEEK_IDENTITY_UNVERIFIED'
+                continue
             for t in (h,a):
                 vals=exact[t]
-                if len(vals)==1:elo[gid,t]=next(iter(vals));continue
-                if len(vals)>1 or ed.empty:continue
+                if len(vals)==1:
+                    elo[gid,t]=next(iter(vals));report['elo_by_game_side'][gid+'|'+t]='AVAILABLE_EXACT_GAME_ELO';continue
+                if len(vals)>1:
+                    report['elo_by_game_side'][gid+'|'+t]='SOURCE_CONFLICT';continue
+                if ed.empty:
+                    report['elo_by_game_side'][gid+'|'+t]='SOURCE_NOT_INGESTED_OR_NO_WEEKLY_RATINGS';continue
                 # Match original loader's team normalization, while keeping
                 # exact canonical fixture identity for the output key.
-                ed2=ed.copy();ed2['team']=ed2['team'].map(_v55_cfbd_school_key)
-                out=_v55_raw_build_elo_prior(ed2,pd.DataFrame([{'Season':y,'Week':next(iter(weeks)),'Team_Key':t}]))
+                ed2=ed.copy();ed2=ed2.loc[ed2['team'].map(_v55_cfbd_school_key).eq(t)].copy()
+                # Use a single exact school key for this isolated team so the
+                # original loader normalization cannot re-expand it differently.
+                ed2['team']='verifiedteam'
+                out=_v55_raw_build_elo_prior(ed2,pd.DataFrame([{'Season':y,'Week':next(iter(weeks)),'Team_Key':'verifiedteam'}]))
                 val=num(out.iloc[0].get('CFBD_Elo_Prior')) if len(out) else None
-                if val is not None:elo[gid,t]=val
-    return stat,elo,{'status':'READ_RAW_CFBD_RESEARCH_ONLY','by_season':reports,'recovered_static_cells':sum(len(v) for v in stat.values()),'elo_sides':len(elo),'counts':dict(counts),'archive_batch_completeness_certified':False,'authority':0}
+                if val is not None:
+                    elo[gid,t]=val;report['elo_by_game_side'][gid+'|'+t]='AVAILABLE_STRICT_PRIOR_WEEK_ELO'
+                else:report['elo_by_game_side'][gid+'|'+t]='NO_UNAMBIGUOUS_PRIOR_WEEK_VALUE'
+    return stat,elo,{'status':'READ_RAW_CFBD_RESEARCH_ONLY' ,'by_season':reports,'recovered_static_cells':sum(len(v) for v in stat.values()),'elo_sides':len(elo),'counts':dict(counts),'archive_batch_completeness_certified':False,'authority':0,'coherent_portal_overlay':coherent_portal}
 
 
-def _v55_prior_cfbd_provider_recovery(bq, targets, seasons, at, teams):
+def _v55_cfbd_raw_line_observations(index, targets, schedule, seasons, at):
+    observations=[]; diagnostics={}
+    for y in sorted(seasons):
+        params={'year':int(y),'seasonType':'both'}
+        entry=_v55_cfbd_full_response(index,'/lines',params)
+        count=0; rejected=Counter()
+        for row in entry.get('rows',[]) if entry.get('status')=='SUCCESS' else []:
+            gid=_v55_live_id(row.get('id') or row.get('gameId'))
+            if gid not in targets:continue
+            meta=schedule.get((y,gid))
+            h,a=(_v55_cfbd_school_key(row.get(k)) for k in ('homeTeam','awayTeam'))
+            if not meta or clock(meta[0])!=targets[gid] or (h,a)!=meta[1:3] or targets[gid]>=at:
+                rejected['CANONICAL_COMPLETED_GAME_IDENTITY_MISMATCH']+=1;continue
+            # /lines may omit date. When provided it must agree with CFBD finals.
+            date_value=row.get('startDate') or row.get('startTime')
+            if date_value and clock(date_value)!=targets[gid]:
+                rejected['LINE_KICKOFF_MISMATCH']+=1;continue
+            if num(row.get('season',y))!=y:
+                rejected['LINE_SEASON_MISMATCH']+=1;continue
+            for line in row.get('lines') or []:
+                if not isinstance(line,dict) or not s(line.get('provider')):continue
+                observations.append({'season':y,'game_id':gid,'home_team':h,'away_team':a,
+                    'provider':line['provider'],'spread_open':line.get('spreadOpen'),
+                    'spread_quoted':line.get('spread')})
+                count+=1
+        diagnostics[str(y)]={'response_status':entry.get('status','SOURCE_NOT_INGESTED'),
+            'matched_provider_records':count,'rejected':dict(rejected),
+            'response_sha256':entry.get('payload_sha256')}
+    return observations,diagnostics
+
+
+def _v55_prior_cfbd_provider_recovery(bq, targets, seasons, at, teams, complete_sources=None):
     """Reference only: original CFBD /lines, not executable original bet prices."""
     from google.cloud import bigquery
     cfg=bigquery.QueryJobConfig(query_parameters=[bigquery.ArrayQueryParameter('years','INT64',sorted(seasons)),bigquery.ArrayQueryParameter('ids','STRING',list(targets))])
     schedule,_=_v55_power_schedule(bq,seasons,at,include_finals=True)
+    # Require BOTH canonical final sides and exact game ID/kickoff; then a full
+    # current CFBD /games response can repair a missing archived schedule row.
+    conflicting_schedule=set()
+    for y in seasons:
+        for g in _v55_cfbd_full_rows(complete_sources or {},'/games',{'year':int(y),'seasonType':'both','classification':'fbs'}):
+            gid=_v55_live_id(g.get('id')); kick=clock(g.get('startDate'))
+            if gid not in targets or not kick or kick!=targets[gid] or kick>=at or g.get('completed') is not True:continue
+            h,a=(_v55_cfbd_school_key(g.get(k)) for k in ('homeTeam','awayTeam'))
+            hp,ap=num(g.get('homePoints')),num(g.get('awayPoints'))
+            if not h or not a or h==a or hp is None or ap is None:continue
+            if (kick,gid,hp,ap) not in teams.get((y,h),()) or (kick,gid,ap,hp) not in teams.get((y,a),()):continue
+            rec=(kick.isoformat(),h,a)
+            old=schedule.get((y,gid))
+            if old and (clock(old[0]),old[1],old[2])!=(kick,h,a):
+                conflicting_schedule.add((y,gid));schedule.pop((y,gid),None);continue
+            if not old and (y,gid) not in conflicting_schedule:schedule[y,gid]=rec
     sql="""SELECT season,game_id,home_team,away_team,provider,spread_open,spread_quoted
     FROM `sharplogger.sharp_data.ncaaf_archive_market_provider_quotes_v1`
     WHERE season IN UNNEST(@years) AND game_id IN UNNEST(@ids) AND source_endpoint='/lines'"""
     seen=defaultdict(lambda:defaultdict(set)); identities={}
-    for r in bq.query(sql,job_config=cfg).result():
+    raw_rows,raw_audit=_v55_cfbd_raw_line_observations(complete_sources or {},targets,schedule,seasons,at)
+    normalized=[]; normalized_status='READ'
+    try:normalized=list(bq.query(sql,job_config=cfg).result())
+    except Exception as exc:normalized_status='HOLD_'+type(exc).__name__
+    # Keep all versions when they differ; conflict detection below refuses to
+    # cherry-pick. No current executable prices are supplied by these records.
+    for r in [*normalized,*raw_rows]:
         y=num(r['season']); gid=_v55_live_id(r['game_id']); meta=schedule.get((y,gid))
         if not meta or gid not in targets or clock(meta[0])!=targets[gid]:continue
         h,a=(_v55_cfbd_school_key(r[k]) for k in ('home_team','away_team'))
@@ -3544,7 +3891,7 @@ def _v55_prior_cfbd_provider_recovery(bq, targets, seasons, at, teams):
             # Only invariant references, never choose a convenient provider.
             out['ats_opener_bounds' if field=='opener' else 'latest_spread_bounds']=(z[0],z[-1])
             if z[0]==z[-1]:out[field]=z[0]
-    return dict(result),{'status':'READ_CFBD_PROVIDER_REFERENCE_ONLY','sides':len(result),'original_capture_certified':False}
+    return dict(result),{'status':'READ_CFBD_PROVIDER_REFERENCE_ONLY','sides':len(result),'original_capture_certified':False,'normalized_provider_status':normalized_status,'raw_lines_by_season':raw_audit,'research_only':True}
 
 
 def _v55_miner_static_prior_inputs(bq_client, fixtures, seasons, at):
@@ -4573,6 +4920,12 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
     returning_fields={}
     static_prior_fields={}
     raw_elo_fields={}
+    coherent_portal={}
+    complete_sources={}
+    try:
+        complete_sources,audit['complete_cfbd_source_bundle']=_v55_read_cfbd_complete_sources(storage_client,bucket,at)
+    except Exception as exc:
+        audit['complete_cfbd_source_bundle']={'status':'HOLD_COMPLETE_SOURCE_BUNDLE','error':type(exc).__name__+':'+str(exc)[:200]}
     teams={}
     held_teams=set()
     prior_meetings={}
@@ -4588,6 +4941,13 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
         seasons={int(season) for r in relevant.values() if (season:=num(r.get('Season'))) is not None
                  and season==int(season)}
         if seasons:
+            try:
+                if len(seasons)==1:
+                    audit['complete_cfbd_source_collection']=_v55_collect_cfbd_sources_for_audit(
+                        storage_client,bucket,next(iter(seasons)))
+                else:audit['complete_cfbd_source_collection']={'status':'HOLD_AMBIGUOUS_TARGET_SEASON','api_calls':0}
+            except Exception as exc:
+                audit['complete_cfbd_source_collection']={'status':'HOLD_COMPLETE_SOURCE_COLLECTION','error':type(exc).__name__}
             try:
                 rows=_v55_miner_schedule_classifications(bq_client,seasons,at)
                 schedule_context=_v55_miner_schedule_context(rows,relevant,features,at)
@@ -4605,7 +4965,8 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
             try:
                 static_prior_fields,audit['static_prior_recovery']=_v55_miner_static_prior_inputs(bq_client,relevant,seasons,at)
                 try:
-                    raw_static,raw_elo_fields,audit['raw_cfbd_recovery']=_v55_raw_cfbd_recovery(bq_client,relevant,features,seasons,at,static_prior_fields)
+                    raw_static,raw_elo_fields,audit['raw_cfbd_recovery']=_v55_raw_cfbd_recovery(bq_client,relevant,features,seasons,at,static_prior_fields,complete_sources)
+                    coherent_portal=audit['raw_cfbd_recovery'].pop('coherent_portal_overlay',{})
                     for key,values in raw_static.items():
                         static_prior_fields.setdefault(key,{}).update({k:v for k,v in values.items() if num(static_prior_fields.get(key,{}).get(k)) is None})
                 except Exception as exc:
@@ -4678,7 +5039,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
             seasons={int(y) for f in relevant.values()
                      if (y:=num(f.get('Season'))) is not None and y==int(y)}
             prior_market_fields,audit['prior_market_history']=_v55_miner_prior_market_context(
-                bq_client,relevant,seasons,at,teams,held_teams)
+                bq_client,relevant,seasons,at,teams,held_teams,complete_sources)
         except Exception as exc:
             audit['prior_market_history']={'status':'HOLD_HISTORICAL_SOURCE',
                 'error':type(exc).__name__+':'+str(exc)[:240]}
@@ -4758,9 +5119,9 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
             home_priors=side_priors.get('HOME',{})
             row={k:v for k,v in home_priors.items() if num(v) is not None} if (
                 source_time and source_time<=at<kickoff) else {}
+            _,home_key,away_key,_,_,_=_v55_board_fixture_identity(fixture)
+            season=num(fixture.get('Season'))
             if source_time and source_time<=at<kickoff:
-                _,home_key,away_key,_,_,_=_v55_board_fixture_identity(fixture)
-                season=num(fixture.get('Season'))
                 hp=dict(home_priors); ap=dict(side_priors.get('AWAY',{}))
                 for target,team_key in ((hp,home_key),(ap,away_key)):
                     if num(target.get('CFBD_Elo_Prior')) is None and (v:=num(raw_elo_fields.get((gid,team_key)))) is not None:
@@ -4773,6 +5134,19 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                 for field in V55_CFBD_STATIC_RECOVERY_FIELDS:
                     if num(row.get(field)) is None and num(hp.get(field)) is not None:
                         row[field]=hp[field]
+                if (season,home_key) in coherent_portal:
+                    # Remove the old portal population in its entirety, including
+                    # mirrors, before overlaying the new original-formula fields.
+                    for field in list(row):
+                        if field.startswith(('CFBD_Portal_','CFBD_Opp_Portal_')):row.pop(field,None)
+                    for field,value in coherent_portal[season,home_key].items():
+                        if value is None:row.pop(field,None)
+                        else:row[field]=value
+                    for field,value in coherent_portal.get((season,away_key),{}).items():
+                        mirror='CFBD_Opp_'+field.removeprefix('CFBD_')
+                        if value is None:row.pop(mirror,None)
+                        else:row[mirror]=value
+                    row['CFBD_Complete_Portal_Response_Shadow']=1
                 for field in _v55_miner_fill_matchup_fields(row,hp,ap):
                     recovered_fields[field].add(gid)
                 for target,field in (('Conference','CFBD_Conference'),
@@ -5143,6 +5517,8 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                     'opponent_adjusted_ypp':gid in ypp_fields,
                     'prior_meeting':bool(rivalry),
                     'verified_prior_market':'Prev_Open_Spread' in prior_market,
+                    'complete_portal_response_shadow':bool(row.get('CFBD_Complete_Portal_Response_Shadow')),
+                    'archived_prior_market_reference_used':bool(row.get('CFBD_Prior_Market_Archive_Reference_Used')),
                 }}
             for atom_name in sorted(market_atoms):
                 state=('EXCLUDED_WEATHER' if _v55_miner_live_excluded_atom(atom_name) else
@@ -5152,6 +5528,14 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                 if state=='MISSING':
                     reason=_v55_miner_missing_input_reason(
                         atom_name,row,pathi_generator is not None,bool(bigal_fields))
+                    rating_endpoint=next((ep for prefix,ep in (('CFBD_PRIORYEAR_CORE_','/ratings/core'),
+                        ('CFBD_PRIORYEAR_FPI_','/ratings/fpi'),('CFBD_PRIORYEAR_SP_','/ratings/sp')) if atom_name.startswith(prefix)),None)
+                    season_report=audit.get('raw_cfbd_recovery',{}).get('by_season',{}).get(str(int(season)) if season is not None else '',{})
+                    if rating_endpoint and source_time and source_time<=at<kickoff:
+                        states=season_report.get(rating_endpoint,{}).get('source_availability_by_team',{})
+                        if any(states.get(t)=='STRUCTURAL_UNAVAILABLE_IN_VERIFIED_RESPONSE' for t in (home_key,away_key)):
+                            reason='STRUCTURAL_UNAVAILABLE_IN_VERIFIED_RESPONSE'
+                    screen_record.setdefault('missing_atom_reasons',{})[atom_name]=reason
                     missing_input_reasons[mkt,atom_name][reason]+=1
             screen_games[screen_key]=screen_record
             for rule in market_rules:
@@ -5192,7 +5576,18 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                 if cid in prior_ids:
                     stats['already_captured']+=1
                     continue
-                dep='SYSTEM_MINER|FROZEN_V5_SHARED_DISCOVERY'
+                if row.get('CFBD_Complete_Portal_Response_Shadow') and any(a.startswith('CFBD_PORTAL_') for a in rule['atoms']):
+                    stats['complete_portal_shadow_capture_held']=stats.get('complete_portal_shadow_capture_held',0)+1
+                    continue
+                if any((row.get('CFBD_Prior_Market_Archive_Reference_Used') and
+                        (a in ('PRIOR_FAVORITE','PRIOR_DOG','OPP_PRIOR_FAVORITE','OPP_PRIOR_DOG') or
+                         a.startswith(('ROLE_FLIP_','BOUNCEBACK_','OPP_BOUNCEBACK_')))) or
+                       (row.get('CFBD_Prior_ATS_Archive_Reference_Used') and a.startswith('ATS_')) or
+                       (row.get('Opp_CFBD_Prev_Spread_Archive_Reference_Used') and a.startswith(('EXPERT_BIGAL','BIGAL_')))
+                       for a in rule['atoms']):
+                    stats['archived_market_reference_capture_held']=stats.get('archived_market_reference_capture_held',0)+1
+                    continue
+                dep='SYSTEM_MINER|FROZEN_V5_SHARED_DISCOVERY' 
                 quote_fields={k:q[k] for k in ('game_id','market','side','book','line','odds',
                                                'quote_observed_at_utc','kickoff_utc')}
                 prepared.append({**quote_fields,'source_family':'SYSTEM_MINER','system_id':rule['rule_id'],
@@ -5231,6 +5626,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                         'artifact_sha256':audit['power_sos_specialist'].get('artifact_sha256'),
                         'live_input':audit['power_sos_specialist'].get('live_inputs',{}).get(gid)}}
                        if gid in power_fields and any(a.startswith('SPEC_POWER_SOS_CONTEXT_') for a in rule['atoms']) else {}),
+                    **({'cfbd_complete_source_bundle_uri':audit.get('complete_cfbd_source_bundle',{}).get('uri')} if complete_sources else {}),
                     'qualification_level':'HISTORICAL_SCREEN_ONLY','capture_id':cid,'bet_authority':0})
         stats['missing_atoms']=dict(missing)
         stats['rules_by_id']={rid:{**counts,'missing_atoms':dict(rule_missing[rid])}
@@ -5312,6 +5708,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
             'expert_context':audit.get('miner_expert_quote_inputs',{}),
             'prediction_tracker':audit.get('miner_pt_live_inputs',{}),
             'cfbd_matchups':audit.get('recovered_cfbd_matchup_games_by_field',{}),
+            'complete_cfbd_sources':audit.get('complete_cfbd_source_bundle',{}),
             'prior_scores':audit.get('completed_game_inputs',{}),
             'prior_market':audit.get('prior_market_history',{}),
             'travel':audit.get('travel_inputs',{}),
@@ -5322,6 +5719,19 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
         },
         'bet_authority':0,
     }
+    # Preserve raw coverage, separately summarize explicitly certified source
+    # omissions. Do not change the frozen evaluator's MISSING status.
+    availability=Counter(); structural=[]
+    for game_key,record in screen_games.items():
+        for atom,state in record['atom_values'].items():
+            if state!='MISSING':continue
+            reason=record.get('missing_atom_reasons',{}).get(atom,'UNVERIFIED_MISSING')
+            availability[reason]+=1
+            if reason=='STRUCTURAL_UNAVAILABLE_IN_VERIFIED_RESPONSE':structural.append({'game_market':game_key,'atom':atom})
+    audit['source_availability_summary']={'missing_atom_reasons':dict(availability),
+        'structural_unavailable_atom_evaluations':len(structural),'structural_unavailable_atoms':structural,
+        'missing_atoms_still_unknown':sum(availability.values())-len(structural),
+        'structural_exclusions_do_not_change_raw_coverage':True}
     audit['capture']=capture_audit
     return captured,audit
 
@@ -5647,7 +6057,12 @@ def _v55_cfbd_expert_bigal_rows(source, board, *, bq_client, storage_client, buc
             continue
         views[gid,'HOME']=fixture
         views[gid,'AWAY']=dict(fixture,Home_Team=away,Away_Team=home)
-    prior,prior_audit=_v55_miner_prior_market_context(bq_client,views,seasons,at,teams,held)
+    try:
+        complete_sources,bundle_audit=_v55_read_cfbd_complete_sources(storage_client,bucket,at)
+    except Exception as exc:
+        complete_sources={};bundle_audit={'status':'HOLD_COMPLETE_SOURCE_BUNDLE','error':type(exc).__name__}
+    prior,prior_audit=_v55_miner_prior_market_context(bq_client,views,seasons,at,teams,held,complete_sources)
+    prior_audit['complete_cfbd_source_bundle']=bundle_audit
     readiness=defaultdict(Counter)
     for idx,quote in out.iterrows():
         gid=_v55_live_id(quote.get('V55_Quote_Game_ID'))
@@ -5682,6 +6097,12 @@ def _v55_cfbd_expert_bigal_rows(source, board, *, bq_client, storage_client, buc
             if name in flags:
                 out.at[idx,name]=flags[name];out.at[idx,name+'_DataReady']=1
                 readiness[name]['TRUE' if flags[name] else 'FALSE']+=1
+                if (name=='BigAl_CF3_Fade19PlusFavoriteUpsetLoss' and flags[name]
+                        and context.get('Opp_CFBD_Prev_Spread_Archive_Reference_Used')):
+                    # Report the reconstructed flag but cannot publish an
+                    # execution-ready event based on an untimestamped /lines reference.
+                    out.at[idx,name+'_DataReady']=0
+                    readiness[name]['ARCHIVED_REFERENCE_RESEARCH_ONLY']+=1
             else:
                 readiness[name]['MISSING']+=1
     return out, {'status':'PASS_CFBD_BIGAL_RULE_EVALUATION','source':'CFBD_FINALS_AND_VERIFIED_SCORES_WITH_FEATURES',
@@ -8447,6 +8868,8 @@ def normalize_sport(sport_key: str) -> str:
     return mapping.get(s, s.upper() or "MLB")
 
 if __name__=='__main__':
+    if len(sys.argv)>1 and sys.argv[1]=='recover-cfbd-sources':
+        raise SystemExit(recover_cfbd_sources_main(sys.argv[2:]))
     if len(sys.argv)>1 and sys.argv[1]=='refresh-qb':
         raise SystemExit(refresh_qb_main(sys.argv[2:]))
     if len(sys.argv)>1 and sys.argv[1]=='activate':
