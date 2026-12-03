@@ -8350,7 +8350,102 @@ def build_v55_saved_history_r2(gcs,bq,bucket):
     return doc,{'status':'R2_PUBLISHED_RESEARCH_ONLY','uri':'gs://'+bucket+'/'+path,'sha256':digest,'qualification_uri':'gs://'+bucket+'/'+qpath,'qualification_sha256':qhash,'qualification_summary':{k:v for k,v in qualification.items() if k!='systems'},'ledger_count':len(doc['ledger']),'reference_counts':doc['reference_counts'],'excluded':doc['excluded'],'conflicts_excluded':doc['conflicts_excluded'],'replay_added_system_games':replay_audit.get('added_system_games',0),'saved_occurrence_recovery':recovery_sources,'reference_source_audit':source_audit,'bet_authority':0}
 
 
-def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), storage_client=None):
+def _v55_r3_refresh_qualification(doc, gcs, bucket, *, now):
+    """Reconcile immutable R2 grades with current proof, without rebuilding history.
+
+    An approved older registry is independently valid for its own evidence;
+    do not transplant its approval onto a different R2 sample.
+    """
+    root='research/ncaaf/v55/'
+    store=gcs.bucket(bucket)
+    def read(key):
+        raw=store.blob(root+key).download_as_bytes()
+        return json.loads(raw),hashlib.sha256(raw).hexdigest()
+    prior={};attestations={};issues={};receipts={}
+    try:prior,prior_sha=read('qualified_independent_brains_v55_current.json')
+    except Exception as exc:issues['prior_registry']=type(exc).__name__;prior_sha=None
+    try:
+        attestations,proof_sha=read('qualification_evidence/current.json')
+        if not isinstance(attestations,dict):raise ValueError('INVALID_PROOF_MAP')
+    except Exception as exc:issues['proof_source']=type(exc).__name__;attestations={};proof_sha=None
+    # Re-read only receipts actually referenced by an available proof. No API,
+    # BQ replay or model fitting. Do not trust an unverified receipt in JSON.
+    candidates=dict((prior.get('source_audit') or {}).get('source_receipts') or {})
+    candidates.update(doc.get('source_sha256') or {})
+    requested={s(r.get('pinned_source_name')) for r in attestations.values() if isinstance(r,dict)}
+    for name in sorted(requested):
+        rec=candidates.get(name) or {};uri=s(rec.get('uri'))
+        if not uri.startswith('gs://'):continue
+        try:
+            b,k=uri[5:].split('/',1);raw=gcs.bucket(b).blob(k).download_as_bytes()
+            if hashlib.sha256(raw).hexdigest()==rec.get('sha256'):receipts[name]=rec
+            else:issues['receipt:'+name]='HASH_MISMATCH'
+        except Exception as exc:issues['receipt:'+name]=type(exc).__name__
+    report=_v55_r2_qualification(doc,prior,receipts,attestations,now=now)
+    approved,hold=validate_v55_current_qualification(prior,raw_sha=prior_sha or '',now=now)
+    report.update(prior_registry_sha256=prior_sha,proof_source_sha256=proof_sha,
+        source_issues=issues,prior_registry_hold=hold,
+        independently_approved_legacy_rule_count=len((approved or {}).get('rules') or {}),
+        legacy_approval_not_transferred_to_r2=True)
+    return report
+
+
+def _v55_r3_engine_handoff(results, qualification, signals, quotes, boards, gcs, bucket, *, now):
+    """Join R2 candidate identities to the existing guarded decision engine.
+
+    All decisions are audit-only. The existing exact ROI certificate, original
+    capture, opposing-side and live price safeguards remain authoritative.
+    """
+    uri=s(os.getenv('NCAAF_V55_ROI_REGISTRY_URI')) or 'gs://'+bucket+'/research/ncaaf/v55/two_engine_roi/current_registry.json'
+    registry=None;registry_sha=None;registry_error=None
+    try:
+        if not uri.startswith('gs://'):raise ValueError('INVALID_ROI_REGISTRY_URI')
+        b,k=uri[5:].split('/',1);raw=gcs.bucket(b).blob(k).download_as_bytes()
+        registry=json.loads(raw);registry_sha=hashlib.sha256(raw).hexdigest()
+    except Exception as exc:registry_error=type(exc).__name__
+    # Reuse the authority implementation rather than a second approval engine.
+    # Empty board price fields are fine: verified exact quotes are supplied.
+    rows,engine=evaluate(boards,signals,registry,extra_quotes=list(quotes),now=now,allow_authority=False)
+    def key(r,engine_row=False):
+        return (s(r.get('game_id')),market(r.get('market')),s(r.get('side')).upper(),
+            s(r.get('price_book' if engine_row else 'book')).lower(),
+            num(r.get('price_spread' if engine_row else 'line')),
+            num(r.get('price_odds' if engine_row else 'odds')),
+            clock(r.get('quote_utc' if engine_row else 'quote_observed_at_utc')))
+    decisions={}
+    for row in rows:
+        for c in json.loads(row.get('V55_Unified_Candidates_JSON') or '[]'):
+            decisions[key(c,True)]=c
+    qmap={(r['family'],r['system_id'],r['market']):r for r in qualification['systems']}
+    counts=Counter();trace=[]
+    for r in results:
+        components=[tuple(c) for c in r['components']]
+        holds=set();screen=r['historical_direction_screen']['screen']
+        if not screen['pass']:holds.add('HISTORICAL_COMBINATION_SCREEN_NOT_PASSED')
+        for component in components:
+            q=qmap.get(component)
+            if not q or not q.get('historical_qualification_ready'):
+                holds.add('COMPONENT_PROOF_NOT_READY')
+        c=decisions.get(key(r));expected={a+'|'+b for a,b,_ in components}
+        certified=bool(c and c.get('certificate_id') and set(c.get('qualified_family_keys') or [])==expected)
+        if not certified:holds.add('NO_EXACT_COMPONENT_ROI_CERTIFICATE')
+        if not c:holds.add('NO_ORIGINAL_AUTHORITY_CANDIDATE_AT_EXACT_QUOTE')
+        elif c.get('status')=='CERTIFIED_OPPOSING_SIDE_VETO':holds.add('CERTIFIED_OPPOSING_SIDE_VETO')
+        status='HOLD' if holds else 'MATCHED_CERTIFICATE_AUDIT_ONLY'
+        counts[status]+=1
+        trace.append({'game_id':r['game_id'],'market':r['market'],'book':r['book'],'side':r['side'],'line':r['line'],'odds':r['odds'],
+            'quote_observed_at_utc':r['quote_observed_at_utc'],'components':components,
+            'historical_screen_pass':screen['pass'],'status':status,'holds':sorted(holds),
+            'engine_status':c.get('status') if c else None,'certificate_id':c.get('certificate_id') if certified else None,'bet_authority':0})
+    return {'status':'R3_DECISION_ENGINE_RECONCILED_AUDIT_ONLY','registry_uri':uri,'registry_sha256':registry_sha,
+        'registry_error':registry_error,'registry_status':(registry or {}).get('status'),
+        'engine_validated_certificates':engine['v55_validated_edge_certificates'],
+        'engine_candidate_rows':engine['v55_candidate_rows'],'engine_authorized_bets':engine['v55_authorized_bet_rows'],
+        'counts':dict(counts),'hold_counts':dict(Counter(h for r in trace for h in r['holds'])),
+        'results':trace,'bet_authority':0,'authority_enabled_for_call':False}
+
+
+def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), storage_client=None, boards=(), now=None):
     """Read a pinned library, match exact current quotes; no authority mutation."""
     uri=os.getenv('NCAAF_V55_SAVED_HISTORY_URI','').strip()
     digest=os.getenv('NCAAF_V55_SAVED_HISTORY_SHA256','').strip()
@@ -8436,7 +8531,13 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
                                 'independence_certified':False,'research_only':True,'bet_authority':0})
             if truncated:break
         if truncated:break
+    qualification=None;handoff=None
+    if doc.get('revision')=='R2':
+        at=now or datetime.now(timezone.utc)
+        qualification=_v55_r3_refresh_qualification(doc,gcs,bucket,now=at)
+        handoff=_v55_r3_engine_handoff(results,qualification,signals,verified_quotes,boards,gcs,bucket,now=at)
     return {'status':'PINNED_HISTORY_READ','sha256':digest,'r2_build_receipt':build_receipt,'eligible_saved_systems':len(histories),
+            'r3_qualification_reconciliation':qualification,'r3_decision_engine_handoff':handoff,
             'combination_order_counts':dict(Counter(str(len(r['components'])) for r in results)),
             'truncated':truncated,'by_family':dict(Counter(k[0] for k in histories)),
             'unmatched_proposals':dict(unmatched),
@@ -8750,7 +8851,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None):
                  'source_is_model_forecast_not_frozen_directional_rule':True,
                  'research_only':True,'bet_authority':0})
     try:
-        saved_history=v55_saved_history_live_research(signals,model_origins,verified_quotes=quotes)
+        saved_history=v55_saved_history_live_research(signals,model_origins,verified_quotes=quotes,boards=inputs,now=now)
     except Exception as exc:
         saved_history={'status':'HOLD_SAVED_HISTORICAL_LIBRARY','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0}
     expert_first_rows=sum(bool(r['expert_first_without_core_value']) for r in records)
