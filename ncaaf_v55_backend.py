@@ -3598,6 +3598,7 @@ def _v55_collect_cfbd_sources_for_audit(storage_client,bucket,season):
 
 def _v55_read_cfbd_complete_sources(storage_client,bucket,at):
     uri=s(os.getenv('NCAAF_V55_CFBD_SOURCE_RECOVERY_URI'))
+    if uri.upper()=='AUTO':uri=''
     if not uri:
         # Normal weekly runs can reuse the immutable season bundle without API
         # calls. Explicit URI still wins. Do not silently select a failed bundle.
@@ -3613,7 +3614,12 @@ def _v55_read_cfbd_complete_sources(storage_client,bucket,at):
                 doc=json.loads(payload); index=_v55_cfbd_validate_complete_sources(doc,at)
                 y=doc['season']; prior=y-1
                 required=[('/games',{'year':y,'seasonType':'both','classification':'fbs'}),('/player/portal',{'year':y}),('/ppa/players/season',{'year':prior,'excludeGarbageTime':'true'}),('/player/usage',{'year':prior,'excludeGarbageTime':'true'})]
-                if y!=season or not all(index.get(_v55_cfbd_request_key(ep,q),{}).get('status')=='SUCCESS' for ep,q in required):raise ValueError('CORE_RESPONSE_MISSING')
+                required.extend([('/ratings/'+ep,{'year':prior}) for ep in ('sp','fpi','core')])
+                required.extend([('/teams/fbs',{'year':prior}),('/teams/fbs',{'year':y}),
+                    ('/games',{'year':prior,'seasonType':'both','classification':'fcs'}),
+                    ('/lines',{'year':y,'seasonType':'both'})])
+                if y!=season or not all(index.get(_v55_cfbd_request_key(ep,q),{}).get('status')=='SUCCESS' for ep,q in required):raise ValueError('REQUIRED_RESPONSE_MISSING')
+                if not any(e.get('endpoint')=='/ratings/elo' and e.get('status')=='SUCCESS' and e.get('params',{}).get('year')==y for e in index.values()):raise ValueError('ELO_RESPONSE_MISSING')
                 return index,{'status':'VERIFIED_COMPLETE_RESPONSES','uri':'gs://'+bucket+'/'+key,'season':y,'completed_at':doc['completed_at'],'selection':'AUTO_LATEST_VALID_SEASON_BUNDLE','rejected_newer_objects':rejected,'historical_vintage_certified':False,'requests':[{k:v for k,v in r.items() if k!='rows'} for r in index.values()]}
             except Exception as exc:rejected.append({'key':key,'reason':type(exc).__name__})
         return {},{'status':'NO_VALID_AUTO_REUSE_BUNDLE','rejected_objects':rejected}
@@ -3685,7 +3691,7 @@ def _v55_cfbd_rating_source_state(index,year,team,ep,raw,classification):
          _v55_cfbd_full_rows(index,'/teams/fbs',{'year':year})}
     fbs.discard('')
     rated={_v55_cfbd_school_key(x.get('team')) for x in rows if _v55_cfbd_school_key(x.get('team'))}
-    rated-= {'nationalaverage','fbsaverage','average'}
+    rated-= {'nationalaverage','nationalaverages','fbsaverage','fbsaverages','average','averages'}
     if (classification=='FCS' and team not in fbs and len(fbs)>=100 and rated
             and rated<=fbs and len(rated)/len(fbs)>=.95):
         return 'STRUCTURAL_UNAVAILABLE_IN_VERIFIED_RESPONSE'
@@ -3697,7 +3703,7 @@ def _v55_cfbd_rating_source_state(index,year,team,ep,raw,classification):
         if specific and all(e.get('status') in ('SUCCESS','SUCCESS_EMPTY') for e in specific):
             returned=[p for e in specific for p in e.get('rows',[])]
             # SP sometimes returns a league aggregate. This is not the team rating.
-            if returned and all(_v55_cfbd_rating_row_identity(p,year) in ('nationalaverage','fbsaverage','average') for p in returned):
+            if returned and all(_v55_cfbd_rating_row_identity(p,year) in ('nationalaverage','nationalaverages','fbsaverage','fbsaverages','average','averages') for p in returned):
                 return 'SOURCE_TEAM_OMITTED_TARGETED_RESPONSE_AGGREGATE_ONLY'
             if returned:return 'SOURCE_TARGETED_RESPONSE_IDENTITY_MISMATCH'
         return 'SOURCE_TEAM_ABSENT_VERIFIED_FCS_SCOPE_UNCERTIFIED' 
@@ -4653,6 +4659,7 @@ def _v55_miner_pathi_inputs(row, generator):
             if ('Moved_' in name or 'Crossed_Key_' in name) and opening is None:
                 continue
             if name=='Pathi_FB_Dog_TotalSpread_Gap_LE10' and num(side.get(name+'_DataReady'))!=1:
+                if (-current if road else current)<=0:result[name+suffix]=0
                 continue
             result[name+suffix]=int(value)
         # The original threshold formulas are unavailable. On a line that
@@ -5652,9 +5659,11 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
             alternate_cross_market_atoms=set()
             recorded_cross_market_evidence=None
             if (mkt in ('spreads','totals')
-                    and any(name.startswith(('IMPLIED_','SPREAD_TOTAL_RATIO_','BIG_FAVORITE_LOW_',
+                    and (any(name.startswith(('IMPLIED_','SPREAD_TOTAL_RATIO_','BIG_FAVORITE_LOW_',
                                              'BIG_DOG_LOW_IMPLIED_SCORE'))
-                            for name in market_atoms-atoms.keys())
+                            for name in market_atoms-atoms.keys()) or
+                         (mkt=='spreads' and pathi_catalog and pathi_generator is not None and
+                          bool({'EXPERT_PATHI_ANY','EXPERT_PATHI_MULTI_2PLUS'} & (market_atoms-atoms.keys()))))
                     and (num(row.get('Opening_Spread')) is None or num(row.get('Opening_Total')) is None)):
                 spreads={book:(stamp,line) for stamp,book,kick,line in opening_spreads.get(gid,())
                          if kick==kickoff and abs(line)<=100 and stamp<=clock(base['quote_observed_at_utc'])}
@@ -5703,6 +5712,24 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                         pd.DataFrame([{**row,'Opening_Spread':spread,'Opening_Total':total}]).dropna(axis=1,how='all'),
                         for_live=True,market=mkt,enforce_support_floor=False)
                         if r['family']=='CROSS_MARKET_STRUCTURE' and r['name'] in market_atoms and r['name'] not in atoms}
+                    # Only the total/spread gap may borrow an opening pair; movement
+                    # and current role keep their original same-book input. The
+                    # frozen gap recipe uses current dog identity even in fallback.
+                    if mkt=='spreads' and pathi_catalog and pathi_generator is not None:
+                        gap_name='Pathi_FB_Dog_TotalSpread_Gap_LE10'
+                        current=num(row.get('Current_Spread'))
+                        if current is not None and num(row.get('Current_Total')) is None and total>=abs(spread):
+                            gap=total-abs(spread)
+                            for suffix,side_line in (('',current),('__ROAD_SIDE',-current)):
+                                if suffix and num(row.get('Neutral_Site'))!=0:continue
+                                row.setdefault(gap_name+suffix,int(side_line>0 and gap<=10))
+                            for name,threshold in (('EXPERT_PATHI_ANY',1),('EXPERT_PATHI_MULTI_2PLUS',2)):
+                                if name not in market_atoms or name in atoms:continue
+                                keys=list(pathi_catalog)+([f+'__ROAD_SIDE' for f in pathi_catalog] if num(row.get('Neutral_Site'))!=1 else [])
+                                lower=sum(num(row.get(f))==1 for f in keys)
+                                upper=_v55_miner_pathi_maximum(row,pathi_catalog)
+                                if lower>=threshold or upper<threshold:
+                                    cross_results[name]=lower>=threshold
                     atoms.update(cross_results)
                     alternate_cross_market_atoms.update(cross_results)
                     if cross_results:
@@ -7165,19 +7192,31 @@ def grade_v55_live_picks_from_history(gcs, bucket, signals, verified_quotes, *,
     # Exact independent pairwise cross-brain research intersections. Multiple
     # same-family systems do not invalidate an otherwise independent pair.
     from itertools import combinations as choose_pairs
+    combination_truncated=0
+    combination_limit=50000
     by_quote=defaultdict(list)
     for origin,key in picks:
         by_quote[key].append(origin)
     combinations=[]
     for key,origins_at_quote in by_quote.items():
         gid,market_name,book,side,line,odds,quoted,_=key
-        for components in choose_pairs(sorted(set(origins_at_quote)),2):
-            if components[0][0]==components[1][0]:continue
+        from itertools import product
+        groups=defaultdict(list)
+        for origin in sorted(set(origins_at_quote)):
+            d=dependencies[(origin,key)]
+            if len(d)==1 and '' not in d:groups[origin[0]].append(origin)
+        subsets=(components for n in range(2,len(groups)+1)
+                 for families in choose_pairs(sorted(groups),n)
+                 for components in product(*(groups[f] for f in families)))
+        for components in subsets:
             dep=[dependencies[(origin,key)] for origin in components]
-            if any(len(d)!=1 or '' in d for d in dep) or len(set().union(*dep))!=2:continue
+            if len(set().union(*dep))!=len(components):continue
+            if len(combinations)>=combination_limit:
+                combination_truncated+=1;break
             observed=max(picks[(origin,key)] for origin in components)
-            first,second=[asof_grades(origin,observed,gid) for origin in components]
-            shared={game:entry for game,entry in first.items() if second.get(game)==entry}
+            histories=[asof_grades(origin,observed,gid) for origin in components]
+            first,*rest=sorted(histories,key=len)
+            shared={game:entry for game,entry in first.items() if all(h.get(game)==entry for h in rest)}
             evidence=summarize(shared)
             combinations.append({'game_id':gid,'market':market_name,'book':book,'side':side,
                 'line':line,'odds':odds,'quote_observed_at_utc':quoted.isoformat(),
@@ -7203,6 +7242,9 @@ def grade_v55_live_picks_from_history(gcs, bucket, signals, verified_quotes, *,
             'saved_historical_grades_using_fallback':dict(Counter(
                 source for key,source in saved_line_fallbacks.items() if key not in conflicts)),
             'exact_combinations':combinations,
+            'combination_order_counts':dict(Counter(str(len(c['components'])) for c in combinations)),
+            'combination_truncated_quote_groups':combination_truncated,
+            'combination_limit':combination_limit,
             'by_family':family_coverage,
             'conflicting_system_game_grades_excluded':len(conflicts),
             'picks':result,'bet_authority':0}
@@ -8252,6 +8294,17 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None):
                             'feature_original_capture_certified':r.get('original_feature_capture_verified') is True,
                             'brain_signal_families':sorted(signal_counts.get(gid,set())),
                             'status':'SHADOW_NOT_AUTHORIZED','bet_authority':0})
+    model_origins=[]
+    for record in records:
+        for fam in ('CORE','STAT'):
+            model=record['models'].get(fam) or {}
+            ev=num(model.get('shadow_ev_per_unit'));prob=num(model.get('shadow_probability'))
+            if ev is None or prob is None or ev<=0:continue
+            model_origins.append({k:record[k] for k in ('game_id','market','side','book','quote_observed_at_utc','kickoff_utc','quoted_line','quoted_odds','quote_age_minutes') } |
+                {'source_family':fam,'probability':prob,'estimated_ev_per_unit':ev,
+                 'existing_expert_families':record['expert_origin_families'],
+                 'source_is_model_forecast_not_frozen_directional_rule':True,
+                 'research_only':True,'bet_authority':0})
     expert_first_rows=sum(bool(r['expert_first_without_core_value']) for r in records)
     paired_games={(r['game_id'],r['market'],r['book']) for r in records}
     return {'status':'SHADOW_SCORED' if records else 'HOLD_LIVE_SCORING_INPUTS',
@@ -8259,7 +8312,10 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None):
             'expert_first_shadow_sides':expert_first_rows,
             'live_probability_policy':'GAUSSIAN_AUTHORITY_PATH_UNCHANGED__RESIDUAL_CDF_RESEARCH_PARALLEL',
             'scored_market_sides':len(records),'scored_games':len(set(r['game_id'] for r in records)),
-            'holds':dict(holds),'records':records,'bet_authority':0}
+            'holds':dict(holds),'records':records,'bet_authority':0,
+            'model_directional_shadow_candidates':model_origins,
+            'model_directional_shadow_counts':dict(Counter(c['source_family'] for c in model_origins)),
+            'model_directional_shadow_policy':'POSITIVE_MODEL_EV_RESEARCH_ONLY_NOT_ORIGINAL_RULE_CAPTURE'}
 
 # END INLINED FULL-HISTORY SCORER
 

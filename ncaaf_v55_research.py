@@ -1445,7 +1445,7 @@ def v55_frozen_qualification_report(events, team_map, source_receipts, *,
         # Report precise attestation gaps even when the proof registry is absent.
         if 'MISSING_INDEPENDENT_SYSTEM_ATTESTATION' in proof_holds:
             proof_holds.discard('MISSING_INDEPENDENT_SYSTEM_ATTESTATION')
-            proof_holds.update(('INDEPENDENT_CHRONOLOGICAL_FOLDS_NOT_ATTESTED',
+            proof_holds.update(('EXISTING_FULL_HISTORY_VALIDATION_EVIDENCE_NOT_LINKED',
                  'PREGAME_FEATURE_VINTAGE_NOT_ATTESTED','LIVE_RULE_FIELD_RECIPE_NOT_ATTESTED',
                  'MULTIPLE_TESTING_AND_SOURCE_INDEPENDENCE_NOT_ATTESTED'))
         holds.extend(sorted(proof_holds))
@@ -1554,7 +1554,8 @@ def v55_recover_qualification_evidence_inventory(report, source_receipts, *,
                            if 'RETROSPECTIVE_CONFIRMATION_' not in h],
                       'needs_exact_rule_lookup':True,
                       'needs_independent_pre_2024_freeze_receipt':False,
-                      'needs_independent_chronological_validation':True,
+                      'needs_independent_chronological_validation':False,
+                      'needs_existing_full_history_or_legacy_validation_proof':True,
                       'needs_pregame_feature_leakage_audit':True,
                       'needs_live_rule_feature_parity_test':True,
                       'needs_multiplicity_and_dependency_audit':True,
