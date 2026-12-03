@@ -8000,6 +8000,180 @@ def v55_live_market_rich_quote_features(paired_quotes, *, now=None):
     return by_game
 
 
+
+# Persistent retrospective evidence, separate from original live capture.
+V55_HISTORICAL_LIBRARY_SCHEMA='V55-HISTORICAL-DIRECTION-LIBRARY-20261203-R1'
+
+def build_v55_saved_history(archive_path):
+    """Build from the operator's saved research export; never train or discover rules."""
+    import zipfile,gzip
+    from ncaaf_v55_research import grade
+    root='v55_historical_evidence/'
+    receipts={}
+    with zipfile.ZipFile(archive_path) as z:
+        def read(name):
+            raw=z.read(root+name);receipts[name]=hashlib.sha256(raw).hexdigest()
+            return gzip.decompress(raw) if name.endswith('.gz') else raw
+        def rows(name):
+            return csv.DictReader(io.StringIO(read(name).decode('utf-8-sig')))
+        def key(r):return int(r['season']),str(r['canonical_game_id'])
+        fixtures={};bad=set();spread_refs=defaultdict(set)
+        for r in rows('combined_edge_game_audit_latest.csv.gz'):
+            k=key(r)
+            if not 2013<=k[0]<=2025:continue
+            h,a=num(r['home_final_score']),num(r['away_final_score'])
+            if h is None or a is None or min(h,a)<0 or h!=int(h) or a!=int(a):continue
+            v=(r['home_team'],r['away_team'],h,a)
+            if k in fixtures and fixtures[k]!=v:bad.add(k)
+            fixtures[k]=v
+            line=num(r['home_spread_as_interpreted'])
+            if r['market_source']=='VERIFIED_PREKICK_SNAPSHOT' and r['orientation']=='AS_RECORDED_HOME_SPREAD' and line is not None:
+                spread_refs[k].add(line)
+        fixtures={k:v for k,v in fixtures.items() if k not in bad}
+        events={};conflicts=set();source_counts=Counter();excluded=Counter()
+        def add(fam,sid,m,k,side,source):
+            if fam not in BRAINS or not sid or k not in fixtures:return
+            ht,at,h,a=fixtures[k]
+            if m=='totals':excluded['TOTAL_REFERENCE_NOT_IN_EXPORT']+=1;return
+            if side not in ('HOME','AWAY') or m not in ('spreads','h2h'):return
+            line=None
+            if m=='spreads':
+                refs=spread_refs.get(k,set())
+                if len(refs)!=1:excluded['SPREAD_REFERENCE_UNVERIFIED_OR_AMBIGUOUS']+=1;return
+                line=next(iter(refs))*(1 if side=='HOME' else -1)
+            outcome=grade(m,side,line,h,a)
+            if not outcome:return
+            ek=(fam,sid,m,*k);value=(side,line,outcome)
+            if ek in events and events[ek][0]!=value:conflicts.add(ek)
+            if ek not in events:events[ek]=(value,set())
+            events[ek][1].add(source);source_counts[source]+=1
+        for raw in read('frozen_brain_canonical_events_latest.jsonl').splitlines():
+            r=json.loads(raw);k=(int(r['season']),str(r['cfbd_game_id']))
+            if k not in fixtures:continue
+            ht,at,_,_=fixtures[k];target=r['target']
+            side='HOME' if target==ht else 'AWAY' if target==at else target if r['market']=='totals' else None
+            add(r['brain'],r['system_id'],r['market'],k,side,'CANONICAL_SAVED_OCCURRENCE')
+        for r in rows('seven_brain_game_input_audit_latest.csv.gz'):
+            k=key(r)
+            if k not in fixtures:continue
+            ht,at,h,a=fixtures[k]
+            if (r['home_team'],r['away_team'])!=(ht,at) or num(r['final_home_margin'])!=h-a:
+                excluded['OOF_IDENTITY_OR_FINAL_MISMATCH']+=1;continue
+            for fam in ('CORE','STAT'):
+                margin=num(r[fam.lower()+'_margin_oof'])
+                if margin is None:continue
+                for m in ('spreads','h2h'):
+                    refs=spread_refs.get(k,set())
+                    if m=='spreads' and len(refs)!=1:continue
+                    edge=margin+(next(iter(refs)) if m=='spreads' else 0)
+                    if abs(edge)<=1e-7:continue
+                    add(fam,'OOF_MARGIN_DIRECTION_V1',m,k,'HOME' if edge>0 else 'AWAY','SAVED_OOF_DIRECTION_NOT_EV_POLICY')
+        # Preserve other saved evidence receipts without pretending their grades
+        # share the same reference or prove original capture.
+        for name in ('stage2_frozen_brain_events.csv','frozen_rule_evidence_v3.csv',
+                     'expert_system_occurrences_canonical_v2.csv','current_manifest.json',
+                     'qualified_independent_brains_v55_current.json','recovery_queue_latest.json',
+                     'pregame_events_latest.jsonl.gz'):
+            raw=z.read(root+name);receipts[name]=hashlib.sha256(raw).hexdigest()
+    ledger=[];counts=defaultdict(lambda:defaultdict(Counter))
+    for ek,(v,src) in sorted(events.items()):
+        if ek in conflicts:continue
+        fam,sid,m,year,gid=ek;side,line,outcome=v
+        ledger.append([fam,sid,m,year,gid,side,line,outcome,sorted(src)])
+        counts[(fam,sid,m)][str(year)][outcome]+=1
+    summaries=[]
+    for (fam,sid,m),years in sorted(counts.items()):
+        yearly={y:{'wins':c['WIN'],'losses':c['LOSS'],'pushes':c['PUSH']} for y,c in years.items()}
+        summaries.append({'family':fam,'system_id':sid,'market':m,'by_season':yearly,
+                          'screen':v55_full_history_statistical_screen(yearly)})
+    return {'schema':V55_HISTORICAL_LIBRARY_SCHEMA,'research_only':True,'bet_authority':0,
+            'seasons':[2013,2025],'source_sha256':receipts,'source_counts':dict(source_counts),
+            'excluded':dict(excluded),'conflicts_excluded':len(conflicts),'ledger':ledger,'systems':summaries,
+            'limitations':['OOF_DIRECTION_NOT_HISTORICAL_POSITIVE_EV_POLICY','TOTALS_REFERENCE_NOT_IN_EXPORT',
+                'FROZEN_DEFINITION_AND_FEATURE_VINTAGE_NOT_ATTESTED','MARKET_RICH_DIRECTION_NOT_VALIDATED',
+                'EXPERT_AND_MINER_DEPENDENCIES_NOT_CERTIFIED']}
+
+def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), storage_client=None):
+    """Read a pinned library, match exact current quotes; no authority mutation."""
+    uri=os.getenv('NCAAF_V55_SAVED_HISTORY_URI','').strip()
+    digest=os.getenv('NCAAF_V55_SAVED_HISTORY_SHA256','').strip()
+    if not uri:return {'status':'NOT_CONFIGURED','bet_authority':0}
+    if not uri.startswith('gs://') or len(digest)!=64:raise ValueError('PINNED_HISTORY_REQUIRED')
+    import gzip
+    if storage_client is None:
+        from google.cloud import storage
+        storage_client=storage.Client()
+    gcs=storage_client;bucket,path=uri[5:].split('/',1)
+    raw=gcs.bucket(bucket).blob(path).download_as_bytes()
+    if hashlib.sha256(raw).hexdigest()!=digest:raise ValueError('HISTORY_CHECKSUM_MISMATCH')
+    doc=json.loads(gzip.decompress(raw))
+    if doc.get('schema')!=V55_HISTORICAL_LIBRARY_SCHEMA or doc.get('bet_authority')!=0 or doc.get('research_only') is not True:
+        raise ValueError('INVALID_HISTORY_SCHEMA')
+    library,_,_,_,_=_v55_published_miner_library(gcs,bucket)
+    allowed={(r['rule_id'],r['market']) for r in library}
+    histories=defaultdict(dict)
+    for fam,sid,m,y,gid,side,line,outcome,src in doc['ledger']:
+        if not 2013<=y<=2025:raise ValueError('HISTORY_SEASON_OUTSIDE_SCOPE')
+        if fam=='SYSTEM_MINER' and (sid,m) not in allowed:continue
+        histories[(fam,sid,m)][(y,gid)]=(side,line,outcome)
+    def qkey(r,proposal=False):
+        return (s(r.get('game_id')),market(r.get('market')),s(r.get('book')).lower(),s(r.get('side')).upper(),
+                num(r.get('quoted_line' if proposal else 'line')),num(r.get('quoted_odds' if proposal else 'odds')),
+                clock(r.get('quote_observed_at_utc')),clock(r.get('kickoff_utc')))
+    groups=defaultdict(set)
+    current_keys={qkey(r) for r in verified_quotes}
+    unmatched=Counter()
+    for r in proposals:
+        k=qkey(r,True)
+        origin=(family(r.get('source_family')),'OOF_MARGIN_DIRECTION_V1',k[1])
+        # Positive price EV can favor an underdog that the point forecast does
+        # not select. Do not apply straight-direction history to that proposal.
+        p=num(r.get('predicted_home_margin_or_total'))
+        if k not in current_keys:unmatched['QUOTE_NOT_EXACT']+=1;continue
+        if origin not in histories:unmatched['NO_SAVED_DIRECTION_HISTORY']+=1;continue
+        if p is None or k[3] not in ('HOME','AWAY'):
+            unmatched['NO_MATCHING_POINT_DIRECTION']+=1;continue
+        edge=p*(1 if k[3]=='HOME' else -1)
+        if k[1]=='spreads':
+            if k[4] is None:continue
+            edge+=k[4]
+        if edge<=1e-7:unmatched['POSITIVE_EV_NOT_POINT_DIRECTION']+=1;continue
+        groups[k].add(origin)
+    for r in signals:
+        k=qkey(r);origin=(family(r.get('source_family')),s(r.get('system_id')),k[1])
+        if k not in current_keys or origin not in histories or not truth(r.get('direction_verified')):continue
+        obs=clock(r.get('signal_observed_at_utc'))
+        if not obs or not k[-1] or obs>=k[-1] or not (r.get('signal_capture_ref') or r.get('source_capture_ref')):continue
+        groups[k].add(origin)
+    from itertools import combinations,product
+    def summary(h):
+        counts=defaultdict(Counter)
+        for (year,_),(_,_,outcome) in h.items():counts[str(year)][outcome]+=1
+        yearly={y:{'wins':c['WIN'],'losses':c['LOSS'],'pushes':c['PUSH']} for y,c in counts.items()}
+        return {'by_season':yearly,'screen':v55_full_history_statistical_screen(yearly)}
+    results=[];cache={};truncated=False
+    for k,origins in sorted(groups.items(),key=lambda x:str(x[0])):
+        family_groups=defaultdict(list)
+        for origin in sorted(origins):family_groups[origin[0]].append(origin)
+        for n in range(1,len(family_groups)+1):
+            for combo in (c for fs in combinations(sorted(family_groups),n) for c in product(*(family_groups[f] for f in fs))):
+                if len(results)>=50000:truncated=True;break
+                if combo not in cache:
+                    hs=sorted((histories[o] for o in combo),key=len)
+                    cache[combo]=summary({g:v for g,v in hs[0].items() if all(h.get(g)==v for h in hs[1:])})
+                results.append({'game_id':k[0],'market':k[1],'book':k[2],'side':k[3],'line':k[4],'odds':k[5],
+                                'quote_observed_at_utc':k[6].isoformat() if k[6] else None,
+                                'components':combo,'historical_direction_screen':cache[combo],
+                                'independence_certified':False,'research_only':True,'bet_authority':0})
+            if truncated:break
+        if truncated:break
+    return {'status':'PINNED_HISTORY_READ','sha256':digest,'eligible_saved_systems':len(histories),
+            'combination_order_counts':dict(Counter(str(len(r['components'])) for r in results)),
+            'truncated':truncated,'by_family':dict(Counter(k[0] for k in histories)),
+            'unmatched_proposals':dict(unmatched),
+            'limitations':doc['limitations'],'results':results,'bet_authority':0}
+
+
 def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None):
     """Score audited forward feature snapshots and actual fresh paired quotes.
 
@@ -8302,9 +8476,14 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None):
             if ev is None or prob is None or ev<=0:continue
             model_origins.append({k:record[k] for k in ('game_id','market','side','book','quote_observed_at_utc','kickoff_utc','quoted_line','quoted_odds','quote_age_minutes') } |
                 {'source_family':fam,'probability':prob,'estimated_ev_per_unit':ev,
+                 'predicted_home_margin_or_total':model.get('predicted_home_margin_or_total'),
                  'existing_expert_families':record['expert_origin_families'],
                  'source_is_model_forecast_not_frozen_directional_rule':True,
                  'research_only':True,'bet_authority':0})
+    try:
+        saved_history=v55_saved_history_live_research(signals,model_origins,verified_quotes=quotes)
+    except Exception as exc:
+        saved_history={'status':'HOLD_SAVED_HISTORICAL_LIBRARY','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0}
     expert_first_rows=sum(bool(r['expert_first_without_core_value']) for r in records)
     paired_games={(r['game_id'],r['market'],r['book']) for r in records}
     return {'status':'SHADOW_SCORED' if records else 'HOLD_LIVE_SCORING_INPUTS',
@@ -8313,6 +8492,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None):
             'live_probability_policy':'GAUSSIAN_AUTHORITY_PATH_UNCHANGED__RESIDUAL_CDF_RESEARCH_PARALLEL',
             'scored_market_sides':len(records),'scored_games':len(set(r['game_id'] for r in records)),
             'holds':dict(holds),'records':records,'bet_authority':0,
+            'saved_historical_direction_research':saved_history,
             'model_directional_shadow_candidates':model_origins,
             'model_directional_shadow_counts':dict(Counter(c['source_family'] for c in model_origins)),
             'model_directional_shadow_policy':'POSITIVE_MODEL_EV_RESEARCH_ONLY_NOT_ORIGINAL_RULE_CAPTURE'}
