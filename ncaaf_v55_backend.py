@@ -241,7 +241,10 @@ def quote_normal(raw,at,age_limit=V55_EXECUTION_QUOTE_MAX_AGE_MINUTES):
         return None
     return dict(game_id=gid,market=m,side=side,book=book,line=(line if m!='h2h' else None),
                 odds=odds,quote=quoted,kickoff=kick,
-                oldest_pair_quote_observed_at_utc=age_basis.isoformat())
+                kickoff_utc=kick.isoformat(),quote_observed_at_utc=quoted.isoformat(),
+                oldest_pair_quote_observed_at_utc=age_basis.isoformat(),
+                paired_source_verified=True,backend_published_quote_verified=True,
+                quote_capture_ref=raw.get('quote_capture_ref'))
 
 def _v55_signal_quote_sequence(event, observed, quoted, book_quote, at):
     """Two legitimate prospective sequences; NEVER backdate model decisions.
@@ -455,7 +458,8 @@ def v55_apply_combined_model_authority(board_rows, shadow, attestation, *,
     return board_rows,audit
 
 
-def evaluate(board,signals,registry,*,now=None,extra_quotes=None,max_bets=3,allow_authority=True):
+def evaluate(board,signals,registry,*,now=None,extra_quotes=None,max_bets=3,allow_authority=True,
+             historical_candidates=(),r4_authority_ready=False):
     """Return one canonical backend board and audit for all markets/seven brains.
 
     A missing/incomplete registry is a research HOLD. A certified opposing side
@@ -468,19 +472,29 @@ def evaluate(board,signals,registry,*,now=None,extra_quotes=None,max_bets=3,allo
     at=clock(now) if now else datetime.now(timezone.utc)
     if not at:raise ValueError('INVALID_TIME')
     certs=checked_registry(registry,at)
+    r4_by_quote=defaultdict(list)
+    for r in historical_candidates or ():
+        if isinstance(r,dict):r4_by_quote[_v55_r4_quote_key(r)].append(r)
     rawquotes=row_quotes(board)+(extra_quotes or [])
     quotes=[q for r in rawquotes if (q:=quote_normal(r,at))]
     # A spread's HOME (-6) and AWAY (+6) MUST be paired by absolute
     # magnitude; grouping by the signed line would silently lose the pair.
-    grouped=defaultdict(dict)
+    grouped=defaultdict(dict);conflicting_latest=set()
     for q in quotes:
         grouping_line=(abs(q['line']) if q['market']=='spreads' else q['line'])
         key=(q['game_id'],q['market'],q['book'],grouping_line)
-        old=grouped[key].get(q['side'])
+        old=grouped[key].get(q['side']);sidekey=(key,q['side'])
         if old is None or q['quote']>old['quote']:
-            grouped[key][q['side']]=q
+            grouped[key][q['side']]=q;conflicting_latest.discard(sidekey)
+        elif q['quote']==old['quote']:
+            if (q['odds'],q['line'],q['kickoff'])!=(old['odds'],old['line'],old['kickoff']):
+                conflicting_latest.add(sidekey)
+            else:
+                old['oldest_pair_quote_observed_at_utc']=min(old['oldest_pair_quote_observed_at_utc'],q['oldest_pair_quote_observed_at_utc'])
     pairs=[];rejected_quotes=0
-    for _,g in grouped.items():
+    for key,g in grouped.items():
+        if any((key,side) in conflicting_latest for side in g):
+            rejected_quotes+=1;continue
         m=next(iter(g.values()))['market']
         a,b=('OVER','UNDER') if m=='totals' else ('HOME','AWAY')
         if a not in g or b not in g:
@@ -503,8 +517,11 @@ def evaluate(board,signals,registry,*,now=None,extra_quotes=None,max_bets=3,allo
     for q in pairs:
         k=(q['game_id'],q['market'],q['side'],q['book'],q['line'])
         obs=origins.get(k,{})
-        if not obs:continue
+        hist=[r for r in r4_by_quote.get(_v55_r4_quote_key(q),[]) if clock(r.get('kickoff_utc'))==q['kickoff']]
+        if not obs and not hist:continue
         comps=set(obs)
+        hist_components={a+'|'+b for r in hist for a,b,_ in r.get('components',[])}
+        hist_brains={a for r in hist for a,_,_ in r.get('components',[])}
         verified=[]
         for c in certs:
             if (c['market'],c['side'],c['book'])!=(q['market'],q['side'],q['book']):continue
@@ -517,22 +534,49 @@ def evaluate(board,signals,registry,*,now=None,extra_quotes=None,max_bets=3,allo
             if p is None or p['repriced_lower_roi']<=0 or p['repriced_roi']<.02:continue
             verified.append((c,p))
         best=max(verified,key=lambda x:(len(x[0]['components']),x[1]['repriced_lower_roi'])) if verified else None
+        # The historical builder has verified the sample, definition, source
+        # and exact current quote. Recheck its decision payload before use.
+        r4_valid=[]
+        for r in hist:
+            met=r.get('expected_current_return') or {};components=r.get('components') or []
+            roi=num(met.get('repriced_roi'));lower=num(met.get('repriced_lower_roi'))
+            if (r.get('eligible') is True and not r.get('holds') and r.get('status')=='QUALIFIED_CURRENT_EDGE'
+                    and (r.get('historical_price_screen') or {}).get('pass') is True
+                    and len(s(r.get('historical_qualification_id')))==64 and len(s(r.get('historical_sample_sha256')))==64
+                    and components and len({c[0] for c in components})==len(components)
+                    and all(c[0] in BRAINS and c[2]==q['market'] for c in components)
+                    and len(set(r.get('capture_refs') or []))>=len(components)
+                    and roi is not None and lower is not None and roi>=V55_R4_MIN_EV and lower>0):
+                r4_valid.append(r)
+        hb=max(r4_valid,key=lambda r:(r['expected_current_return']['repriced_lower_roi'],len(r['components']))) if r4_valid else None
+        # If the reader has not yet accepted R4, an existing eligible legacy
+        # certificate can still be selected. R4 opposing evidence still vetoes.
+        choose_r4=bool(hb and (not best or ((not allow_authority or r4_authority_ready) and
+                      hb['expected_current_return']['repriced_lower_roi']>best[1]['repriced_lower_roi'])))
+        selected_keys=[a+'|'+b for a,b,_ in hb['components']] if choose_r4 else (list(best[0]['components']) if best else [])
+        metrics=hb['expected_current_return'] if choose_r4 else (best[1] if best else {})
         record={'game_id':q['game_id'],'market':q['market'],'side':q['side'],
-                'origins':sorted({r['origin'] for r in obs.values()}),
-                'system_ids':sorted(comps),'raw_signal_count':len(obs),
+                'origins':sorted({r['origin'] for r in obs.values()}|hist_brains),
+                'system_ids':sorted(comps|hist_components),'raw_signal_count':len(comps|hist_components),
                 'price_book':q['book'],'price_spread':q['line'],'price_odds':q['odds'],
                 'quote_utc':q['quote'].isoformat(),
                 'oldest_pair_quote_observed_at_utc':q['oldest_pair_quote_observed_at_utc'],
-                'qualified_independent_families':len(best[0]['components']) if best else 0,
-                'qualified_family_keys':list(best[0]['components']) if best else [],
-                'certificate_id':best[0]['id'] if best else None,
-                'validated_roi':best[1]['repriced_roi'] if best else None,
-                'validated_roi_lower':best[1]['repriced_lower_roi'] if best else None,
-                'status':'VALIDATED_EDGE' if best else ('NO_VALIDATED_EDGE_REGISTRY' if not certs else 'NO_EXACT_OOS_EDGE_AT_THIS_LINE_BOOK_PRICE'),
+                'qualified_independent_families':len(selected_keys),
+                'qualified_family_keys':selected_keys,
+                'certificate_id':hb['historical_qualification_id'] if choose_r4 else (best[0]['id'] if best else None),
+                'validated_roi':metrics.get('repriced_roi'),
+                'validated_roi_lower':metrics.get('repriced_lower_roi'),
+                'validation_basis':'R4_AUDITED_HISTORICAL_EXPECTED_CURRENT_RETURN' if choose_r4 else ('LEGACY_OOS_REALIZED_RETURN_REPRICING' if best else None),
+                'historical_qualification_id':hb['historical_qualification_id'] if choose_r4 else None,
+                'historical_sample_sha256':hb['historical_sample_sha256'] if choose_r4 else None,
+                'expected_current_return':metrics if choose_r4 else None,
+                'r4_eligible_edges_at_quote':len(r4_valid),
+                'r4_qualification_holds':sorted({h for r in hist for h in r.get('holds',[])}),
+                'status':'VALIDATED_EDGE' if best or choose_r4 else ('R4_HISTORICAL_QUALIFICATION_HOLD' if hist else ('NO_VALIDATED_EDGE_REGISTRY' if not certs else 'NO_EXACT_OOS_EDGE_AT_THIS_LINE_BOOK_PRICE')),
                 'bet_authority':0}
         by_game[(q['game_id'],q['market'])].append(record)
         candidates[q['game_id']].append(record)
-    selected=[];blocked=0
+    selected=[];blocked=0;board_id_counts=Counter(s(r.get('Game_ID') or r.get('game_id')) for r in board)
     for _,group in by_game.items():
         valid=[r for r in group if r['status']=='VALIDATED_EDGE']
         sides={r['side'] for r in valid}
@@ -550,6 +594,12 @@ def evaluate(board,signals,registry,*,now=None,extra_quotes=None,max_bets=3,allo
     for rec in selected:
         if not authority_on:
             rec['status']='BETTING_AUTHORITY_EMERGENCY_OFF';continue
+        if board_id_counts[rec['game_id']]!=1:
+            rec['status']='NONUNIQUE_OR_ABSENT_CANONICAL_BOARD_GAME';continue
+        if rec.get('validation_basis')=='R4_AUDITED_HISTORICAL_EXPECTED_CURRENT_RETURN' and not r4_authority_ready:
+            rec['status']='R4_READER_POLICY_NOT_CONFIRMED';continue
+        if rec['market']!='spreads' and os.getenv('NCAAF_V55_MARKET_AWARE_UI_READY','OFF').upper()!='ON':
+            rec['status']='MARKET_AWARE_DASHBOARD_RENDERER_NOT_CONFIRMED';continue
         if rec['game_id'] in authorized_game_ids:
             rec['status']='ONE_AUTHORIZED_MARKET_PER_GAME';continue
         if len(authorized)>=max_bets:
@@ -557,6 +607,9 @@ def evaluate(board,signals,registry,*,now=None,extra_quotes=None,max_bets=3,allo
         authorized_game_ids.add(rec['game_id'])
         rec['bet_authority']=1;rec['status']='STRONG BET' if rec['qualified_independent_families']>=2 else 'BET'
         authorized.append(rec)
+    r4_authorized=any(c.get('validation_basis')=='R4_AUDITED_HISTORICAL_EXPECTED_CURRENT_RETURN' for c in authorized)
+    snapshot_policy=V55_R4_POLICY if r4_authorized else POLICY
+    snapshot_policy_status=V55_R4_POLICY_STATUS if r4_authorized else POLICY_STATUS
     out=[]
     for raw in board:
         r=dict(raw);gid=s(r.get('Game_ID') or r.get('game_id'))
@@ -577,16 +630,20 @@ def evaluate(board,signals,registry,*,now=None,extra_quotes=None,max_bets=3,allo
         r.update({'V55_Selected_Market':chosen['market'] if chosen else None,
                   'V55_Unified_Research_State':'LIVE_CANDIDATES_PRESENT' if cands else 'NO_LIVE_CANDIDATE',
                   'V55_Bet_Authority':int(bool(chosen)),'V55_Bet_Decision':chosen['status'] if chosen else ('CANDIDATE' if cands else 'PASS'),
-                  'V55_Authority_State':POLICY_STATUS if chosen else None,
-                  'V55_Authority_Policy_Id':POLICY if chosen else None,
-                  'V55_Authority_Hold_Reason':None if chosen else ('NO_VALIDATED_EDGE_REGISTRY' if not certs else 'NO_MATCHED_VALIDATED_ROI_EDGE'),
+                  'V55_Authority_State':snapshot_policy_status if chosen else None,
+                  'V55_Authority_Policy_Id':snapshot_policy if chosen else None,
+                  'V55_Authority_Hold_Reason':None if chosen else ('R4_NO_AUTHORIZED_CURRENT_EDGE' if any(c.get('r4_qualification_holds') or c.get('r4_eligible_edges_at_quote') for c in cands) else ('NO_VALIDATED_EDGE_REGISTRY' if not certs else 'NO_MATCHED_VALIDATED_ROI_EDGE')),
                   'V55_Unified_Candidates_JSON':json.dumps(cands,sort_keys=True,allow_nan=False),
                   'V55_Unified_Brains_Seen':'|'.join(sorted({f for c in cands for f in c['origins']})),
                   'V55_Validated_Edge_Lower_ROI':chosen['validated_roi_lower'] if chosen else None,
                   'V55_Validated_Edge_ROI':chosen['validated_roi'] if chosen else None,
                   'V55_Validated_Edge_Certificate_ID':chosen['certificate_id'] if chosen else None,
                   'V55_Policy_EV':chosen['validated_roi'] if chosen else None,
-                  'V55_Policy_Win_Prob':None,'V55_Policy_Push_Prob':None,'V55_Policy_Lose_Prob':None,
+                  'V55_Policy_Win_Prob':(chosen.get('expected_current_return') or {}).get('win_probability') if chosen else None,
+                  'V55_Policy_Push_Prob':(chosen.get('expected_current_return') or {}).get('push_probability') if chosen else None,
+                  'V55_Policy_Lose_Prob':(chosen.get('expected_current_return') or {}).get('lose_probability') if chosen else None,
+                  'V55_Edge_Validation_Basis':chosen.get('validation_basis') if chosen else None,
+                  'V55_Historical_Qualification_ID':chosen.get('historical_qualification_id') if chosen else None,
                   'Confirm_Count':chosen['qualified_independent_families'] if chosen else 0,
                   'Confirm_Families':'|'.join(chosen['qualified_family_keys']) if chosen else None,
                   'Oppose_Families':None, 'Oppose_Count':0})
@@ -601,14 +658,18 @@ def evaluate(board,signals,registry,*,now=None,extra_quotes=None,max_bets=3,allo
             r['V55_Active_System_Names']='|'.join(chosen['system_ids'])
         out.append(r)
     audit={'status':'COMPLETE_V55_INDEPENDENT_WEEKLY_SHADOW','production_v1_probabilities_used':False,
-           'v55_authority_policy_id':POLICY,'v55_authority_policy_status':POLICY_STATUS,
-           'v55_authority_probability_basis':'NOT_USED__VALIDATED_OUT_OF_SAMPLE_BETTING_RETURNS',
+           'v55_authority_policy_id':snapshot_policy,'v55_authority_policy_status':snapshot_policy_status,
+           'v55_authority_probability_basis':V55_R4_PROBABILITY_BASIS if r4_authorized else 'NOT_USED__VALIDATED_OUT_OF_SAMPLE_BETTING_RETURNS',
+           'v55_r4_reader_policy_ready':bool(r4_authority_ready),
+           'v55_r4_historical_candidate_rows':sum(len(x) for x in r4_by_quote.values()),
+           'v55_r4_qualified_edges_at_paired_quotes':sum(c.get('r4_eligible_edges_at_quote',0) for x in candidates.values() for c in x),
+           'v55_r4_authorized_bet_rows':sum(c.get('validation_basis')=='R4_AUDITED_HISTORICAL_EXPECTED_CURRENT_RETURN' for c in authorized),
            'v55_bet_authority':int(bool(authorized)), 'v55_authorized_bet_rows':len(authorized),
            'v55_strong_bet_rows':sum(c['status']=='STRONG BET' for c in authorized),
            'v55_candidate_rows':sum(len(x) for x in candidates.values()),
            'v55_validated_edge_certificates':len(certs),'v55_unified_candidate_sides':sum(len(x) for x in candidates.values()),
            'v55_unified_live_research_by_brain':dict(Counter(f for x in candidates.values() for c in x for f in c['origins'])),
-           'v55_decision_ladder':'ANY_BRAIN__EXACT_MARKET_BOOK_LINE_OOS_ROI__CONFLICT_VETO__PRICE',
+           'v55_decision_ladder':'ANY_BRAIN__LEGACY_ROI_OR_R4_REVIEWED_HISTORY__EXACT_LIVE_PRICE__CONFLICT_VETO' if r4_by_quote else 'ANY_BRAIN__EXACT_MARKET_BOOK_LINE_OOS_ROI__CONFLICT_VETO__PRICE',
            'v55_authority_evaluable':len(selected),'v55_conflict_veto_rows':blocked,
            'v55_rejected_quote_pairs':rejected_quotes,'v55_live_signal_rejections':rej_signals,
            'v55_definition_mismatch_holds':dict(match_errors),'v55_policy_status':'VALIDATED_EDGE_BETS_PUBLISHED' if authorized else 'NO_AUTHORIZED_BETS',
@@ -662,8 +723,12 @@ def publish_snapshot(rows,audit,*,client=None,table='sharplogger.sharp_data.ncaa
              {'snapshot_id':snapshot,'published_at':created,'record_kind':'COMPLETE',
               'payload_json':None,'audit_json':json.dumps(audit,allow_nan=False,sort_keys=True),
               'row_count':len(rows),'payload_sha256':digest,'publication_type':'MARKET_REFRESH'}]
-    if audit.get('v55_bet_authority') and audit.get('v55_authority_policy_id')!=POLICY:
-        raise RuntimeError('INVALID_LIVE_AUTHORITY_POLICY')
+    published_policy=audit.get('v55_authority_policy_id')
+    if audit.get('v55_bet_authority'):
+        if published_policy not in (POLICY,V55_R4_POLICY):raise RuntimeError('INVALID_LIVE_AUTHORITY_POLICY')
+        if published_policy==V55_R4_POLICY and (not _v55_r4_reader_ready() or
+                audit.get('v55_authority_probability_basis')!=V55_R4_PROBABILITY_BASIS):
+            raise RuntimeError('R4_READER_POLICY_NOT_CONFIRMED')
     # Operational bet kill switch: fail-closed even in LIVE publication mode.
     # A true certification is not equivalent to authorization to place bets.
     authorized_switch=os.environ.get('NCAAF_V55_BET_AUTHORITY_MODE','OFF').upper()=='ON'
@@ -682,7 +747,7 @@ def publish_snapshot(rows,audit,*,client=None,table='sharplogger.sharp_data.ncaa
         selected_side=s(row.get('V55_Research_Selected_Side')).upper()
         if (chosen_market not in ('spreads','h2h','totals') or
             selected_side not in (('OVER','UNDER') if chosen_market=='totals' else ('HOME','AWAY')) or
-            s(row.get('V55_Authority_Policy_Id'))!=POLICY or
+            s(row.get('V55_Authority_Policy_Id'))!=published_policy or
             s(row.get('V55_Bet_Decision')) not in ('BET','STRONG BET') or
             not s(row.get('V55_Validated_Edge_Certificate_ID'))):
             raise RuntimeError('AUTHORIZED_MARKET_SIDE_POLICY_MISMATCH')
@@ -7745,7 +7810,8 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
                 if spec.get('bet_authority')!=0 or spec.get('forward_eligible') is not False:
                     raise ValueError('ML_SHADOW_ONLY_ARTIFACT_REQUIRED:'+name)
                 specs[name]=spec
-            shadow=score_snapshot(specs,md,ml_feature_rows,qrows,signals)
+            shadow=score_snapshot(specs,md,ml_feature_rows,qrows,signals,storage_client=gcs,
+                                  capture_model_origins=not bool(feature_uri))
             per_game=defaultdict(list)
             for record in shadow.get('records',[]):
                 per_game[record['game_id']].append(record)
@@ -7759,11 +7825,40 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
             shadow={'status':'HOLD_FULL_HISTORY_SCORING_EXCEPTION',
                     'error':type(exc).__name__+':'+str(exc),'bet_authority':0}
             log('[NCAAF-V55-FULL-HISTORY-SCORING-HOLD] '+json.dumps(shadow,sort_keys=True))
-    # Optional separately verified combined-model path. A local source change
-    # or an old research manifest cannot auto-generate the signed OOS contract.
+    # R4: final decision is made here, AFTER scoring. Legacy and R4 inputs
+    # share one selection, conflict veto, emergency switch and game cap.
+    # The expert-only branch works even if no CORE/STAT model was available.
+    r4_history=shadow.get('saved_historical_direction_research') or {}
+    if r4_history.get('status')!='PINNED_HISTORY_READ' and s(os.getenv('NCAAF_V55_SAVED_HISTORY_URI')):
+        try:
+            r4_history=v55_saved_history_live_research(signals,[],verified_quotes=verified_pairs,storage_client=gcs,
+                                                     boards=board_rows,now=datetime.now(timezone.utc))
+        except Exception as exc:r4_history={'status':'HOLD_SAVED_HISTORICAL_LIBRARY','error':type(exc).__name__+':'+str(exc)[:180]}
+    r4_active=r4_history.get('status')=='PINNED_HISTORY_READ' and isinstance(r4_history.get('r4_qualification'),dict)
+    if r4_active:
+        final_rows,final_audit=evaluate(board_rows,signals,registry,extra_quotes=extra_quotes+qrows,
+            historical_candidates=r4_history.get('r4_candidates',[]),now=datetime.now(timezone.utc),
+            allow_authority=(mode=='LIVE'),r4_authority_ready=_v55_r4_reader_ready())
+        # Preserve scoring/grade display payloads, but replace every authority
+        # field from the single final evaluator, not from the earlier legacy run.
+        old_rows={s(r.get('Game_ID') or r.get('game_id')):r for r in output}
+        for row in final_rows:
+            old=old_rows.get(s(row.get('Game_ID') or row.get('game_id')),{})
+            for field in ('V55_Current_Pick_Historical_Grades_JSON','V55_ML_Full_History_Shadow_JSON','V55_ML_Full_History_Shadow_Status'):
+                if field in old:row[field]=old[field]
+        output=final_rows;audit.update(final_audit)
+    audit['r4_production_decision_path']={'status':'R4_UNIFIED_FINAL_DECISION_EXECUTED' if r4_active else 'R4_HISTORICAL_SOURCE_NOT_READY',
+        'history_status':r4_history.get('status'),'legacy_roi_required_for_r4':False,
+        'qualification':{k:v for k,v in (r4_history.get('r4_qualification') or {}).items() if k!='systems'},
+        'reader_policy_ready':_v55_r4_reader_ready(),'authorized':audit.get('v55_authorized_bet_rows',0)}
+    log('[NCAAF-V55-R4-FINAL-DECISION] '+json.dumps(audit['r4_production_decision_path'],sort_keys=True,default=str))
+    # Do not let the separate combined-model publisher bypass the single R4
+    # decision cap or opposing-side veto. Retain legacy behavior if R4 is off.
     combined_cert_uri=s(os.getenv('NCAAF_V55_COMBINED_CERT_URI'))
     combined_audit={'status':'NO_INDEPENDENT_COMBINED_CERT_CONFIGURED','bet_authority':0}
-    if combined_cert_uri:
+    if combined_cert_uri and r4_active:
+        combined_audit={'status':'R4_SINGLE_ENGINE__SEPARATE_COMBINED_AUTHORITY_NOT_APPLIED','bet_authority':0}
+    elif combined_cert_uri:
         try:
             combined_attest=read_registry(combined_cert_uri)
             output,combined_audit=v55_apply_combined_model_authority(
@@ -8445,6 +8540,402 @@ def _v55_r3_engine_handoff(results, qualification, signals, quotes, boards, gcs,
         'results':trace,'bet_authority':0,'authority_enabled_for_call':False}
 
 
+# === R4: one guarded, market-specific historical decision input ===
+# The R2 ledger is descriptive. Qualification consumes independently reviewed
+# proof; it never manufactures a proof from a screen result or source hash.
+V55_R4_POLICY = 'V55-UNIFIED-SEVEN-BRAIN-FULL-HISTORY-REPRICING-R4'
+V55_R4_POLICY_STATUS = 'VERIFIED_FULL_HISTORY_CURRENT_PRICE_AUTHORITY'
+V55_R4_PROBABILITY_BASIS = 'AUDITED_HISTORICAL_CONDITIONAL_WIN_RATE_REPRICED_AT_LIVE_ODDS'
+V55_R4_MODEL_PRODUCER = 'V55_R4_ORIGINAL_POINT_FORECAST_CAPTURE'
+V55_R4_MIN_EV = .02
+
+
+def _v55_r4_quote_key(row, *, proposal=False):
+    """Exact price identity. Normalized and raw quotes share the same key."""
+    m=market(row.get('market'))
+    return (s(row.get('game_id') or row.get('Game_ID')),m,s(row.get('side')).upper(),
+            s(row.get('book')).lower(),None if m=='h2h' else num(row.get('quoted_line' if proposal else 'line')),
+            num(row.get('quoted_odds' if proposal else 'odds')),
+            clock(row.get('quote_observed_at_utc') or row.get('quote')))
+
+
+def _v55_r4_occurrence_rows(history):
+    return sorted([[int(y),s(g),v[0],v[1],v[2]] for (y,g),v in history.items()])
+
+
+def _v55_r4_history_screen(history, *, odds=None):
+    """Existing 80% stability screen for ATS/totals; price baseline for ML.
+
+    A moneyline winner rate above 50% is not a betting edge. Use only the
+    independently reviewed price-conditioned sample, not all ML winners.
+    """
+    years=defaultdict(Counter)
+    for (year,_),(_,_,outcome) in history.items():years[str(year)][outcome]+=1
+    by_year={y:{'wins':c['WIN'],'losses':c['LOSS'],'pushes':c['PUSH']} for y,c in years.items()}
+    screen=v55_full_history_statistical_screen(by_year)
+    if odds is not None:
+        from scipy.special import betainc
+        net=profit(odds)
+        if net is None:raise ValueError('INVALID_MONEYLINE_PRICE')
+        w,l=screen.get('wins',0),screen.get('losses',0)
+        baseline=1/(1+net)
+        sufficient=(w+l>=V55_HISTORY_MIN_DECISIONS and screen.get('participating_seasons',0)>=V55_HISTORY_MIN_SEASONS)
+        posterior=float(betainc(l+1,w+1,1-baseline)) if sufficient else None
+        screen=dict(screen,policy='V55-R4-PRICE-CONDITIONED-BETA11-80PCT',baseline_rate=baseline,
+                    posterior_prob=posterior,reason='PASS_PRICE_CONDITIONED_SCREEN' if posterior is not None and posterior>=.8 else
+                    'INSUFFICIENT_FULL_HISTORY_COVERAGE' if not sufficient else 'PRICE_CONDITIONED_POSTERIOR_BELOW_THRESHOLD')
+        screen['pass']=posterior is not None and posterior>=.8
+    return by_year,screen
+
+
+def _v55_r4_current_ev(history, odds):
+    """Expected return, not an assertion of realized historical sportsbook ROI.
+
+    Beta(1,1) conditional win posterior; empirical decisive proportion retains
+    pushes. 20th percentile is the agreed 80% one-sided uncertainty level.
+    """
+    from scipy.special import betaincinv
+    w=sum(v[2]=='WIN' for v in history.values());l=sum(v[2]=='LOSS' for v in history.values())
+    p=sum(v[2]=='PUSH' for v in history.values());n=w+l+p;net=profit(odds)
+    if not n or not w+l or net is None:return None
+    decisive=(w+l)/n
+    mean=(w+1)/(w+l+2);lower=float(betaincinv(w+1,l+1,.20))
+    return {'repriced_roi':decisive*(mean*net-(1-mean)),
+            'repriced_lower_roi':decisive*(lower*net-(1-lower)),
+            'win_probability':decisive*mean,'push_probability':p/n,
+            'lose_probability':decisive*(1-mean),'conditional_win_probability':mean,
+            'conditional_win_lower_80':lower,'wins':w,'losses':l,'pushes':p,'n':n}
+
+
+def _v55_r4_proof_history(history, proof):
+    """Use exact full ledger or a previously validated exact subset.
+
+    R2 coverage expansion does not invalidate a reviewed earlier sample.
+    A mere equality of aggregate W/L counts is not proof of row identity.
+    """
+    expected=s(proof.get('historical_occurrence_sha256'))
+    if len(expected)!=64:return {},'EXACT_HISTORICAL_OCCURRENCE_PROOF_LINK_MISSING'
+    if expected==sha(_v55_r4_occurrence_rows(history)):return history,None
+    rows=proof.get('historical_occurrences')
+    if not isinstance(rows,list) or not rows:return {},'HISTORICAL_SAMPLE_NOT_LINKED_TO_R2'
+    try:
+        subset={}
+        for row in rows:
+            if not isinstance(row,(list,tuple)) or len(row)!=5:raise ValueError('shape')
+            y,g,side,line,outcome=row;k=(int(y),s(g));v=(s(side),num(line),s(outcome))
+            if k in subset or history.get(k)!=v:raise ValueError('not exact subset')
+            subset[k]=v
+        if sha(_v55_r4_occurrence_rows(subset))!=expected:raise ValueError('hash')
+    except (TypeError,ValueError,KeyError):return {},'HISTORICAL_SUBSET_IDENTITY_OR_HASH_MISMATCH'
+    return subset,None
+
+
+def _v55_r4_proof_validity(proof, history, m, receipts, *, combo=False):
+    """Reusable existing reviewed full-history or chronological proof.
+
+    Does not require a new season-forward retest for an already valid sample.
+    Sources are checked against their pinned bytes before entry here. No R2
+    research record or producer flag can substitute for independent review.
+    """
+    if not isinstance(proof,dict):return {},{'MISSING_INDEPENDENT_SYSTEM_ATTESTATION' if not combo else 'MISSING_COMBINATION_VALIDATION_PROOF'}
+    holds=set();subset,err=_v55_r4_proof_history(history,proof)
+    if err:holds.add(err)
+    if proof.get('uses_2026_outcomes') is not False:holds.add('UNVERIFIED_2026_OUTCOME_EXCLUSION')
+    receipt=receipts.get(s(proof.get('pinned_source_name'))) or {}
+    if len(s(proof.get('pinned_source_sha256')))!=64 or receipt.get('sha256')!=proof.get('pinned_source_sha256'):
+        holds.add('PINNED_SOURCE_HASH_NOT_VERIFIED')
+    if proof.get('market','spreads')!=m:holds.add('MARKET_PROOF_MISMATCH')
+    if proof.get('operator_approved') is not True:holds.add('QUALIFICATION_REVIEW_NOT_APPROVED')
+    mode=proof.get('validation_type');hist=proof.get('historical_validation_audit') or {}
+    if mode=='HISTORICAL_FULL_RECORD':
+        if not (hist.get('status')=='PASS' and hist.get('audit_ref') and hist.get('discovery_controls_ref')
+                and hist.get('source_sha256')==proof.get('pinned_source_sha256') and hist.get('selection_bias_reviewed') is True):
+            holds.add('EXISTING_FULL_HISTORY_VALIDATION_EVIDENCE_NOT_LINKED')
+    elif mode=='INDEPENDENT_ROLLING_FOLDS' and not combo:
+        years,_=_v55_r4_history_screen(subset)
+        rolling=v55_validate_rolling_folds(proof.get('rolling_folds'),years,proof.get('frozen_definition_sha256'))
+        # Every decisive season in the selected sample must be covered by the
+        # verified fold set, not just a favorable subset of the sample.
+        if not rolling['pass'] or set(rolling.get('test_seasons',[]))!={int(y) for y,v in years.items() if v['wins']+v['losses']}:
+            holds.add('INDEPENDENT_CHRONOLOGICAL_FOLDS_NOT_ATTESTED')
+    else:
+        # Retain the existing legacy proof contract only if it really describes
+        # this exact evaluated sample. An older frozen date alone is not proof.
+        frozen=clock(proof.get('definition_frozen_at_utc'));years={y for y,_ in subset}
+        end=num(proof.get('selection_end_season'))
+        if (not years or not frozen or frozen>=datetime(min(years),1,1,tzinfo=timezone.utc)
+                or end is None or end>=min(years) or not proof.get('independent_preholdout_freeze_ref')
+                or not proof.get('locked_holdout_ref') or combo):holds.add('INDEPENDENT_RULE_FREEZE_NOT_ATTESTED')
+    fv=proof.get('pregame_feature_audit') or {}
+    if not (fv.get('status')=='PASS' and fv.get('source_ref') and fv.get('leakage_audit_ref')
+            and fv.get('all_features_available_before_game') is True):holds.add('PREGAME_FEATURE_VINTAGE_NOT_ATTESTED')
+    multiple=proof.get('multiple_testing_audit') or {};ind=proof.get('source_independence_audit') or {}
+    if not (multiple.get('status')=='PASS' and multiple.get('audit_ref') and
+            (bool(multiple.get('historical_search_adjustment_ref')) if mode=='HISTORICAL_FULL_RECORD'
+             else multiple.get('selection_without_holdout_outcomes') is True)):
+        holds.add('MULTIPLE_TESTING_REVIEW_NOT_ATTESTED')
+    if not (ind.get('status')=='PASS' and ind.get('audit_ref')):holds.add('SOURCE_INDEPENDENCE_NOT_ATTESTED')
+    if not combo:
+        recipe=proof.get('live_recipe') or {}
+        definition=s(proof.get('live_definition_sha256') or proof.get('frozen_definition_sha256'))
+        if not (recipe.get('role')=='directional' and recipe.get('market')==m and recipe.get('feature_parity_ref')
+                and len(definition)==64):holds.add('LIVE_RULE_FIELD_RECIPE_NOT_ATTESTED')
+    return subset,holds
+
+
+def _v55_r4_intersection(samples):
+    if not samples:return {}
+    samples=sorted(samples,key=len)
+    return {g:v for g,v in samples[0].items() if all(h.get(g)==v for h in samples[1:])}
+
+
+def _v55_r4_price_sample(history, proof, q):
+    """No synthetic historical prices. Use a reviewed line/price contract.
+
+    For spreads/totals the current side/line stratum is safe to reprice only
+    if the reference grading policy was independently reviewed. A reviewed
+    pooled policy is accepted if it explicitly covers the current line.
+    ML requires verified actual historical odds joined to exact ledger rows.
+    """
+    m=q['market'];side=q['side'];line=q['line'];odds=q['odds']
+    scope=proof.get('reference_repricing_audit') or {}
+    if not (scope.get('status')=='PASS' and scope.get('audit_ref')):return {},'REFERENCE_REPRICING_NOT_REVIEWED'
+    sides=scope.get('sides') or []
+    if side not in sides:return {},'SIDE_OUTSIDE_REVIEWED_PRICE_SCOPE'
+    if m=='h2h':
+        if scope.get('scope')!='VERIFIED_HISTORICAL_MONEYLINE_PRICE_BAND' or scope.get('historical_odds_verified') is not True:
+            return {},'MONEYLINE_PRICE_CONDITIONED_HISTORY_REQUIRED'
+        if not scope.get('historical_price_source_ref') or not isinstance(scope.get('price_conditioned_occurrences'),list):
+            return {},'MONEYLINE_ORIGINAL_PRICE_EVIDENCE_MISSING'
+        lo=num(scope.get('min_american_odds'));hi=num(scope.get('max_american_odds'))
+        if lo is None or hi is None or lo>hi or not lo<=odds<=hi:return {},'MONEYLINE_OUTSIDE_REVIEWED_PRICE_BAND'
+        # Each historical price must be in the reviewed band and join exactly
+        # to the same historical game, side, and outcome. A price-ref attestation
+        # is pinned through the record's independently reviewed source receipt.
+        sampled={}
+        for r in scope['price_conditioned_occurrences']:
+            try:
+                y,g,hside,outcome,historical_odds=r;k=(int(y),s(g));v=(s(hside),None,s(outcome));ho=num(historical_odds)
+                if k in sampled or history.get(k)!=v or profit(ho) is None or not lo<=ho<=hi:raise ValueError('bad price row')
+                sampled[k]=v
+            except (ValueError,TypeError,KeyError):return {},'MONEYLINE_HISTORICAL_PRICE_JOIN_INVALID'
+        return {k:v for k,v in sampled.items() if v[0]==side},None
+    if scope.get('reference_lines_eligible_for_repricing') is not True:return {},'REFERENCE_LINE_POLICY_NOT_ATTESTED'
+    if scope.get('scope')=='EXACT_SIDE_LINE':
+        return {k:v for k,v in history.items() if v[0]==side and v[1]==line},None
+    if scope.get('scope')=='AUDITED_POOLED_REFERENCE_LINES':
+        lo=num(scope.get('min_line'));hi=num(scope.get('max_line'))
+        if lo is None or hi is None or line is None or not lo<=line<=hi:return {},'LINE_OUTSIDE_REVIEWED_SCOPE'
+        return {k:v for k,v in history.items() if v[0]==side and v[1] is not None and lo<=v[1]<=hi},None
+    return {},'UNKNOWN_REFERENCE_REPRICING_SCOPE'
+
+
+def _v55_r4_dependency_groups(origin, proof, event, miner_rules):
+    """Conservative dependency lineage: labels are not independent votes."""
+    fam,sid,_=origin
+    supplied=(proof.get('source_independence_audit') or {}).get('dependency_groups')
+    groups={s(x).upper() for x in supplied if s(x)} if isinstance(supplied,list) else set()
+    if not groups:return set()
+    for name in ('evidence_family_key','independence_group'):
+        if s(event.get(name)):groups.add(s(event[name]).upper())
+    groups.add('BRAIN:'+fam)
+    if fam in ('CORE','STAT'):groups.add('CFBD_CORE_STAT_SHARED_MODELS')
+    if fam=='SYSTEM_MINER':
+        groups.add('SYSTEM_MINER_SHARED_FROZEN_DISCOVERY')
+        for atom in (miner_rules.get(sid) or {}).get('atoms',[]):
+            a=s(atom).upper()
+            if 'PATHI' in a:groups.add('BRAIN:PATHI')
+            if 'BIGAL' in a or 'BIG_AL' in a:groups.add('BRAIN:BIG_AL')
+            if 'PTIDX' in a or 'META_PT' in a or 'PREDICTION_TRACKER' in a:groups.add('BRAIN:PREDICTION_TRACKER')
+        if event.get('prediction_tracker_snapshot_ref'):groups.add('BRAIN:PREDICTION_TRACKER')
+        if event.get('expert_context_capture_refs'):
+            # Source references do not always identify which expert was used.
+            groups.update(('BRAIN:PATHI','BRAIN:BIG_AL'))
+    return groups
+
+
+def _v55_r4_event_hold(event, origin, q, proof, at):
+    if not event:return 'NO_ORIGINAL_LIVE_DIRECTIONAL_CAPTURE'
+    if event.get('producer')==V55_RECOVERED_MARKET_PRODUCER:return 'RECOVERED_MARKET_CONTEXT_NOT_ORIGINAL_DIRECTION'
+    if not truth(event.get('direction_verified')) or not s(event.get('signal_capture_ref') or event.get('source_capture_ref')):
+        return 'ORIGINAL_LIVE_SIGNAL_PROVENANCE_MISSING'
+    obs=clock(event.get('signal_observed_at_utc'));quoted=clock(event.get('quote_observed_at_utc'));kick=clock(event.get('kickoff_utc'))
+    if _v55_r4_quote_key(event)!=_v55_r4_quote_key(q) or kick!=clock(q.get('kickoff_utc') or q.get('kickoff')):
+        return 'LIVE_SIGNAL_EXACT_PRICE_OR_KICKOFF_MISMATCH'
+    if not _v55_signal_quote_sequence(event,obs,quoted,q,at):return 'LIVE_SIGNAL_CHRONOLOGY_INVALID'
+    if not s(event.get('quote_capture_ref')) and event.get('original_event_created_prospectively') is not True:
+        return 'LIVE_QUOTE_CAPTURE_PROVENANCE_MISSING'
+    if origin[0]=='PATHI' and origin[1] in V55_PATHI_MOVEMENT_RECIPE_IDS and num(event.get('trigger_opening_spread')) is None:
+        return 'PATHI_RECORDED_OPENER_REQUIRED'
+    if s(event.get('frozen_definition_sha256'))!=s(proof.get('live_definition_sha256') or proof.get('frozen_definition_sha256')):
+        return 'LIVE_RULE_DEFINITION_DRIFT'
+    # A model proposal is not a capture. Only the immutable R4 producer or a
+    # verified original external model event may execute. The proof must bind
+    # its exact model definition, not a different historical model recipe.
+    if event.get('producer')==V55_R4_MODEL_PRODUCER:
+        if event.get('original_event_created_prospectively') is not True or len(s(event.get('model_input_sha256')))!=64:
+            return 'MODEL_FORECAST_CAPTURE_NOT_VERIFIED'
+    return None
+
+
+def _v55_r4_read_proofs(doc,gcs,bucket):
+    """Read existing proof; never write current.json or infer approval."""
+    root='research/ncaaf/v55/';store=gcs.bucket(bucket);issues={};proofs={};receipts={};proof_sha=None
+    try:
+        raw=store.blob(root+'qualification_evidence/current.json').download_as_bytes()
+        proof_sha=hashlib.sha256(raw).hexdigest();obj=json.loads(raw)
+        if not isinstance(obj,dict):raise ValueError('INVALID_PROOF_MAP')
+        # Optional pin for a reviewed qualification release. Fail closed on drift.
+        expected=s(os.getenv('NCAAF_V55_R4_PROOF_SHA256'))
+        if expected and expected!=proof_sha:raise ValueError('QUALIFICATION_PROOF_HASH_MISMATCH')
+        records=obj.get('records') if isinstance(obj.get('records'),dict) else obj
+        approved=obj.get('operator_approved') is True
+        proofs={k:dict(v,operator_approved=v.get('operator_approved',approved)) for k,v in records.items() if isinstance(v,dict)}
+    except Exception as exc:issues['qualification_evidence']=type(exc).__name__+':'+str(exc)[:180]
+    source_receipts=dict(doc.get('source_sha256') or {})
+    try:
+        prior=json.loads(store.blob(root+'qualified_independent_brains_v55_current.json').download_as_bytes())
+        for k,v in ((prior.get('source_audit') or {}).get('source_receipts') or {}).items():source_receipts.setdefault(k,v)
+        # Reuse a genuinely approved legacy record with matching R2 sample,
+        # where it carries the actual proof fields, never transplant approval.
+        if prior.get('operator_approved') is True and prior.get('status')=='FROZEN_OOS_QUALIFIED':
+            for r in prior.get('systems') or []:
+                if isinstance(r,dict) and r.get('historical_occurrence_sha256'):
+                    k='|'.join((family(r.get('family')),s(r.get('system_id')),market(r.get('market','spreads'))))
+                    proofs.setdefault(k,dict(r,operator_approved=True))
+    except Exception as exc:issues['prior_registry']=type(exc).__name__+':'+str(exc)[:180]
+    # Only fetch sources actually requested by a proof. Missing proof causes no
+    # replay, training, historical query, or bulk data download.
+    for name in {s(r.get('pinned_source_name')) for r in proofs.values()}:
+        rec=source_receipts.get(name) or {};uri=s(rec.get('uri'))
+        if not uri.startswith('gs://'):continue
+        try:
+            b,k=uri[5:].split('/',1);raw=gcs.bucket(b).blob(k).download_as_bytes()
+            if hashlib.sha256(raw).hexdigest()==rec.get('sha256'):receipts[name]=rec
+            else:issues['receipt:'+name]='HASH_MISMATCH'
+        except Exception as exc:issues['receipt:'+name]=type(exc).__name__+':'+str(exc)[:120]
+    return proofs,receipts,{'proof_sha256':proof_sha,'proof_records':len(proofs),'verified_source_receipts':len(receipts),'source_issues':issues}
+
+
+def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, quotes, results, miner_rules, *, at, truncated=False):
+    """Build actual decision candidates directly from reviewed history and live
+    signals. No prior ROI candidate or legacy ROI certificate is a prerequisite.
+    Missing evidence generates an explicit candidate HOLD, not disappearance.
+    """
+    qmap={};ambiguous=set()
+    for raw in quotes:
+        q=quote_normal(raw,at)
+        if q is None:continue
+        key=_v55_r4_quote_key(q)
+        if key in qmap and qmap[key]['kickoff']!=q['kickoff']:ambiguous.add(key)
+        qmap[key]=q
+    for k in ambiguous:qmap.pop(k,None)
+    events=defaultdict(dict);conflicts=set();raw_origins=defaultdict(set)
+    for e in signals:
+        if not isinstance(e,dict):continue
+        key=_v55_r4_quote_key(e);origin=(family(e.get('source_family')),s(e.get('system_id')),key[1])
+        if key not in qmap or origin[0] not in BRAINS or not origin[1]:continue
+        raw_origins[key].add(origin)
+        if e.get('producer')==V55_RECOVERED_MARKET_PRODUCER:continue
+        old=events[key].get(origin)
+        if old and (s(old.get('frozen_definition_sha256')),s(old.get('evidence_family_key')))!=(s(e.get('frozen_definition_sha256')),s(e.get('evidence_family_key'))):
+            conflicts.add((key,origin));continue
+        if old is None or (clock(e.get('signal_observed_at_utc')) or datetime.min.replace(tzinfo=timezone.utc))>(clock(old.get('signal_observed_at_utc')) or datetime.min.replace(tzinfo=timezone.utc)):
+            events[key][origin]=e
+    for r in proposals:
+        key=_v55_r4_quote_key(r,proposal=True);fam=family(r.get('source_family'))
+        if key in qmap and fam in ('CORE','STAT'):
+            raw_origins[key].add((fam,'OOF_TOTAL_DIRECTION_V1' if key[1]=='totals' else 'OOF_MARGIN_DIRECTION_V1',key[1]))
+    # All individual origins plus the exact historical combinations already
+    # produced by the R2 intersection path. No CORE gate, no duplicate quote votes.
+    combos=defaultdict(set)
+    for key,origins in raw_origins.items():combos[key].update((o,) for o in origins)
+    for r in results:
+        key=_v55_r4_quote_key(r);component=tuple(sorted(tuple(x) for x in r['components']))
+        if key in qmap and all(o in raw_origins.get(key,set()) for o in component):combos[key].add(component)
+    valid={};reports=[]
+    for origin,history in sorted(histories.items()):
+        proof=proofs.get('|'.join(origin))
+        if proof is None and origin[2]=='spreads':proof=proofs.get('|'.join(origin[:2]))
+        subset,holds=_v55_r4_proof_validity(proof,history,origin[2],receipts)
+        by_year,screen=_v55_r4_history_screen(history)
+        # This is proof readiness, not a ML price-qualified probability.
+        valid[origin]=(proof or {},subset,holds)
+        reports.append({'family':origin[0],'system_id':origin[1],'market':origin[2],
+                        'historical_occurrence_sha256':sha(_v55_r4_occurrence_rows(history)),
+                        'statistical_screen':screen,'proof_holds':sorted(holds),
+                        'historical_proof_ready':not holds,'reviewed_sample_games':len(subset)})
+    decisions=[];cache={};hold_counts=Counter()
+    for key,items in sorted(combos.items(),key=lambda x:str(x[0])):
+        q=qmap[key]
+        for components in sorted(items):
+            holds=set();samples=[];component_proofs=[];deps=set();captures=[]
+            if truncated:holds.add('HISTORICAL_COMBINATION_ENUMERATION_INCOMPLETE')
+            for origin in components:
+                if origin not in valid:holds.add('NO_SAVED_DIRECTION_HISTORY');continue
+                proof,sample,ph=valid[origin];holds.update(ph);component_proofs.append(proof);samples.append(sample)
+                e=events[key].get(origin)
+                if (key,origin) in conflicts:holds.add('CONFLICTING_LIVE_COMPONENT_DEFINITION')
+                eh=_v55_r4_event_hold(e,origin,q,proof,at)
+                if eh:holds.add(eh)
+                if e:
+                    captures.append(s(e.get('signal_capture_ref') or e.get('source_capture_ref')))
+                    groups=_v55_r4_dependency_groups(origin,proof,e,miner_rules)
+                    if len(components)>1 and (not groups or groups&deps):holds.add('DEPENDENT_OR_UNATTESTED_COMBINATION_SOURCES')
+                    deps.update(groups)
+            proof=component_proofs[0] if len(components)==1 and component_proofs else {}
+            sample=samples[0] if len(samples)==1 else {}
+            if len(components)>1 and not holds:
+                if len({o[0] for o in components})!=len(components):holds.add('DUPLICATE_BRAIN_IN_COMBINATION')
+                ck='COMBO|'+sha(components);proof=proofs.get(ck) or {}
+                if tuple(sorted(tuple(x) for x in proof.get('components',[])))!=components:holds.add('MISSING_COMBINATION_VALIDATION_PROOF')
+                if not holds:
+                    joint=_v55_r4_intersection(samples)
+                    sample,ch=_v55_r4_proof_validity(proof,joint,q['market'],receipts,combo=True);holds.update(ch)
+            metrics=None;screen=None;sample_id=None
+            if not holds:
+                # Price scope is evaluated for the *joint* sample, not averaged
+                # or multiplied across overlapping historical systems.
+                ck=(components,q['side'],q['line'],q['odds'])
+                if ck not in cache:
+                    priced,ph=_v55_r4_price_sample(sample,proof,q)
+                    if ph:cache[ck]=(None,None,None,ph)
+                    else:
+                        _,sc=_v55_r4_history_screen(priced,odds=q['odds'] if q['market']=='h2h' else None)
+                        met=_v55_r4_current_ev(priced,q['odds']);sample_id=sha(_v55_r4_occurrence_rows(priced))
+                        cache[ck]=(sc,met,sample_id,None)
+                screen,metrics,sample_id,ph=cache[ck]
+                if ph:holds.add(ph)
+                if screen and not screen['pass']:holds.add(screen['reason'])
+                if metrics is None or metrics['repriced_roi']<V55_R4_MIN_EV:holds.add('CURRENT_EXPECTED_EV_BELOW_THRESHOLD')
+                if metrics is None or metrics['repriced_lower_roi']<=0:holds.add('CURRENT_EXPECTED_EV_LOWER_BOUND_NOT_POSITIVE')
+            ready=not holds
+            rid=sha((V55_R4_POLICY,components,sample_id,sha(proof))) if ready else None
+            record={'game_id':q['game_id'],'market':q['market'],'side':q['side'],'book':q['book'],'line':q['line'],'odds':q['odds'],
+                'quote_observed_at_utc':q['quote'].isoformat(),'kickoff_utc':q['kickoff'].isoformat(),
+                'components':components,'historical_qualification_id':rid,'historical_sample_sha256':sample_id,
+                'historical_price_screen':screen,'expected_current_return':metrics,
+                'dependency_groups':sorted(deps),'capture_refs':sorted(set(captures)),
+                'eligible':ready,'status':'QUALIFIED_CURRENT_EDGE' if ready else 'HOLD','holds':sorted(holds),'bet_authority':0}
+            decisions.append(record);hold_counts.update(holds)
+    return decisions,{'status':'R4_DIRECT_QUALIFICATION_EVALUATED','historical_systems':len(reports),
+        'historical_proof_ready':sum(r['historical_proof_ready'] for r in reports),
+        'statistical_screen_passes':sum(r['statistical_screen']['pass'] for r in reports),
+        'candidate_rows':len(decisions),'qualified_current_edges':sum(r['eligible'] for r in decisions),
+        'hold_counts':dict(hold_counts),'systems':reports,'bet_authority':0}
+
+
+def _v55_r4_reader_ready():
+    """Do not publish new authority under the old OOS-only reader contract."""
+    try:
+        from ncaaf_v55_board import _verify_audit
+        test={'status':'COMPLETE_V55_INDEPENDENT_WEEKLY_SHADOW','production_v1_probabilities_used':False,
+              'v55_bet_authority':1,'v55_authorized_bet_rows':1,'v55_authority_policy_id':V55_R4_POLICY,
+              'v55_authority_policy_status':V55_R4_POLICY_STATUS,'v55_authority_probability_basis':V55_R4_PROBABILITY_BASIS}
+        return _verify_audit(test) is True
+    except Exception:return False
+
+
 def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), storage_client=None, boards=(), now=None):
     """Read a pinned library, match exact current quotes; no authority mutation."""
     uri=os.getenv('NCAAF_V55_SAVED_HISTORY_URI','').strip()
@@ -8531,20 +9022,31 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
                                 'independence_certified':False,'research_only':True,'bet_authority':0})
             if truncated:break
         if truncated:break
-    qualification=None;handoff=None
+    qualification=None;handoff=None;r4_candidates=[]
     if doc.get('revision')=='R2':
         at=now or datetime.now(timezone.utc)
-        qualification=_v55_r3_refresh_qualification(doc,gcs,bucket,now=at)
-        handoff=_v55_r3_engine_handoff(results,qualification,signals,verified_quotes,boards,gcs,bucket,now=at)
+        proofs,receipts,proof_audit=_v55_r4_read_proofs(doc,gcs,bucket)
+        r4_candidates,qualification=_v55_r4_build_candidates(histories,proofs,receipts,signals,proposals,verified_quotes,results,
+            {r['rule_id']:r for r in library},at=at,truncated=truncated)
+        qualification.update(proof_audit)
+        registry=None
+        try:
+            ru=s(os.getenv('NCAAF_V55_ROI_REGISTRY_URI')) or 'gs://'+bucket+'/research/ncaaf/v55/two_engine_roi/current_registry.json'
+            b,k=ru[5:].split('/',1);registry=json.loads(gcs.bucket(b).blob(k).download_as_bytes())
+        except Exception:pass # R4 qualification is not conditional on legacy ROI availability.
+        _,engine=evaluate(boards,signals,registry,extra_quotes=list(verified_quotes),now=at,allow_authority=False,
+                         historical_candidates=r4_candidates,r4_authority_ready=_v55_r4_reader_ready())
+        handoff={'status':'R4_DIRECT_DECISION_ENGINE_EVALUATED',**engine,'bet_authority':0,'authority_enabled_for_call':False}
     return {'status':'PINNED_HISTORY_READ','sha256':digest,'r2_build_receipt':build_receipt,'eligible_saved_systems':len(histories),
-            'r3_qualification_reconciliation':qualification,'r3_decision_engine_handoff':handoff,
+            'r4_qualification':qualification,'r4_decision_engine':handoff,'r4_candidates':r4_candidates,
             'combination_order_counts':dict(Counter(str(len(r['components'])) for r in results)),
             'truncated':truncated,'by_family':dict(Counter(k[0] for k in histories)),
             'unmatched_proposals':dict(unmatched),
             'limitations':doc['limitations'],'results':results,'bet_authority':0}
 
 
-def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None):
+def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,storage_client=None,
+                   capture_model_origins=False):
     """Score audited forward feature snapshots and actual fresh paired quotes.
 
     No probability or odds is synthesized if a required feature or current quote
@@ -8607,7 +9109,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None):
             if not ident:
                 signal_holds['EXPERT_MISSING_UNIQUE_SYSTEM_ID']+=1;continue
             directional_counts[(key,mkt,side,fam,ident)]=1
-    result=[];holds=Counter(quote_holds);holds.update(signal_holds);records=[]
+    result=[];holds=Counter(quote_holds);holds.update(signal_holds);records=[];model_capture_rows=[]
     for q in quotes:
         gid=str(q.get('game_id') or '')
         r=by_id.get(gid)
@@ -8738,6 +9240,31 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None):
                         'research_residual_cdf_probability':round(hybrid,6) if hybrid is not None else None,
                         'research_residual_cdf_ev_per_unit':round(hybrid*net-(1-hybrid),6) if hybrid is not None and net is not None else None,
                         'research_calibration_status':'OOF_RESIDUAL_DISTRIBUTION_SHADOW_NOT_ATS_CERTIFIED' if hybrid is not None else 'NO_RESIDUAL_CDF_ARTIFACT'}
+            if capture_model_origins and brain in ('CORE','STAT') and estimated_ev is not None and estimated_ev>0:
+                point_edge=(p-threshold)*(1 if side in ('HOME','OVER') else -1)
+                art=(manifest.get('artifacts') or {}).get(name) or {};model_sha=s(art.get('sha256'))
+                # This is the actual new forward observation, not an assertion
+                # that untimestamped historical CFBD rows were captured then.
+                if (point_edge>1e-7 and len(model_sha)==64 and list(art.get('features') or [])==list(cols)
+                        and r.get('source')=='EXISTING_CFBD_MINER_PREKICK_PRIORS_READ_TIME_SHADOW'
+                        and s(r.get('cfbd_game_id')) and s(r.get('identity_match_method'))
+                        and clock(r.get('feature_read_at_utc')) and clock(r.get('feature_read_at_utc'))<=now
+                        and clock(r.get('verified_sportsbook_kickoff_utc'))==kick):
+                    vals=[num(v) for v in x[0]];input_sha=sha((list(cols),vals))
+                    definition=sha((V55_R4_MODEL_PRODUCER,name,model_sha,sha(list(cols)),target,'POINT_DIRECTION'))
+                    evaluated=datetime.now(timezone.utc)
+                    if quoted<=evaluated<kick and timedelta(0)<=evaluated-oldest_by_pair[(q['game_id'],q['market'],q['book'])]<=V55_EXECUTION_QUOTE_MAX_AGE:
+                        event={k:q[k] for k in ('game_id','market','side','book','line','odds','quote_observed_at_utc','kickoff_utc')}
+                        event.update(source_family=brain,system_id='OOF_TOTAL_DIRECTION_V1' if target=='totals' else 'OOF_MARGIN_DIRECTION_V1',
+                            evidence_family_key='CFBD_CORE_STAT_SHARED_MODELS',independence_group='CFBD_CORE_STAT_SHARED_MODELS',
+                            frozen_definition_sha256=definition,model_artifact_sha256=model_sha,model_feature_schema=list(cols),model_input_values=vals,
+                            model_input_sha256=input_sha,model_artifact_name=name,feature_read_at_utc=r['feature_read_at_utc'],
+                            signal_observed_at_utc=evaluated.isoformat(),predicted_home_margin_or_total=p,forecast_probability=probability,
+                            producer=V55_R4_MODEL_PRODUCER,direction_verified=True,original_event_created_prospectively=True,
+                            prospective_evaluation_after_quote=True,qualification_level='HISTORICAL_SCREEN_ONLY',bet_authority=0,
+                            quote_capture_ref=q.get('quote_capture_ref') or 'bq://sharplogger.sharp_data.moves_with_features_merged#'+sha(_v55_r4_quote_key(q)))
+                        event['capture_id']=sha((definition,input_sha,_v55_r4_quote_key(q),event['signal_observed_at_utc']))
+                        model_capture_rows.append(event)
         # Independent CORE/STAT OOF-trained stack. This additional model was
         # fit on earlier-season base OOF predictions, not overlapping raw CORE
         # features. All specialist data and Market Rich are optional. It is
@@ -8850,8 +9377,18 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None):
                  'existing_expert_families':record['expert_origin_families'],
                  'source_is_model_forecast_not_frozen_directional_rule':True,
                  'research_only':True,'bet_authority':0})
+    model_capture_audit={'status':'NO_NEW_MODEL_CAPTURE_REQUESTED','captured':0};captured=[]
+    if capture_model_origins:
+        try:
+            if storage_client is None:raise ValueError('MODEL_CAPTURE_REQUIRES_VERIFIED_STORAGE_CLIENT')
+            at=datetime.now(timezone.utc)
+            model_capture_rows=[e for e in model_capture_rows if clock(e['signal_observed_at_utc'])<=at<clock(e['kickoff_utc'])]
+            captured,model_capture_audit=persist_v55_prospective_events(model_capture_rows,storage_client,
+                os.getenv('MODEL_BUCKET','sharp-models'),now=at)
+        except Exception as exc:model_capture_audit={'status':'HOLD_ORIGINAL_MODEL_CAPTURE_FAILED','captured':0,'error':type(exc).__name__+':'+str(exc)[:180]}
     try:
-        saved_history=v55_saved_history_live_research(signals,model_origins,verified_quotes=quotes,boards=inputs,now=now)
+        saved_history=v55_saved_history_live_research(list(signals)+captured,model_origins,verified_quotes=quotes,boards=inputs,
+            storage_client=storage_client,now=datetime.now(timezone.utc) if capture_model_origins else now)
     except Exception as exc:
         saved_history={'status':'HOLD_SAVED_HISTORICAL_LIBRARY','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0}
     expert_first_rows=sum(bool(r['expert_first_without_core_value']) for r in records)
@@ -8863,6 +9400,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None):
             'scored_market_sides':len(records),'scored_games':len(set(r['game_id'] for r in records)),
             'holds':dict(holds),'records':records,'bet_authority':0,
             'saved_historical_direction_research':saved_history,
+            'r4_prospective_model_capture':model_capture_audit,
             'model_directional_shadow_candidates':model_origins,
             'model_directional_shadow_counts':dict(Counter(c['source_family'] for c in model_origins)),
             'model_directional_shadow_policy':'POSITIVE_MODEL_EV_RESEARCH_ONLY_NOT_ORIGINAL_RULE_CAPTURE'}
