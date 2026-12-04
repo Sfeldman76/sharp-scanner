@@ -8735,7 +8735,7 @@ def _v55_r4_dependency_groups(origin, proof, event, miner_rules):
     fam,sid,_=origin
     supplied=(proof.get('source_independence_audit') or {}).get('dependency_groups')
     groups={s(x).upper() for x in supplied if s(x)} if isinstance(supplied,list) else set()
-    if not groups:return set()
+    if not groups:return set()  # no independence promotion from unreviewed labels
     for name in ('evidence_family_key','independence_group'):
         if s(event.get(name)):groups.add(s(event[name]).upper())
     groups.add('BRAIN:'+fam)
@@ -8767,8 +8767,11 @@ def _v55_r4_event_hold(event, origin, q, proof, at):
         return 'LIVE_QUOTE_CAPTURE_PROVENANCE_MISSING'
     if origin[0]=='PATHI' and origin[1] in V55_PATHI_MOVEMENT_RECIPE_IDS and num(event.get('trigger_opening_spread')) is None:
         return 'PATHI_RECORDED_OPENER_REQUIRED'
-    if s(event.get('frozen_definition_sha256'))!=s(proof.get('live_definition_sha256') or proof.get('frozen_definition_sha256')):
-        return 'LIVE_RULE_DEFINITION_DRIFT'
+    observed_definition=s(event.get('frozen_definition_sha256'))
+    expected_definition=s(proof.get('live_definition_sha256') or proof.get('frozen_definition_sha256'))
+    if len(observed_definition)!=64:return 'LIVE_RULE_DEFINITION_MISSING'
+    if not expected_definition:return 'HISTORICAL_RULE_DEFINITION_NOT_LINKED'
+    if observed_definition!=expected_definition:return 'LIVE_RULE_DEFINITION_DRIFT'
     # A model proposal is not a capture. Only the immutable R4 producer or a
     # verified original external model event may execute. The proof must bind
     # its exact model definition, not a different historical model recipe.
@@ -8776,6 +8779,42 @@ def _v55_r4_event_hold(event, origin, q, proof, at):
         if event.get('original_event_created_prospectively') is not True or len(s(event.get('model_input_sha256')))!=64:
             return 'MODEL_FORECAST_CAPTURE_NOT_VERIFIED'
     return None
+
+
+def _v55_r5_recover_history_links(doc, histories, library, digest, signals):
+    """Recover verifiable identity/occurrence links from pinned R2 bytes.
+
+    A rule-id match proves identity of the declared predicate, not historical
+    feature vintage, search adjustment, or reference repricing. Keep these
+    separate from approval. No historical discovery or refitting.
+    """
+    live_defs=defaultdict(set); lineage=defaultdict(Counter)
+    for e in signals:
+        if not isinstance(e,dict):continue
+        o=(family(e.get('source_family')),s(e.get('system_id')),market(e.get('market')))
+        d=s(e.get('frozen_definition_sha256'))
+        if len(d)==64 and e.get('producer')!=V55_RECOVERED_MARKET_PRODUCER:live_defs[o].add(d)
+    for fam,sid,m,y,gid,side,line,outcome,src in doc['ledger']:
+        o=(fam,sid,m)
+        if o in histories:
+            for name in (src if isinstance(src,list) else [src]):lineage[o][s(name)]+=1
+    rules={(r['rule_id'],r['market']):r for r in library}
+    records=[]
+    for o,h in sorted(histories.items()):
+        fam,sid,m=o;rule=rules.get((sid,m)) if fam=='SYSTEM_MINER' else None
+        expected=sha((digest,sid)) if rule else None
+        observed=sorted(live_defs[o]); _,screen=_v55_r4_history_screen(h)
+        identity='NO_HISTORICAL_PREDICATE_CONTRACT'
+        if rule:identity=('CURRENT_LIBRARY_IDENTITY_MATCH' if not observed or observed==[expected] else 'ACTUAL_LIVE_LIBRARY_DEFINITION_MISMATCH')
+        records.append({'family':fam,'system_id':sid,'market':m,'historical_occurrence_sha256':sha(_v55_r4_occurrence_rows(h)),
+                        'occurrences':len(h),'source_occurrence_counts':dict(lineage[o]),'statistical_screen':screen,
+                        'identity_status':identity,'expected_live_definition_sha256':expected,'observed_live_definitions':observed,
+                        'frozen_atoms':rule.get('atoms',[]) if rule else [],'frozen_direction':rule.get('direction') if rule else None,
+                        'operator_approved':False,'bet_authority':0})
+    return {'schema':'NCAAF_V55_R5_RECOVERED_HISTORY_LINKS_V1','research_only':True,'bet_authority':0,
+            'miner_library_sha256':digest,'source_receipts_from_pinned_r2':doc.get('source_sha256',{}),
+            'records':records,'identity_counts':dict(Counter(r['identity_status'] for r in records)),
+            'historical_review_not_inferred':True}
 
 
 def _v55_r4_read_proofs(doc,gcs,bucket):
@@ -8806,15 +8845,20 @@ def _v55_r4_read_proofs(doc,gcs,bucket):
     except Exception as exc:issues['prior_registry']=type(exc).__name__+':'+str(exc)[:180]
     # Only fetch sources actually requested by a proof. Missing proof causes no
     # replay, training, historical query, or bulk data download.
-    for name in {s(r.get('pinned_source_name')) for r in proofs.values()}:
-        rec=source_receipts.get(name) or {};uri=s(rec.get('uri'))
+    requested={s(r.get('pinned_source_name')) for r in proofs.values()}
+    if os.getenv('NCAAF_V55_R5_VERIFY_HISTORY_RECEIPTS','0')=='1':
+        requested.update(source_receipts)
+    for name in sorted(requested):
+        rec=source_receipts.get(name) or {}
+        if not isinstance(rec,dict):continue
+        uri=s(rec.get('uri'))
         if not uri.startswith('gs://'):continue
         try:
             b,k=uri[5:].split('/',1);raw=gcs.bucket(b).blob(k).download_as_bytes()
             if hashlib.sha256(raw).hexdigest()==rec.get('sha256'):receipts[name]=rec
             else:issues['receipt:'+name]='HASH_MISMATCH'
         except Exception as exc:issues['receipt:'+name]=type(exc).__name__+':'+str(exc)[:120]
-    return proofs,receipts,{'proof_sha256':proof_sha,'proof_records':len(proofs),'verified_source_receipts':len(receipts),'source_issues':issues}
+    return proofs,receipts,{'proof_sha256':proof_sha,'proof_records':len(proofs),'verified_source_receipts':len(receipts),'verified_receipt_names':sorted(receipts),'source_issues':issues}
 
 
 def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, quotes, results, miner_rules, *, at, truncated=False):
@@ -8927,6 +8971,7 @@ def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, qu
 
 def _v55_r4_reader_ready():
     """Do not publish new authority under the old OOS-only reader contract."""
+    if os.getenv('NCAAF_V55_R5_BOARD_READER_DEPLOYED','OFF').upper()!='ON':return False
     try:
         from ncaaf_v55_board import _verify_audit
         test={'status':'COMPLETE_V55_INDEPENDENT_WEEKLY_SHADOW','production_v1_probabilities_used':False,
@@ -9029,6 +9074,20 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
         r4_candidates,qualification=_v55_r4_build_candidates(histories,proofs,receipts,signals,proposals,verified_quotes,results,
             {r['rule_id']:r for r in library},at=at,truncated=truncated)
         qualification.update(proof_audit)
+        qualification['backend_revision']='R5'
+        recovery=_v55_r5_recover_history_links(doc,histories,library,current_digest,signals)
+        qualification['r5_recovered_history_links']=recovery
+        if os.getenv('NCAAF_V55_R5_PERSIST_RECOVERY','0')=='1':
+            payload=json.dumps(recovery,sort_keys=True,allow_nan=False,default=str).encode()
+            recovery_sha=hashlib.sha256(payload).hexdigest()
+            path='research/ncaaf/v55/qualification_evidence/r5_recovery/'+recovery_sha+'.json'
+            try:
+                blob=gcs.bucket(bucket).blob(path)
+                try:blob.upload_from_string(payload,content_type='application/json',if_generation_match=0)
+                except Exception:
+                    if hashlib.sha256(blob.download_as_bytes()).hexdigest()!=recovery_sha:raise
+                qualification['r5_recovery_receipt']={'uri':'gs://'+bucket+'/'+path,'sha256':recovery_sha}
+            except Exception as exc:qualification['r5_recovery_write_error']=type(exc).__name__+':'+str(exc)[:180]
         registry=None
         try:
             ru=s(os.getenv('NCAAF_V55_ROI_REGISTRY_URI')) or 'gs://'+bucket+'/research/ncaaf/v55/two_engine_roi/current_registry.json'
@@ -9046,13 +9105,18 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
 
 
 def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,storage_client=None,
-                   capture_model_origins=False):
+                   capture_model_origins=None):
     """Score audited forward feature snapshots and actual fresh paired quotes.
 
     No probability or odds is synthesized if a required feature or current quote
     is absent. Outputs never change production authority fields.
     """
     import numpy as np
+    if capture_model_origins is None:
+        capture_model_origins=(os.getenv('NCAAF_V55_R5_CAPTURE_MODEL_ORIGINS','0')=='1')
+    if capture_model_origins and storage_client is None:
+        from google.cloud import storage
+        storage_client=storage.Client(project='sharplogger')
     now=now or datetime.now(timezone.utc)
     if now.tzinfo is None:raise ValueError('NAIVE_NOW')
     by_id={str(r.get('game_id') or r.get('Game_ID')):r for r in inputs if isinstance(r,dict)}
@@ -9241,6 +9305,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
                         'research_residual_cdf_ev_per_unit':round(hybrid*net-(1-hybrid),6) if hybrid is not None and net is not None else None,
                         'research_calibration_status':'OOF_RESIDUAL_DISTRIBUTION_SHADOW_NOT_ATS_CERTIFIED' if hybrid is not None else 'NO_RESIDUAL_CDF_ARTIFACT'}
             if capture_model_origins and brain in ('CORE','STAT') and estimated_ev is not None and estimated_ev>0:
+                holds['R5_MODEL_CAPTURE_POSITIVE_EV_PROPOSALS']+=1
                 point_edge=(p-threshold)*(1 if side in ('HOME','OVER') else -1)
                 art=(manifest.get('artifacts') or {}).get(name) or {};model_sha=s(art.get('sha256'))
                 # This is the actual new forward observation, not an assertion
@@ -9253,6 +9318,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
                     vals=[num(v) for v in x[0]];input_sha=sha((list(cols),vals))
                     definition=sha((V55_R4_MODEL_PRODUCER,name,model_sha,sha(list(cols)),target,'POINT_DIRECTION'))
                     evaluated=datetime.now(timezone.utc)
+                    holds['R5_MODEL_CAPTURE_FEATURE_CONTRACT_PASS']+=1
                     if quoted<=evaluated<kick and timedelta(0)<=evaluated-oldest_by_pair[(q['game_id'],q['market'],q['book'])]<=V55_EXECUTION_QUOTE_MAX_AGE:
                         event={k:q[k] for k in ('game_id','market','side','book','line','odds','quote_observed_at_utc','kickoff_utc')}
                         event.update(source_family=brain,system_id='OOF_TOTAL_DIRECTION_V1' if target=='totals' else 'OOF_MARGIN_DIRECTION_V1',
@@ -9265,6 +9331,8 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
                             quote_capture_ref=q.get('quote_capture_ref') or 'bq://sharplogger.sharp_data.moves_with_features_merged#'+sha(_v55_r4_quote_key(q)))
                         event['capture_id']=sha((definition,input_sha,_v55_r4_quote_key(q),event['signal_observed_at_utc']))
                         model_capture_rows.append(event)
+                    else:holds['R5_MODEL_CAPTURE_QUOTE_CHRONOLOGY_HOLD']+=1
+                else:holds['R5_MODEL_CAPTURE_POINT_OR_FEATURE_CONTRACT_HOLD']+=1
         # Independent CORE/STAT OOF-trained stack. This additional model was
         # fit on earlier-season base OOF predictions, not overlapping raw CORE
         # features. All specialist data and Market Rich are optional. It is
@@ -9386,6 +9454,9 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
             captured,model_capture_audit=persist_v55_prospective_events(model_capture_rows,storage_client,
                 os.getenv('MODEL_BUCKET','sharp-models'),now=at)
         except Exception as exc:model_capture_audit={'status':'HOLD_ORIGINAL_MODEL_CAPTURE_FAILED','captured':0,'error':type(exc).__name__+':'+str(exc)[:180]}
+    model_capture_audit['attempted']=bool(capture_model_origins)
+    model_capture_audit['by_family']=dict(Counter(e.get('source_family') for e in captured))
+    model_capture_audit['contract_counts']={k:v for k,v in holds.items() if k.startswith('R5_MODEL_CAPTURE_')}
     try:
         saved_history=v55_saved_history_live_research(list(signals)+captured,model_origins,verified_quotes=quotes,boards=inputs,
             storage_client=storage_client,now=datetime.now(timezone.utc) if capture_model_origins else now)

@@ -23,6 +23,9 @@ SOURCE_STATUS = "COMPLETE_V55_INDEPENDENT_WEEKLY_SHADOW"
 # authority. This is intentionally not represented as independently calibrated.
 V55_POLICY_ID = "V55-UNIFIED-SEVEN-BRAIN-VALIDATED-BETTING-EDGE-20261106-R1"
 V55_POLICY_STATUS = "OOS_VALIDATED_BETTING_EDGE_AUTHORITY"
+V55_R4_READER_POLICY = "V55-UNIFIED-SEVEN-BRAIN-FULL-HISTORY-REPRICING-R4"
+V55_R4_READER_STATUS = "VERIFIED_FULL_HISTORY_CURRENT_PRICE_AUTHORITY"
+V55_R4_READER_BASIS = "AUDITED_HISTORICAL_CONDITIONAL_WIN_RATE_REPRICED_AT_LIVE_ODDS"
 V55_POLICY_MAX_BETS = 3
 V55_POLICY_MIN_EV = 0.02
 V55_POLICY_MIN_MARGIN_POINTS = 5.0
@@ -61,9 +64,10 @@ def _verify_audit(audit):
     if authority not in (0, 1):
         raise RuntimeError("V55_AUTHORITY_INVALID_VALUE")
     if authority == 1:
-        if (audit.get("v55_authority_policy_id") != V55_POLICY_ID
-                or audit.get("v55_authority_policy_status") != V55_POLICY_STATUS
-                or audit.get("v55_authority_probability_basis") != "NOT_USED__VALIDATED_OUT_OF_SAMPLE_BETTING_RETURNS"
+        policy=(audit.get("v55_authority_policy_id"),audit.get("v55_authority_policy_status"),audit.get("v55_authority_probability_basis"))
+        allowed={(V55_POLICY_ID,V55_POLICY_STATUS,"NOT_USED__VALIDATED_OUT_OF_SAMPLE_BETTING_RETURNS"),
+                 (V55_R4_READER_POLICY,V55_R4_READER_STATUS,V55_R4_READER_BASIS)}
+        if (policy not in allowed
                 or int(audit.get("v55_authorized_bet_rows") or 0) < 1
                 or int(audit.get("v55_authorized_bet_rows") or 0) > V55_POLICY_MAX_BETS):
             raise RuntimeError("V55_UNREVIEWED_BET_AUTHORITY_NONZERO")
@@ -123,8 +127,10 @@ def publish_dataframe(weekly, audit, *, bq_client=None, publication_type="WEEKLY
             raise RuntimeError("V55_DUPLICATED_AUTHORIZED_GAME_SIDE")
         for _, bet in bet_rows.iterrows():
             if (str(bet.get("V55_Bet_Decision")) not in ("BET", "STRONG BET")
-                    or bet.get("V55_Authority_Policy_Id") != V55_POLICY_ID
-                    or bet.get("V55_Authority_State") != V55_POLICY_STATUS
+                    or bet.get("V55_Authority_Policy_Id") != audit.get("v55_authority_policy_id")
+                    or bet.get("V55_Authority_State") != audit.get("v55_authority_policy_status")
+                    or (bet.get("V55_Edge_Validation_Basis")=="R4_AUDITED_HISTORICAL_EXPECTED_CURRENT_RETURN" and
+                        (audit.get("v55_authority_policy_id")!=V55_R4_READER_POLICY or not str(bet.get("V55_Historical_Qualification_ID") or "").strip()))
                     or not str(bet.get("Quote_State") or "").startswith("FRESH_")
                     or _price(bet.get("V55_Policy_EV")) is None
                     or _price(bet.get("V55_Policy_EV")) < V55_POLICY_MIN_EV
