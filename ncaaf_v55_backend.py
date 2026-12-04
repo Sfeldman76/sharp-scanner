@@ -8846,7 +8846,9 @@ def _v55_r4_read_proofs(doc,gcs,bucket):
     # Only fetch sources actually requested by a proof. Missing proof causes no
     # replay, training, historical query, or bulk data download.
     requested={s(r.get('pinned_source_name')) for r in proofs.values()}
-    if os.getenv('NCAAF_V55_R5_VERIFY_HISTORY_RECEIPTS','0')=='1':
+    if (os.getenv('NCAAF_V55_R5_VERIFY_HISTORY_RECEIPTS','0')=='1' or
+            os.getenv('NCAAF_V55_R7_BUILD_QUALIFICATION','0')=='1' or
+            s(os.getenv('NCAAF_V55_R7_REVIEWED_PROOF_URI'))):
         requested.update(source_receipts)
     for name in sorted(requested):
         rec=source_receipts.get(name) or {}
@@ -8881,7 +8883,353 @@ def _v55_r6_reference_diagnostic(history, q):
             'reference_not_executable_historical_price':True,'research_only':True,'bet_authority':0}
 
 
-def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, quotes, results, miner_rules, *, at, truncated=False, recovered_links=None):
+# R7: persistent, independently regraded reference qualification records.
+# These records are executable research inputs, not fabricated authority proofs.
+V55_R7_SCHEMA='NCAAF_V55_VERIFIED_HISTORICAL_QUALIFICATION_RECORDS_R7'
+V55_R7_ROOT='research/ncaaf/v55/qualification_evidence/'
+V55_R7_CANONICAL=('canonical_stage1/v5_2/historical_cfbd_game_manifest_v5.csv',
+    'canonical_stage1/v5_2/historical_cfbd_game_sides_v5.csv',
+    'canonical_stage1/v5_2/stage1_canonical_ledger_v5_audit.json')
+V55_R7_WALKFORWARD='reconstructed_walkforward_evidence_v3/runs/20261104T164151703990Z/frozen_rule_evidence_v3.csv'
+V55_R7_EVENTS='two_engine_roi/frozen_brain_canonical_events_latest.jsonl'
+V55_R7_EXPERT='expert_occurrence_canonical_research_v2/runs/20261104T185841798046Z/expert_system_occurrences_canonical_v2.csv'
+V55_R7_OOF='ml/seven_brain_game_input_audit_latest.csv.gz'
+V55_R7_SPREAD='ml/combined_edge_game_audit_latest.csv.gz'
+
+
+def _v55_r7_read_source(gcs,receipts,name):
+    rec=receipts.get(name) or {}
+    uri=s(rec.get('uri'));expected=s(rec.get('sha256'))
+    if not uri.startswith('gs://') or len(expected)!=64:
+        raise ValueError('R7_UNPINNED_SOURCE:'+name)
+    b,k=uri[5:].split('/',1)
+    raw=gcs.bucket(b).blob(k).download_as_bytes()
+    if hashlib.sha256(raw).hexdigest()!=expected:
+        raise ValueError('R7_SOURCE_CHECKSUM_MISMATCH:'+name)
+    return raw
+
+
+def _v55_r7_canonical_fixtures(games,team_map):
+    """Independently verify both directions of canonical CFBD final scores."""
+    fixtures={}
+    for key,g in games.items():
+        if not 2013<=key[0]<=2025 or g.get('role_verification_status')!='HOME_AWAY_VERIFIED':continue
+        sides=team_map.get(key,{})
+        h=[(t,r) for t,r in sides.items() if s(r.get('is_home_verified'))=='1']
+        a=[(t,r) for t,r in sides.items() if s(r.get('is_home_verified'))=='0']
+        if len(sides)!=2 or len(h)!=1 or len(a)!=1:continue
+        ht,hr=h[0];at,ar=a[0]
+        hp,ap=num(hr.get('team_score')),num(ar.get('team_score'))
+        if None in (hp,ap) or min(hp,ap)<0 or hp!=int(hp) or ap!=int(ap):continue
+        if hp!=num(ar.get('opponent_score')) or ap!=num(hr.get('opponent_score')):continue
+        op,opp=num(hr.get('retrospective_open_spread')),num(ar.get('retrospective_open_spread'))
+        if op is None or opp is None or abs(op)>100 or abs(op+opp)>1e-7:op=None
+        fixtures[key]={'home':ht,'away':at,'hp':int(hp),'ap':int(ap),'open_spread':op,
+                       'date':s(g.get('game_date'))[:10]}
+    return fixtures
+
+
+def _v55_r7_grade(mkt,side,line,f):
+    """Independent arithmetic, not the saved grade or an imported outcome label."""
+    h,a=f['hp'],f['ap'];l=num(line)
+    if mkt=='h2h' and side in ('HOME','AWAY') and line is None:
+        x=(h-a)*(1 if side=='HOME' else -1)
+    elif mkt=='spreads' and side in ('HOME','AWAY') and l is not None and abs(l)<=100:
+        x=(h-a)*(1 if side=='HOME' else -1)+l
+    elif mkt=='totals' and side in ('OVER','UNDER') and l is not None and 1<=l<=150:
+        x=(h+a-l)*(1 if side=='OVER' else -1)
+    else:return None
+    return 'WIN' if x>1e-7 else 'LOSS' if x< -1e-7 else 'PUSH'
+
+
+def _v55_r7_history_evidence(doc,histories,library,fixtures,source_rows,*,digest,library_digest):
+    """Create row-bound, reusable historical qualification records.
+
+    The saved R2 sample is not silently repaired: any bad grade invalidates the
+    entire origin for this qualification release. Prior-selection metadata is
+    recorded separately from actual freeze/vintage/multiplicity certification.
+    No system is promoted from raw retrospective accuracy to betting authority.
+    """
+    rules={(r['rule_id'],r['market']):r for r in library}
+    ledger=defaultdict(dict);bad=defaultdict(Counter);global_holds=Counter()
+    for row in doc.get('ledger',[]):
+        if not isinstance(row,(tuple,list)) or len(row)!=9:raise ValueError('R7_INVALID_LEDGER_ROW')
+        fam,sid,m,y,g,side,line,outcome,src=row;o=(fam,sid,m);k=(y,g)
+        if o not in histories:continue
+        if not isinstance(y,int) or not 2013<=y<=2025:raise ValueError('R7_NONHISTORICAL_OUTCOME')
+        if k in ledger[o]:bad[o]['DUPLICATE_LEDGER_GAME']+=1;continue
+        ledger[o][k]=(side,line,outcome,tuple(src) if isinstance(src,list) else (src,))
+    # Source membership is keyed on exact system, game, and direction. It is
+    # not sufficient to match aggregate W/L counts, aliases, or model families.
+    canonical_members=defaultdict(set);expert_members=defaultdict(set)
+    fold_members=defaultdict(set);fold_conflicts=set();fold_rows=Counter()
+    oof_predictions=defaultdict(set);saved_lines=defaultdict(set)
+    for r in source_rows.get('events',()):
+        try:k=(int(r['season']),s(r['cfbd_game_id']))
+        except (TypeError,ValueError,KeyError):continue
+        f=fixtures.get(k);o=(family(r.get('brain')),s(r.get('system_id')),market(r.get('market')))
+        if not f or o not in histories or s(r.get('game_date'))[:10]!=f['date']:continue
+        target=s(r.get('target'))
+        side=target if o[2]=='totals' and target in ('OVER','UNDER') else 'HOME' if target==f['home'] else 'AWAY' if target==f['away'] else None
+        if side:canonical_members[o,k].add(side)
+    for r in source_rows.get('experts',()):
+        try:k=(int(r['season']),s(r['cfbd_game_id']))
+        except (TypeError,ValueError,KeyError):continue
+        f=fixtures.get(k);o=(family(r.get('expert_family')),s(r.get('system_id')),market(r.get('market')))
+        if (not f or o not in histories or o[0] not in ('PATHI','BIG_AL') or o[2]!='spreads'
+                or r.get('identity_status')!='CFBD_VERIFIED_TWO_SCHOOL_DATE'
+                or s(r.get('occurrence_game_date'))[:10]!=f['date']):continue
+        side=s(r.get('selection_side')).upper()
+        if side in ('HOME','AWAY'):
+            # R2 checked branded school aliases against the full two-school
+            # canonical map. This second check accepts exact canonical names
+            # only; unknown aliases remain unverified here, not false.
+            target=f['home'] if side=='HOME' else f['away'];opp=f['away'] if side=='HOME' else f['home']
+            if (_v55_cfbd_school_key(r.get('recommended_team'))==_v55_cfbd_school_key(target)
+                    and _v55_cfbd_school_key(r.get('opponent'))==_v55_cfbd_school_key(opp)):
+                expert_members[o,k].add(side)
+    for r in source_rows.get('walkforward',()):
+        try:k=(int(r['season']),s(r['cfbd_game_id']));train=int(r['train_end_season']);test=int(r['test_season'])
+        except (TypeError,ValueError,KeyError):continue
+        o=('SYSTEM_MINER',s(r.get('rule_id')),market(r.get('market')))
+        if o not in histories or k not in fixtures:continue
+        if r.get('identity_status') not in ('CFBD_EXACT_SOURCE_IDENTIFIER','CFBD_VERIFIED_METADATA_CROSSWALK'):continue
+        side=s(r.get('side')).upper();fold_rows[o]+=1
+        if not (2013<=train<test==k[0]<=2025 and truth(r.get('selected_on_prior_seasons_only'))):
+            fold_conflicts.add((o,k));continue
+        if s(r.get('brain_producer'))!='UNIFIED_MINER':continue
+        fold_members[o,k].add((side,train,test))
+    for r in source_rows.get('oof',()):
+        try:k=(int(r['season']),s(r['canonical_game_id']))
+        except (TypeError,ValueError,KeyError):continue
+        f=fixtures.get(k)
+        if not f or (r.get('home_team'),r.get('away_team'))!=(f['home'],f['away']) or num(r.get('final_home_margin'))!=f['hp']-f['ap']:continue
+        for fam in ('CORE','STAT'):
+            for kind in ('margin','total'):
+                v=num(r.get(fam.lower()+'_'+kind+'_oof'))
+                if v is not None:oof_predictions[fam,kind,k].add(v)
+    for r in source_rows.get('spread',()):
+        try:k=(int(r['season']),s(r['canonical_game_id']))
+        except (TypeError,ValueError,KeyError):continue
+        f=fixtures.get(k)
+        if not f or (r.get('home_team'),r.get('away_team'))!=(f['home'],f['away']):continue
+        if num(r.get('home_final_score'))!=f['hp'] or num(r.get('away_final_score'))!=f['ap']:continue
+        if r.get('market_source')!='VERIFIED_PREKICK_SNAPSHOT' or r.get('orientation')!='AS_RECORDED_HOME_SPREAD':continue
+        if (l:=num(r.get('home_spread_as_interpreted'))) is not None and abs(l)<=100:saved_lines[k].add(l)
+    records={};verified={};counts=Counter()
+    for o,h in sorted(histories.items()):
+        fam,sid,m=o;issues=bad[o];membership=Counter();references=Counter();folds=defaultdict(list);checks=[]
+        rule=rules.get((sid,m)) if fam=='SYSTEM_MINER' else None
+        if fam=='SYSTEM_MINER' and not rule:issues['FROZEN_RULE_MISSING']+=1
+        if set(ledger[o])!=set(h):issues['LEDGER_MEMBERSHIP_MISMATCH']+=1
+        expected=('OVER' if rule['direction']=='PLAY_ON' else 'UNDER') if rule and m=='totals' else ('HOME' if rule['direction']=='PLAY_ON' else 'AWAY') if rule else None
+        for k,v in sorted(h.items()):
+            side,line,outcome=v;raw=ledger[o].get(k);f=fixtures.get(k);row_flags=[]
+            if not raw or raw[:3]!=v:issues['EXACT_LEDGER_ROW_MISMATCH']+=1;continue
+            if not f or _v55_r7_grade(m,side,line,f)!=outcome:issues['CFBD_FINAL_GRADE_MISMATCH_OR_MISSING']+=1;continue
+            if expected and side!=expected:issues['FROZEN_DIRECTION_MISMATCH']+=1;continue
+            sources={s(x) for x in raw[3]};kinds={x[10:] for x in sources if x.startswith('REFERENCE:')}
+            if len(kinds)!=1:issues['REFERENCE_BASIS_MISSING_OR_AMBIGUOUS']+=1;continue
+            kind=next(iter(kinds));references[kind]+=1
+            if m=='h2h':
+                if kind!='FINAL_SCORE':issues['WRONG_MONEYLINE_REFERENCE_BASIS']+=1;continue
+                row_flags.append('CANONICAL_FINAL_SCORE')
+            elif kind=='CANONICAL_PAIRED_OPEN_REFERENCE' and m=='spreads':
+                op=f['open_spread']
+                if op is None or abs(line-(op if side=='HOME' else -op))>1e-7:
+                    issues['CANONICAL_OPEN_REFERENCE_MISMATCH']+=1;continue
+                row_flags.append('CANONICAL_PAIRED_OPEN_REFERENCE_MATCH')
+            elif kind=='SAVED_VERIFIED_PREGAME_SNAPSHOT' and m=='spreads':
+                home_line=line if side=='HOME' else -line
+                if saved_lines[k]!={home_line}:issues['SAVED_PREKICK_REFERENCE_MISMATCH_OR_MISSING']+=1;continue
+                row_flags.append('SAVED_PREKICK_REFERENCE_MATCH')
+            else:
+                # R2 pins these reference values. It does not prove the exact
+                # historical sportsbook quote time or independent line parity.
+                row_flags.append('PINNED_R2_REFERENCE_ONLY')
+            if canonical_members[o,k]=={side}:row_flags.append('CANONICAL_SAVED_OCCURRENCE_MATCH')
+            if expert_members[o,k]=={side}:row_flags.append('EXACT_EXPERT_OCCURRENCE_MATCH')
+            fset=fold_members[o,k]
+            if len(fset)==1 and (o,k) not in fold_conflicts:
+                fs,train,test=next(iter(fset))
+                if fs==side:
+                    row_flags.append('SAVED_PRIOR_SEASON_SELECTION_MATCH')
+                    folds[str(test)].append([k[0],k[1],side,line,outcome,train])
+            if fam in ('CORE','STAT') and sid==('OOF_TOTAL_DIRECTION_V1' if m=='totals' else 'OOF_MARGIN_DIRECTION_V1'):
+                preds=oof_predictions[fam,'total' if m=='totals' else 'margin',k]
+                if len(preds)==1:
+                    pred=next(iter(preds));edge=(pred-line)*(1 if side=='OVER' else -1) if m=='totals' else pred*(1 if side=='HOME' else -1)+(line or 0)
+                    if edge>1e-7:row_flags.append('SAVED_OOF_DIRECTION_MATCH')
+                    else:issues['SAVED_OOF_DIRECTION_MISMATCH']+=1
+            membership.update(row_flags)
+            checks.append([k[0],k[1],side,line,outcome,kind,sorted(row_flags)])
+        grade_ready=not issues and len(checks)==len(h) and bool(h)
+        by_year,screen=_v55_r4_history_screen(h)
+        if grade_ready:verified[o]=h
+        ref_qualified=bool(grade_ready and m in ('spreads','totals') and screen.get('pass'))
+        fold_sample={(r[0],r[1]):tuple(r[2:5]) for rows in folds.values() for r in rows}
+        _,fold_screen=_v55_r4_history_screen(fold_sample)
+        status=('VERIFIED_REFERENCE_STATISTICAL_QUALIFICATION' if ref_qualified else
+                'VERIFIED_MONEYLINE_DIRECTION_ONLY' if grade_ready and m=='h2h' else
+                'VERIFIED_REFERENCE_GRADE_SCREEN_FAILED' if grade_ready else 'HOLD_REFERENCE_INTEGRITY')
+        rec={'family':fam,'system_id':sid,'market':m,'status':status,'uses_2026_outcomes':False,
+             'history_sha256':digest,'historical_occurrence_sha256':sha(_v55_r4_occurrence_rows(h)),
+             'historical_occurrences':_v55_r4_occurrence_rows(h),'reference_row_checks':checks,
+             'grade_integrity_verified':grade_ready,'reference_statistically_qualified':ref_qualified,
+             'by_season':by_year,'statistical_screen':screen,'reference_basis_counts':dict(references),
+             'source_membership_counts':dict(membership),'grade_integrity_holds':dict(issues),
+             'saved_prior_selection_evidence':{'source_name':V55_R7_WALKFORWARD,'source_rows_seen':fold_rows[o],
+                 'matched_occurrences':len(fold_sample),'sample_sha256':sha(_v55_r4_occurrence_rows(fold_sample)),
+                 'folds_by_test_season':dict(folds),'statistical_screen':fold_screen,
+                 'actual_independent_freeze_certified':False,'feature_vintage_certified':False},
+             'frozen_rule_identity':{'atoms':rule['atoms'],'direction':rule['direction'],'live_definition_sha256':sha((library_digest,sid))} if rule else None,
+             'reference_not_original_executable_price':True,'selection_bias_certified':False,
+             'source_independence_certified':False,'operator_approved':False,'bet_authority':0}
+        rec['record_sha256']=sha(rec);records['|'.join(o)]=rec;counts[status]+=1
+        global_holds.update(issues)
+    return {'schema':V55_R7_SCHEMA,'history_sha256':digest,'miner_library_sha256':library_digest,
+            'uses_2026_outcomes':False,'operator_approved':False,'bet_authority':0,
+            'records':records,'record_count':len(records),'status_counts':dict(counts),
+            'reference_integrity_holds':dict(global_holds),'verified_grade_systems':len(verified),
+            'verified_reference_statistical_qualifications':sum(r['reference_statistically_qualified'] for r in records.values()),
+            'validated_occurrence_count':sum(len(h) for h in verified.values()),
+            'saved_prior_selection_matches':sum(r['saved_prior_selection_evidence']['matched_occurrences'] for r in records.values()),
+            'independent_production_certification_inferred':False},verified
+
+
+def _v55_r7_write_immutable(gcs,bucket,path,raw,content_type):
+    expected=hashlib.sha256(raw).hexdigest();blob=gcs.bucket(bucket).blob(path)
+    try:blob.upload_from_string(raw,content_type=content_type,if_generation_match=0)
+    except Exception:
+        if hashlib.sha256(blob.download_as_bytes()).hexdigest()!=expected:raise
+    # Read after write, not just the upload response, before declaring success.
+    if hashlib.sha256(blob.download_as_bytes()).hexdigest()!=expected:raise ValueError('R7_PERSISTENCE_HASH_MISMATCH')
+    return {'uri':'gs://'+bucket+'/'+path,'sha256':expected}
+
+
+def _v55_r7_build_or_read(doc,histories,library,digest,library_digest,gcs,bucket,receipts):
+    """One-time build; a subsequent pinned release is read without replay/refit."""
+    import gzip
+    uri=s(os.getenv('NCAAF_V55_R7_QUALIFICATION_URI'));expected=s(os.getenv('NCAAF_V55_R7_QUALIFICATION_SHA256'))
+    build=os.getenv('NCAAF_V55_R7_BUILD_QUALIFICATION','0')=='1'
+    if not build and not uri and not expected:return None,None,{'status':'R7_NOT_CONFIGURED'}
+    if build:
+        import ncaaf_v55_research as research
+        canonical=tuple(_v55_r7_read_source(gcs,receipts,n) for n in V55_R7_CANONICAL)
+        _,games,_,team_map,_=research._checked_canonical(*canonical)
+        fixtures=_v55_r7_canonical_fixtures(games,team_map)
+        raw={};used={};missing={}
+        for alias,name in (('events',V55_R7_EVENTS),('walkforward',V55_R7_WALKFORWARD),('experts',V55_R7_EXPERT),('oof',V55_R7_OOF),('spread',V55_R7_SPREAD)):
+            try:
+                data=_v55_r7_read_source(gcs,receipts,name)
+                if alias=='events':raw[alias]=(json.loads(x) for x in data.splitlines() if x.strip())
+                else:raw[alias]=csv.DictReader(io.StringIO((gzip.decompress(data) if name.endswith('.gz') else data).decode('utf-8-sig')))
+                used[name]=receipts[name]
+            except Exception as exc:missing[name]=type(exc).__name__+':'+str(exc)[:160]
+        bundle,verified=_v55_r7_history_evidence(doc,histories,library,fixtures,raw,digest=digest,library_digest=library_digest)
+        bundle['source_receipts']={**{n:receipts[n] for n in V55_R7_CANONICAL},**used}
+        bundle['source_read_holds']=missing
+        payload=gzip.compress(json.dumps(bundle,sort_keys=True,separators=(',',':'),allow_nan=False).encode(),mtime=0)
+        checksum=hashlib.sha256(payload).hexdigest()
+        receipt=_v55_r7_write_immutable(gcs,bucket,V55_R7_ROOT+'r7/'+checksum+'.json.gz',payload,'application/gzip')
+        status='R7_REFERENCE_QUALIFICATION_RECORDS_WRITTEN'
+    else:
+        if not uri.startswith('gs://') or len(expected)!=64:raise ValueError('R7_QUALIFICATION_PIN_REQUIRED')
+        b,k=uri[5:].split('/',1);payload=gcs.bucket(b).blob(k).download_as_bytes()
+        if hashlib.sha256(payload).hexdigest()!=expected:raise ValueError('R7_QUALIFICATION_CHECKSUM_MISMATCH')
+        bundle=json.loads(gzip.decompress(payload));receipt={'uri':uri,'sha256':expected};status='R7_PINNED_QUALIFICATION_RECORDS_READ'
+        if bundle.get('schema')!=V55_R7_SCHEMA or bundle.get('history_sha256')!=digest or bundle.get('miner_library_sha256')!=library_digest or bundle.get('uses_2026_outcomes') is not False or bundle.get('bet_authority')!=0 or bundle.get('operator_approved') is not False:
+            raise ValueError('R7_QUALIFICATION_RELEASE_DRIFT_OR_INVALID_SCHEMA')
+        verified={}
+        if set(bundle['records'])!={'|'.join(o) for o in histories}:raise ValueError('R7_QUALIFICATION_SYSTEM_SET_DRIFT')
+        for o,h in histories.items():
+            r=bundle['records']['|'.join(o)]
+            if r.get('record_sha256')!=sha({k:v for k,v in r.items() if k!='record_sha256'}):raise ValueError('R7_QUALIFICATION_RECORD_HASH_MISMATCH')
+            if r.get('historical_occurrence_sha256')!=sha(_v55_r4_occurrence_rows(h)) or r.get('historical_occurrences')!=_v55_r4_occurrence_rows(h):raise ValueError('R7_QUALIFICATION_OCCURRENCE_DRIFT')
+            if r.get('grade_integrity_verified') is True:verified[o]=h
+    summary={k:v for k,v in bundle.items() if k not in ('records','source_receipts')}
+    summary.update(status=status,receipt=receipt,record_sha256_by_system={k:r['record_sha256'] for k,r in bundle['records'].items()})
+    return bundle,verified,summary
+
+
+def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipts,*,digest,library_digest):
+    """Publish actual reviewed proofs, never substitute reference records.
+
+    Optional external reviewed bundle is explicitly pinned. Existing approved
+    legacy proofs are also considered. Recheck exact sample + existing proof
+    contract against regraded CFBD history. Create-only current.json avoids
+    overwriting an existing independent qualification release.
+    """
+    uri=s(os.getenv('NCAAF_V55_R7_REVIEWED_PROOF_URI'));checksum=s(os.getenv('NCAAF_V55_R7_REVIEWED_PROOF_SHA256'))
+    candidate=dict(proofs);issues={}
+    if uri or checksum:
+        if not uri.startswith('gs://') or len(checksum)!=64:raise ValueError('R7_REVIEWED_PROOF_PIN_REQUIRED')
+        b,k=uri[5:].split('/',1);raw=gcs.bucket(b).blob(k).download_as_bytes()
+        if hashlib.sha256(raw).hexdigest()!=checksum:raise ValueError('R7_REVIEWED_PROOF_CHECKSUM_MISMATCH')
+        supplied=json.loads(raw)
+        if (supplied.get('operator_approved') is not True or supplied.get('uses_2026_outcomes') is not False
+                or supplied.get('history_sha256')!=digest or supplied.get('miner_library_sha256')!=library_digest
+                or not isinstance(supplied.get('records'),dict)):
+            raise ValueError('R7_REVIEWED_PROOF_SCOPE_OR_APPROVAL_INVALID')
+        for key,p in supplied['records'].items():
+            if not isinstance(p,dict):raise ValueError('R7_INVALID_REVIEWED_PROOF_RECORD')
+            if key in candidate and candidate[key]!=p:raise ValueError('R7_CONFLICTING_REVIEWED_PROOF:'+key)
+            candidate[key]=p
+    accepted={};samples={}
+    for o,h in histories.items():
+        key='|'.join(o);p=candidate.get(key)
+        if p is None and o[2]=='spreads':p=candidate.get('|'.join(o[:2]))
+        if p is None:continue
+        if o not in verified:issues[key]=['R7_REFERENCE_INTEGRITY_NOT_VERIFIED'];continue
+        sample,holds=_v55_r4_proof_validity(p,h,o[2],receipts)
+        if not holds:
+            _,screen=_v55_r4_history_screen(sample)
+            if o[2]!='h2h' and not screen['pass']:holds.add(screen['reason'])
+            price=p.get('reference_repricing_audit') or {}
+            if price.get('status')!='PASS' or not price.get('audit_ref'):holds.add('REFERENCE_REPRICING_NOT_REVIEWED')
+            if o[2]=='h2h' and (price.get('scope')!='VERIFIED_HISTORICAL_MONEYLINE_PRICE_BAND' or price.get('historical_odds_verified') is not True or not price.get('price_conditioned_occurrences')):
+                holds.add('MONEYLINE_PRICE_CONDITIONED_HISTORY_REQUIRED')
+        if holds:issues[key]=sorted(holds);continue
+        accepted[key]=p;samples[o]=sample
+    for key,p in candidate.items():
+        if not key.startswith('COMBO|'):continue
+        try:components=tuple(sorted(tuple(x) for x in p['components']))
+        except (TypeError,KeyError):issues[key]=['INVALID_COMBINATION_IDENTITY'];continue
+        if (len(components)<2 or len({o[0] for o in components})!=len(components)
+                or key!='COMBO|'+sha(components) or any(o not in samples for o in components)):
+            issues[key]=['COMBINATION_COMPONENT_PROOF_MISSING'];continue
+        joint=_v55_r4_intersection([samples[o] for o in components]);m=components[0][2]
+        if any(o[2]!=m for o in components):issues[key]=['COMBINATION_MARKET_MISMATCH'];continue
+        _,holds=_v55_r4_proof_validity(p,joint,m,receipts,combo=True)
+        if holds:issues[key]=sorted(holds);continue
+        accepted[key]=p
+    audit={'status':'R7_NO_COMPLETE_REVIEWED_PROOFS' if not accepted else 'R7_REVIEWED_PROOFS_VALIDATED',
+           'reviewed_input_records':len(candidate),'accepted_proof_records':len(accepted),'rejected_proof_records':issues,
+           'current_json_written':False,'bet_authority':0}
+    if accepted and os.getenv('NCAAF_V55_R7_PUBLISH_REVIEWED_PROOFS','0')=='1':
+        # Never silently publish a partial replacement of a reviewed release.
+        if issues or len(accepted)!=len(candidate):
+            audit['status']='R7_REVIEWED_PROOF_RELEASE_INCOMPLETE_NOT_PUBLISHED'
+        else:
+            envelope={'schema':'NCAAF_V55_REVIEWED_HISTORICAL_PROOF_RELEASE_R7','operator_approved':True,
+                      'uses_2026_outcomes':False,'history_sha256':digest,'miner_library_sha256':library_digest,
+                      'records':accepted,'bet_authority':0}
+            raw=json.dumps(envelope,sort_keys=True,separators=(',',':'),allow_nan=False).encode();d=hashlib.sha256(raw).hexdigest()
+            audit['immutable_proof_receipt']=_v55_r7_write_immutable(gcs,bucket,V55_R7_ROOT+'r7_reviewed/'+d+'.json',raw,'application/json')
+            try:
+                audit['current_proof_receipt']=_v55_r7_write_immutable(gcs,bucket,V55_R7_ROOT+'current.json',raw,'application/json')
+                audit['current_json_written']=True;audit['status']='R7_REVIEWED_PROOF_RELEASE_PUBLISHED'
+            except Exception as exc:
+                audit['status']='R7_EXISTING_CURRENT_PROOF_PRESERVED';audit['publish_hold']=type(exc).__name__+':'+str(exc)[:160]
+    # Only complete validated proofs enter the authority evaluator. Reference
+    # records are never passed off as review attestations. A supplied new
+    # reviewed bundle becomes effective only after successful publication.
+    if uri and not audit['current_json_written']:
+        accepted={k:v for k,v in accepted.items() if k in proofs and proofs[k]==v}
+    return accepted,audit
+
+
+def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, quotes, results, miner_rules, *, at, truncated=False, recovered_links=None, r7_verified=None):
     """Build actual decision candidates directly from reviewed history and live
     signals. No prior ROI candidate or legacy ROI certificate is a prerequisite.
     Missing evidence generates an explicit candidate HOLD, not disappearance.
@@ -8923,6 +9271,8 @@ def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, qu
         proof=proofs.get('|'.join(origin))
         if proof is None and origin[2]=='spreads':proof=proofs.get('|'.join(origin[:2]))
         subset,holds=_v55_r4_proof_validity(proof,history,origin[2],receipts)
+        if r7_verified is not None and origin not in r7_verified:
+            holds.add('R7_REFERENCE_INTEGRITY_NOT_VERIFIED')
         by_year,screen=_v55_r4_history_screen(history)
         # This is proof readiness, not a ML price-qualified probability.
         # Identity can be linked independently of approval. Do not pass this
@@ -8938,7 +9288,8 @@ def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, qu
                         'historical_occurrence_sha256':sha(_v55_r4_occurrence_rows(history)),
                         'statistical_screen':screen,'proof_holds':sorted(holds),
                         'historical_proof_ready':not holds,'reviewed_sample_games':len(subset),
-                        'r6_identity_linked':bool(identity_only), 'r6_identity_only_not_approval':bool(identity_only and not proof)})
+                        'r6_identity_linked':bool(identity_only), 'r6_identity_only_not_approval':bool(identity_only and not proof),
+                        'r7_reference_grade_verified':None if r7_verified is None else origin in r7_verified})
     decisions=[];cache={};hold_counts=Counter();reference_cache={};reference_counts=Counter()
     for key,items in sorted(combos.items(),key=lambda x:str(x[0])):
         q=qmap[key]
@@ -8985,7 +9336,8 @@ def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, qu
                 if metrics is None or metrics['repriced_lower_roi']<=0:holds.add('CURRENT_EXPECTED_EV_LOWER_BOUND_NOT_POSITIVE')
             rk=(components,q['side'],q['line'],q['odds'])
             if rk not in reference_cache:
-                raw_samples=[histories[o] for o in components if o in histories]
+                numerical_history=histories if r7_verified is None else r7_verified
+                raw_samples=[numerical_history[o] for o in components if o in numerical_history]
                 reference_cache[rk]=(_v55_r6_reference_diagnostic(_v55_r4_intersection(raw_samples),q)
                     if len(raw_samples)==len(components) else {'status':'HOLD_MISSING_COMPONENT_HISTORY','research_only':True,'bet_authority':0})
             diagnostic=reference_cache[rk];reference_counts[diagnostic['status']]+=1
@@ -9109,10 +9461,18 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
         at=now or datetime.now(timezone.utc)
         proofs,receipts,proof_audit=_v55_r4_read_proofs(doc,gcs,bucket)
         recovery=_v55_r5_recover_history_links(doc,histories,library,current_digest,signals)
+        r7_bundle,r7_verified,r7_audit=_v55_r7_build_or_read(doc,histories,library,digest,current_digest,gcs,bucket,receipts)
+        r7_review={'status':'R7_NOT_CONFIGURED','accepted_proof_records':0,'bet_authority':0}
+        if r7_verified is not None:
+            proofs,r7_review=_v55_r7_compile_reviewed_proofs(proofs,histories,r7_verified,gcs,bucket,receipts,
+                digest=digest,library_digest=current_digest)
         r4_candidates,qualification=_v55_r4_build_candidates(histories,proofs,receipts,signals,proposals,verified_quotes,results,
-            {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery)
+            {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R6'
+        qualification['backend_revision']='R7'
+        qualification['r7_reference_qualification']=r7_audit
+        qualification['r7_reviewed_proof_release']=r7_review
+        if r7_verified is not None:qualification['proof_records']=len(proofs)
         qualification['r5_recovered_history_links']=recovery
         if os.getenv('NCAAF_V55_R5_PERSIST_RECOVERY','0')=='1':
             payload=json.dumps(recovery,sort_keys=True,allow_nan=False,default=str).encode()
