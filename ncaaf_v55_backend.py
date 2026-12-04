@@ -8861,7 +8861,27 @@ def _v55_r4_read_proofs(doc,gcs,bucket):
     return proofs,receipts,{'proof_sha256':proof_sha,'proof_records':len(proofs),'verified_source_receipts':len(receipts),'verified_receipt_names':sorted(receipts),'source_issues':issues}
 
 
-def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, quotes, results, miner_rules, *, at, truncated=False):
+def _v55_r6_reference_diagnostic(history, q):
+    """Numerical research only: exact side/line reference, never historical ROI.
+
+    No moneyline inference from winner-only history, no line extrapolation.
+    The reviewed authority route remains separate.
+    """
+    if q['market']=='h2h':
+        return {'status':'HOLD_MONEYLINE_HISTORICAL_ODDS_REQUIRED','research_only':True,'bet_authority':0}
+    if q['line'] is None:
+        return {'status':'HOLD_MISSING_LINE','research_only':True,'bet_authority':0}
+    h={k:v for k,v in history.items() if v[0]==q['side'] and v[1]==q['line']}
+    _,screen=_v55_r4_history_screen(h)
+    metrics=_v55_r4_current_ev(h,q['odds'])
+    passed=bool(screen['pass'] and metrics and metrics['repriced_roi']>=V55_R4_MIN_EV and metrics['repriced_lower_roi']>0)
+    return {'status':'PASS_REFERENCE_NUMERICAL_SCREEN' if passed else 'HOLD_REFERENCE_NUMERICAL_SCREEN',
+            'sample_sha256':sha(_v55_r4_occurrence_rows(h)), 'sample_games':len(h),
+            'screen':screen,'hypothetical_current_price_return':metrics,
+            'reference_not_executable_historical_price':True,'research_only':True,'bet_authority':0}
+
+
+def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, quotes, results, miner_rules, *, at, truncated=False, recovered_links=None):
     """Build actual decision candidates directly from reviewed history and live
     signals. No prior ROI candidate or legacy ROI certificate is a prerequisite.
     Missing evidence generates an explicit candidate HOLD, not disappearance.
@@ -8897,6 +8917,7 @@ def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, qu
     for r in results:
         key=_v55_r4_quote_key(r);component=tuple(sorted(tuple(x) for x in r['components']))
         if key in qmap and all(o in raw_origins.get(key,set()) for o in component):combos[key].add(component)
+    links={(r['family'],r['system_id'],r['market']):r for r in (recovered_links or {}).get('records',[])}
     valid={};reports=[]
     for origin,history in sorted(histories.items()):
         proof=proofs.get('|'.join(origin))
@@ -8904,12 +8925,21 @@ def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, qu
         subset,holds=_v55_r4_proof_validity(proof,history,origin[2],receipts)
         by_year,screen=_v55_r4_history_screen(history)
         # This is proof readiness, not a ML price-qualified probability.
-        valid[origin]=(proof or {},subset,holds)
+        # Identity can be linked independently of approval. Do not pass this
+        # identity-only record into the proof validator or grant authority.
+        link=links.get(origin) or {}
+        identity_only={}
+        if (origin[0]=='SYSTEM_MINER' and link.get('identity_status')=='CURRENT_LIBRARY_IDENTITY_MATCH'
+                and 'CURRENT_EXECUTABLE_MINER' in receipts
+                and link.get('historical_occurrence_sha256')==sha(_v55_r4_occurrence_rows(history))):
+            identity_only={'live_definition_sha256':link['expected_live_definition_sha256']}
+        valid[origin]=(proof or {},subset,holds,identity_only)
         reports.append({'family':origin[0],'system_id':origin[1],'market':origin[2],
                         'historical_occurrence_sha256':sha(_v55_r4_occurrence_rows(history)),
                         'statistical_screen':screen,'proof_holds':sorted(holds),
-                        'historical_proof_ready':not holds,'reviewed_sample_games':len(subset)})
-    decisions=[];cache={};hold_counts=Counter()
+                        'historical_proof_ready':not holds,'reviewed_sample_games':len(subset),
+                        'r6_identity_linked':bool(identity_only), 'r6_identity_only_not_approval':bool(identity_only and not proof)})
+    decisions=[];cache={};hold_counts=Counter();reference_cache={};reference_counts=Counter()
     for key,items in sorted(combos.items(),key=lambda x:str(x[0])):
         q=qmap[key]
         for components in sorted(items):
@@ -8917,10 +8947,10 @@ def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, qu
             if truncated:holds.add('HISTORICAL_COMBINATION_ENUMERATION_INCOMPLETE')
             for origin in components:
                 if origin not in valid:holds.add('NO_SAVED_DIRECTION_HISTORY');continue
-                proof,sample,ph=valid[origin];holds.update(ph);component_proofs.append(proof);samples.append(sample)
+                proof,sample,ph,identity_only=valid[origin];holds.update(ph);component_proofs.append(proof);samples.append(sample)
                 e=events[key].get(origin)
                 if (key,origin) in conflicts:holds.add('CONFLICTING_LIVE_COMPONENT_DEFINITION')
-                eh=_v55_r4_event_hold(e,origin,q,proof,at)
+                eh=_v55_r4_event_hold(e,origin,q,proof or identity_only,at)
                 if eh:holds.add(eh)
                 if e:
                     captures.append(s(e.get('signal_capture_ref') or e.get('source_capture_ref')))
@@ -8953,12 +8983,18 @@ def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, qu
                 if screen and not screen['pass']:holds.add(screen['reason'])
                 if metrics is None or metrics['repriced_roi']<V55_R4_MIN_EV:holds.add('CURRENT_EXPECTED_EV_BELOW_THRESHOLD')
                 if metrics is None or metrics['repriced_lower_roi']<=0:holds.add('CURRENT_EXPECTED_EV_LOWER_BOUND_NOT_POSITIVE')
+            rk=(components,q['side'],q['line'],q['odds'])
+            if rk not in reference_cache:
+                raw_samples=[histories[o] for o in components if o in histories]
+                reference_cache[rk]=(_v55_r6_reference_diagnostic(_v55_r4_intersection(raw_samples),q)
+                    if len(raw_samples)==len(components) else {'status':'HOLD_MISSING_COMPONENT_HISTORY','research_only':True,'bet_authority':0})
+            diagnostic=reference_cache[rk];reference_counts[diagnostic['status']]+=1
             ready=not holds
             rid=sha((V55_R4_POLICY,components,sample_id,sha(proof))) if ready else None
             record={'game_id':q['game_id'],'market':q['market'],'side':q['side'],'book':q['book'],'line':q['line'],'odds':q['odds'],
                 'quote_observed_at_utc':q['quote'].isoformat(),'kickoff_utc':q['kickoff'].isoformat(),
                 'components':components,'historical_qualification_id':rid,'historical_sample_sha256':sample_id,
-                'historical_price_screen':screen,'expected_current_return':metrics,
+                'historical_price_screen':screen,'expected_current_return':metrics,'r6_reference_diagnostic':diagnostic,
                 'dependency_groups':sorted(deps),'capture_refs':sorted(set(captures)),
                 'eligible':ready,'status':'QUALIFIED_CURRENT_EDGE' if ready else 'HOLD','holds':sorted(holds),'bet_authority':0}
             decisions.append(record);hold_counts.update(holds)
@@ -8966,7 +9002,8 @@ def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, qu
         'historical_proof_ready':sum(r['historical_proof_ready'] for r in reports),
         'statistical_screen_passes':sum(r['statistical_screen']['pass'] for r in reports),
         'candidate_rows':len(decisions),'qualified_current_edges':sum(r['eligible'] for r in decisions),
-        'hold_counts':dict(hold_counts),'systems':reports,'bet_authority':0}
+        'hold_counts':dict(hold_counts),'systems':reports,'bet_authority':0,
+        'r6_reference_screen_counts':dict(reference_counts),'r6_identity_linked_systems':sum(r['r6_identity_linked'] for r in reports)}
 
 
 def _v55_r4_reader_ready():
@@ -9071,11 +9108,11 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
     if doc.get('revision')=='R2':
         at=now or datetime.now(timezone.utc)
         proofs,receipts,proof_audit=_v55_r4_read_proofs(doc,gcs,bucket)
-        r4_candidates,qualification=_v55_r4_build_candidates(histories,proofs,receipts,signals,proposals,verified_quotes,results,
-            {r['rule_id']:r for r in library},at=at,truncated=truncated)
-        qualification.update(proof_audit)
-        qualification['backend_revision']='R5'
         recovery=_v55_r5_recover_history_links(doc,histories,library,current_digest,signals)
+        r4_candidates,qualification=_v55_r4_build_candidates(histories,proofs,receipts,signals,proposals,verified_quotes,results,
+            {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery)
+        qualification.update(proof_audit)
+        qualification['backend_revision']='R6'
         qualification['r5_recovered_history_links']=recovery
         if os.getenv('NCAAF_V55_R5_PERSIST_RECOVERY','0')=='1':
             payload=json.dumps(recovery,sort_keys=True,allow_nan=False,default=str).encode()
