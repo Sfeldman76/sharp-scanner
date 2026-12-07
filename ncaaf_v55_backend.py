@@ -9112,6 +9112,10 @@ def _v55_r7_build_or_read(doc,histories,library,digest,library_digest,gcs,bucket
     import gzip
     uri=s(os.getenv('NCAAF_V55_R7_QUALIFICATION_URI'));expected=s(os.getenv('NCAAF_V55_R7_QUALIFICATION_SHA256'))
     build=os.getenv('NCAAF_V55_R7_BUILD_QUALIFICATION','0')=='1'
+    if os.getenv('NCAAF_V55_R8_COMPONENT_QUALIFICATION','0')=='1':
+        if build:raise ValueError('R8_REQUIRES_PINNED_R7_NOT_REBUILD')
+        if not uri and not expected:
+            expected=V55_R8_R7_SHA;uri='gs://'+bucket+'/'+V55_R7_ROOT+'r7/'+expected+'.json.gz'
     if not build and not uri and not expected:return None,None,{'status':'R7_NOT_CONFIGURED'}
     if build:
         import ncaaf_v55_research as research
@@ -9198,6 +9202,9 @@ def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipt
         if (len(components)<2 or len({o[0] for o in components})!=len(components)
                 or key!='COMBO|'+sha(components) or any(o not in samples for o in components)):
             issues[key]=['COMBINATION_COMPONENT_PROOF_MISSING'];continue
+        fingerprints=[sha(_v55_r4_occurrence_rows(samples[o])) for o in components]
+        if len(fingerprints)!=len(set(fingerprints)):
+            issues[key]=['IDENTICAL_REVIEWED_COMPONENT_SAMPLES'];continue
         joint=_v55_r4_intersection([samples[o] for o in components]);m=components[0][2]
         if any(o[2]!=m for o in components):issues[key]=['COMBINATION_MARKET_MISMATCH'];continue
         _,holds=_v55_r4_proof_validity(p,joint,m,receipts,combo=True)
@@ -9227,6 +9234,86 @@ def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipt
     if uri and not audit['current_json_written']:
         accepted={k:v for k,v in accepted.items() if k in proofs and proofs[k]==v}
     return accepted,audit
+
+
+# R8: actual reusable component evidence, not a self-approved production proof.
+V55_R8_R7_SHA='d36306ec1ecfe7558ff3735a87f8710fffcc07ed2ad8ab064e2162834aa03280'
+
+
+def _v55_r8_component_evidence(bundle, histories, verified, receipt):
+    """Recompute exact saved prior-selection subsets and multiplicity within
+    the entire retained spread/total family (including failed systems).
+    Holm controls multiplicity among these retained hypotheses only; it cannot
+    repair unknown upstream search/selection or missing point-in-time features.
+    """
+    from scipy.stats import binomtest
+    records={}; groups=defaultdict(list); tests=[]
+    for o,h in sorted(histories.items()):
+        key='|'.join(o); r=bundle['records'][key]
+        fp=sha(_v55_r4_occurrence_rows(h)); groups[(o[2],fp)].append(key)
+        if r.get('historical_occurrence_sha256')!=fp:raise ValueError('R8_HISTORY_HASH_DRIFT')
+        f=r.get('saved_prior_selection_evidence') or {}; subset={}; issues=[]
+        for year,rows in (f.get('folds_by_test_season') or {}).items():
+            for y,g,side,line,outcome,train in rows:
+                k=(int(y),s(g)); v=(side,line,outcome)
+                if not (2013<=int(train)<int(y)==int(year)<=2025) or k in subset or h.get(k)!=v:
+                    raise ValueError('R8_INVALID_PRIOR_SELECTION_SUBSET:'+key)
+                subset[k]=v
+        fhash=sha(_v55_r4_occurrence_rows(subset))
+        if fhash!=f.get('sample_sha256') or len(subset)!=f.get('matched_occurrences'):
+            raise ValueError('R8_PRIOR_SELECTION_HASH_DRIFT:'+key)
+        _,screen=_v55_r4_history_screen(h); _,fscreen=_v55_r4_history_screen(subset)
+        if o not in verified:issues.append('REFERENCE_INTEGRITY_NOT_VERIFIED')
+        w,l=screen['wins'],screen['losses']; fw,fl=fscreen['wins'],fscreen['losses']
+        # Include every retained ATS/totals hypothesis, not just the winners.
+        if o[2] in ('spreads','totals'):
+            pv=float(binomtest(w,w+l,.5,alternative='greater').pvalue) if w+l else 1.0
+            tests.append((pv,key))
+        else:pv=None
+        records[key]={'family':o[0],'system_id':o[1],'market':o[2],
+            'historical_occurrence_sha256':fp,'r7_record_sha256':r['record_sha256'],
+            'reference_statistical_screen':screen,'reference_grade_verified':o in verified,
+            'prior_selection_occurrences':_v55_r4_occurrence_rows(subset),
+            'prior_selection_sha256':fhash,'prior_selection_screen':fscreen,
+            'prior_selection_binomial_p':float(binomtest(fw,fw+fl,.5,alternative='greater').pvalue) if fw+fl and o[2] in ('spreads','totals') else None,
+            'retained_universe_raw_p':pv,'retained_universe_holm_p':None,
+            'frozen_rule_identity':r.get('frozen_rule_identity'),
+            'qualification_holds':issues+['UPSTREAM_SEARCH_MULTIPLICITY_NOT_CERTIFIED','PREGAME_FEATURE_VINTAGE_NOT_CERTIFIED','REVIEWED_PRODUCTION_PROOF_REQUIRED'],
+            'operator_approved':False,'bet_authority':0}
+        if o[2]=='h2h':records[key]['qualification_holds'].append('HISTORICAL_MONEYLINE_ODDS_REQUIRED')
+    running=0.; n=len(tests)
+    for rank,(pv,key) in enumerate(sorted(tests)):
+        running=max(running,min(1.,pv*(n-rank)))
+        records[key]['retained_universe_holm_p']=running
+    duplicates={}
+    for (m,fp),keys in groups.items():
+        if len(keys)>1:duplicates[m+'|'+fp]=sorted(keys)
+        for key in keys:
+            records[key]['historical_dependency_group']='EXACT_HISTORY:'+m+':'+fp
+            records[key]['identical_history_systems']=sorted(keys)
+            records[key]['record_sha256']=sha(records[key])
+    return {'schema':'NCAAF_V55_R8_COMPONENT_QUALIFICATION_EVIDENCE_V1',
+        'r7_receipt':receipt,'history_sha256':bundle['history_sha256'],'miner_library_sha256':bundle['miner_library_sha256'],
+        'uses_2026_outcomes':False,'operator_approved':False,'bet_authority':0,
+        'retained_universe_hypotheses':n,'multiplicity_scope':'RETAINED_HYPOTHESES_ONLY_NOT_ORIGINAL_DISCOVERY_UNIVERSE',
+        'binomial_assumption':'INDEPENDENT_BERNOULLI_REFERENCE_OUTCOMES_NOT_ATTESTED',
+        'records':records,'duplicate_history_groups':duplicates,
+        'production_proof_created':False}
+
+
+def _v55_r8_persist_component_evidence(bundle,histories,verified,receipt,gcs,bucket):
+    import gzip
+    evidence=_v55_r8_component_evidence(bundle,histories,verified,receipt)
+    payload=gzip.compress(json.dumps(evidence,sort_keys=True,separators=(',',':'),allow_nan=False).encode(),mtime=0)
+    d=hashlib.sha256(payload).hexdigest()
+    saved=_v55_r7_write_immutable(gcs,bucket,V55_R7_ROOT+'r8/'+d+'.json.gz',payload,'application/gzip')
+    records=evidence['records']
+    return {'status':'R8_COMPONENT_EVIDENCE_PERSISTED','receipt':saved,'record_count':len(records),
+        'retained_universe_hypotheses':evidence['retained_universe_hypotheses'],
+        'duplicate_history_groups':evidence['duplicate_history_groups'],
+        'prior_selection_screen_passes':sum(r['prior_selection_screen']['pass'] for r in records.values() if r['market']!='h2h'),
+        'retained_universe_holm_below_005':sum(r['retained_universe_holm_p'] is not None and r['retained_universe_holm_p']<=.05 for r in records.values()),
+        'production_proof_created':False,'bet_authority':0}
 
 
 def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, quotes, results, miner_rules, *, at, truncated=False, recovered_links=None, r7_verified=None):
@@ -9290,6 +9377,8 @@ def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, qu
                         'historical_proof_ready':not holds,'reviewed_sample_games':len(subset),
                         'r6_identity_linked':bool(identity_only), 'r6_identity_only_not_approval':bool(identity_only and not proof),
                         'r7_reference_grade_verified':None if r7_verified is None else origin in r7_verified})
+    full_history_fingerprints={o:sha(_v55_r4_occurrence_rows(h)) for o,h in histories.items()}
+    reviewed_history_fingerprints={o:sha(_v55_r4_occurrence_rows(v[1])) for o,v in valid.items() if v[1]}
     decisions=[];cache={};hold_counts=Counter();reference_cache={};reference_counts=Counter()
     for key,items in sorted(combos.items(),key=lambda x:str(x[0])):
         q=qmap[key]
@@ -9308,6 +9397,12 @@ def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, qu
                     groups=_v55_r4_dependency_groups(origin,proof,e,miner_rules)
                     if len(components)>1 and (not groups or groups&deps):holds.add('DEPENDENT_OR_UNATTESTED_COMBINATION_SOURCES')
                     deps.update(groups)
+            full_fingerprints=[full_history_fingerprints[o] for o in components if o in full_history_fingerprints]
+            if len(full_fingerprints)!=len(set(full_fingerprints)):
+                holds.add('IDENTICAL_HISTORICAL_COMPONENT_SAMPLES')
+            reviewed_fingerprints=[reviewed_history_fingerprints[o] for o in components if o in reviewed_history_fingerprints]
+            if len(reviewed_fingerprints)!=len(set(reviewed_fingerprints)):
+                holds.add('IDENTICAL_REVIEWED_COMPONENT_SAMPLES')
             proof=component_proofs[0] if len(components)==1 and component_proofs else {}
             sample=samples[0] if len(samples)==1 else {}
             if len(components)>1 and not holds:
@@ -9469,7 +9564,10 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
         r4_candidates,qualification=_v55_r4_build_candidates(histories,proofs,receipts,signals,proposals,verified_quotes,results,
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R7'
+        qualification['backend_revision']='R8'
+        if os.getenv('NCAAF_V55_R8_COMPONENT_QUALIFICATION','0')=='1':
+            if r7_bundle is None or r7_verified is None:raise ValueError('R8_PINNED_R7_REQUIRED')
+            qualification['r8_component_evidence']=_v55_r8_persist_component_evidence(r7_bundle,histories,r7_verified,r7_audit['receipt'],gcs,bucket)
         qualification['r7_reference_qualification']=r7_audit
         qualification['r7_reviewed_proof_release']=r7_review
         if r7_verified is not None:qualification['proof_records']=len(proofs)
