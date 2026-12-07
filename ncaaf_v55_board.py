@@ -23,6 +23,7 @@ SOURCE_STATUS = "COMPLETE_V55_INDEPENDENT_WEEKLY_SHADOW"
 # authority. This is intentionally not represented as independently calibrated.
 V55_POLICY_ID = "V55-UNIFIED-SEVEN-BRAIN-VALIDATED-BETTING-EDGE-20261106-R1"
 V55_POLICY_STATUS = "OOS_VALIDATED_BETTING_EDGE_AUTHORITY"
+V55_BOARD_READER_REVISION = "R10"
 V55_R4_READER_POLICY = "V55-UNIFIED-SEVEN-BRAIN-FULL-HISTORY-REPRICING-R4"
 V55_R4_READER_STATUS = "VERIFIED_FULL_HISTORY_CURRENT_PRICE_AUTHORITY"
 V55_R4_READER_BASIS = "AUDITED_HISTORICAL_CONDITIONAL_WIN_RATE_REPRICED_AT_LIVE_ODDS"
@@ -99,22 +100,9 @@ def _ensure_table(client):
     client.create_table(bigquery.Table(TABLE, schema=fields), exists_ok=True)
 
 
-def publish_dataframe(weekly, audit, *, bq_client=None, publication_type="WEEKLY"):
-    """Publish a whole V5.5 forecast only after its source assertions pass.
-
-    A DATA row contains the exact V5.5 DataFrame. A COMPLETE record is inserted
-    only after DATA succeeded. Readers require both, row count and SHA-256 parity.
-    This is a display journal, not a substitute for immutable bet/settlement logs.
-    """
-    import pandas as pd
-    from google.cloud import bigquery
+def _verify_authorized_rows(weekly,audit):
+    """Verify exact authorized market rows independently of cloud I/O."""
     _verify_audit(audit)
-    if not isinstance(weekly, pd.DataFrame):
-        raise RuntimeError("V55_FORECAST_NOT_DATAFRAME")
-    if len(weekly) > 10000:
-        raise RuntimeError("V55_BOARD_UNEXPECTED_ROW_VOLUME")
-    # The publication itself is the authority journal. Check agreement between
-    # row-level actionable decisions and the audit before atomic publication.
     if "V55_Bet_Authority" in weekly.columns:
         bet_rows = weekly.loc[weekly["V55_Bet_Authority"].eq(1)]
         if len(bet_rows) != int(audit.get("v55_authorized_bet_rows", 0) or 0):
@@ -134,10 +122,33 @@ def publish_dataframe(weekly, audit, *, bq_client=None, publication_type="WEEKLY
                     or not str(bet.get("Quote_State") or "").startswith("FRESH_")
                     or _price(bet.get("V55_Policy_EV")) is None
                     or _price(bet.get("V55_Policy_EV")) < V55_POLICY_MIN_EV
-                    or _price(bet.get("Current_Spread")) is None
+                    or (str(bet.get("V55_Selected_Market") or "spreads") != "h2h" and _price(bet.get("Current_Spread")) is None)
                     or not _valid_american(bet.get("Odds_American"))
                     or not str(bet.get("Selected_Team") or "").strip()):
                 raise RuntimeError("V55_AUTHORIZED_BET_ROW_INVALID")
+            if audit.get('v55_authority_policy_id')==V55_R4_READER_POLICY:
+                m=str(bet.get('V55_Selected_Market') or '')
+                side=str(bet.get('V55_Research_Selected_Side') or '')
+                line=_price(bet.get('Current_Spread'))
+                if (m not in ('spreads','h2h','totals') or side not in (('OVER','UNDER') if m=='totals' else ('HOME','AWAY'))
+                        or (m=='h2h' and line is not None) or (m!='h2h' and line is None)):
+                    raise RuntimeError('V55_R10_MARKET_SIDE_LINE_INVALID')
+                if bet.get('V55_Edge_Validation_Basis')=='R4_AUDITED_HISTORICAL_EXPECTED_CURRENT_RETURN':
+                    cert=str(bet.get('V55_Historical_Qualification_ID') or '')
+                    if len(cert)!=64 or cert!=str(bet.get('V55_Validated_Edge_Certificate_ID') or ''):
+                        raise RuntimeError('V55_R10_HISTORICAL_CERTIFICATE_MISMATCH')
+                    try:cs=json.loads(bet.get('V55_Unified_Candidates_JSON') or '[]')
+                    except (ValueError,TypeError):raise RuntimeError('V55_R10_INVALID_CANDIDATE_PAYLOAD')
+                    matching=[c for c in cs if isinstance(c,dict) and c.get('bet_authority')==1
+                              and c.get('game_id')==str(bet.get('Game_ID') or bet.get('game_id'))
+                              and c.get('market')==m and c.get('side')==side and c.get('certificate_id')==cert
+                              and c.get('historical_qualification_id')==cert and len(str(c.get('historical_sample_sha256') or ''))==64
+                              and str(c.get('price_book') or '').lower()==str(bet.get('Backend_Quote_Book') or '').lower()
+                              and _price(c.get('price_odds'))==_price(bet.get('Odds_American'))
+                              and _price(c.get('price_spread'))==line and c.get('quote_utc')==bet.get('Backend_Quote_Timestamp')
+                              and c.get('oldest_pair_quote_observed_at_utc')==bet.get('V55_Authority_Quote_Age_Basis_UTC')
+                              and _price(c.get('validated_roi'))==_price(bet.get('V55_Policy_EV'))]
+                    if len(matching)!=1:raise RuntimeError('V55_R10_EXACT_CANDIDATE_NOT_FOUND')
             confirmed=int(_price(bet.get('Confirm_Count')) or 0)
             opposed=int(_price(bet.get('Oppose_Count')) or 0)
             if (confirmed < (2 if bet.get('V55_Bet_Decision')=='STRONG BET' else 1)
@@ -147,6 +158,24 @@ def publish_dataframe(weekly, audit, *, bq_client=None, publication_type="WEEKLY
                 raise RuntimeError('V55_BET_WITHOUT_AUDITABLE_INDEPENDENT_CONFIRMATION')
     elif int(audit.get("v55_bet_authority") or 0):
         raise RuntimeError("V55_MISSING_AUTHORIZED_ROW_SCHEMA")
+    return True
+
+
+def publish_dataframe(weekly, audit, *, bq_client=None, publication_type="WEEKLY"):
+    """Publish a whole V5.5 forecast only after its source assertions pass.
+
+    A DATA row contains the exact V5.5 DataFrame. A COMPLETE record is inserted
+    only after DATA succeeded. Readers require both, row count and SHA-256 parity.
+    This is a display journal, not a substitute for immutable bet/settlement logs.
+    """
+    import pandas as pd
+    from google.cloud import bigquery
+    _verify_audit(audit)
+    if not isinstance(weekly, pd.DataFrame):
+        raise RuntimeError("V55_FORECAST_NOT_DATAFRAME")
+    if len(weekly) > 10000:
+        raise RuntimeError("V55_BOARD_UNEXPECTED_ROW_VOLUME")
+    _verify_authorized_rows(weekly,audit)
     publication_type = str(publication_type).upper()
     if publication_type not in ("WEEKLY", "MARKET_REFRESH"):
         raise ValueError("V55_INVALID_PUBLICATION_TYPE")
@@ -246,6 +275,7 @@ def read_published_latest(*, bq_client=None, max_market_age_minutes=180):
     if not isinstance(vals,list) or len(vals)!=int(commit.row_count):
         raise RuntimeError("V55_BQ_ROW_COUNT_MISMATCH")
     frame=pd.DataFrame(vals)
+    _verify_authorized_rows(frame,audit)
     published=pd.to_datetime(commit.published_at,utc=True,errors="coerce")
     if pd.isna(published):
         raise RuntimeError("V55_BQ_PUBLISHED_AT_INVALID")
@@ -304,7 +334,7 @@ def read_published_latest(*, bq_client=None, max_market_age_minutes=180):
         current=pd.Timestamp(_utcnow())
         expired=frame["V55_Bet_Authority"].eq(1) & (
             quoted.isna() | kicks.isna() | (quoted>current) |
-            (current-oldest>V55_EXECUTION_QUOTE_MAX_AGE) |
+            (oldest>quoted) | (current-oldest>V55_EXECUTION_QUOTE_MAX_AGE) |
             (kicks<=current))
         if expired.any():
             frame.loc[expired,"V55_Bet_Authority"]=0

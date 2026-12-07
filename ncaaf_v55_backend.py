@@ -652,6 +652,7 @@ def evaluate(board,signals,registry,*,now=None,extra_quotes=None,max_bets=3,allo
             r['Backend_Quote_Book']=chosen['price_book'];r['Backend_Quote_Timestamp']=chosen['quote_utc']
             r['V55_Authority_Quote_Age_Basis_UTC']=chosen['oldest_pair_quote_observed_at_utc']
             r['Current_Spread']=chosen['price_spread'];r['Odds_American']=chosen['price_odds']
+            r['Quote_State']='FRESH_VERIFIED_SELECTED_SIDE_BACKEND_'+chosen['market'].upper()
             r['V55_Bet_Key']=sha((gid,chosen['market'],chosen['side']))[:28]
             r['V55_Qualified_Evidence_Detail_JSON']=json.dumps(chosen['qualified_family_keys'])
             r['V55_Independent_Support_Keys']='|'.join(chosen['qualified_family_keys'])
@@ -715,6 +716,8 @@ def publish_snapshot(rows,audit,*,client=None,table='sharplogger.sharp_data.ncaa
     Existing reader's _verify_audit accepts this format for research-only rows;
     the authorized policy ID must match the installed reader before any BET.
     """
+    from ncaaf_v55_board import _verify_authorized_rows
+    _verify_authorized_rows(pd.DataFrame(rows),audit)
     body=json.dumps(rows,separators=(',',':'),allow_nan=False,default=str)
     digest=hashlib.sha256(body.encode()).hexdigest();snapshot=uuid.uuid4().hex
     created=datetime.now(timezone.utc).isoformat()
@@ -3229,6 +3232,57 @@ def _v55_miner_travel_inputs(bq_client, fixtures, features, seasons, at, provide
                    **dict(counts)}
 
 
+def _v55_r10_travel_from_cfbd(fixtures, features, seasons, at, index):
+    """Verified CFBD geography fallback, not a school-stadium guess."""
+    venues=_v55_cfbd_full_rows(index,'/venues',{})
+    def coordinate(x):
+        if not isinstance(x,dict):return None
+        lat,lon=num(x.get('latitude')),num(x.get('longitude'))
+        if lat is None or lon is None or abs(lat)>90 or abs(lon)>180 or (lat==lon==0):return None
+        return (lat,lon,s(x.get('timezone')))
+    def distinct(rows,key,mapper):
+        groups=defaultdict(set)
+        for r in rows:
+            k=key(r);v=mapper(r)
+            if k and v is not None:groups[k].add(v)
+        return {k:next(iter(v)) for k,v in groups.items() if len(v)==1}
+    vmap=distinct(venues,lambda r:_v55_live_id(r.get('id')),coordinate)
+    result={}; holds=Counter()
+    for y in seasons:
+        games=_v55_cfbd_full_rows(index,'/games',{'year':y,'seasonType':'both','classification':'fbs'})
+        teams=_v55_cfbd_full_rows(index,'/teams/fbs',{'year':y})
+        campuses=distinct(teams,lambda r:_v55_cfbd_school_key(r.get('school') or r.get('team')),lambda r:coordinate(r.get('location')))
+        gmap=distinct(games,lambda r:_v55_live_id(r.get('id')),lambda r:(
+            _v55_cfbd_school_key(r.get('homeTeam')),_v55_cfbd_school_key(r.get('awayTeam')),clock(r.get('startDate')),
+            _v55_live_id(r.get('venueId')),r.get('neutralSite') if isinstance(r.get('neutralSite'),bool) else None))
+        for gid,fixture in fixtures.items():
+            if num(fixture.get('Season'))!=y:continue
+            _,home,away,kick,_,_=_v55_board_fixture_identity(fixture)
+            f=features.get(gid,{}) or {}; cid=_v55_live_id(f.get('cfbd_game_id') or fixture.get('CFBD_Game_ID'))
+            game=gmap.get(cid)
+            original=clock(f.get('cfbd_game_date_utc'))
+            if (not game or not kick or kick<=at or game[2] not in {kick,original}
+                    or (game[:2]!=(home,away) and not (game[4] is True and game[:2]==(away,home)))):
+                holds['CFBD_GAME_IDENTITY_NOT_VERIFIED']+=1;continue
+            v=vmap.get(game[3]);h=campuses.get(home);a=campuses.get(away)
+            if not all((v,h,a)):
+                holds['CFBD_VENUE_OR_CAMPUS_UNAVAILABLE']+=1;continue
+            def distance(origin):
+                x,b,z,d=map(math.radians,(*origin[:2],*v[:2]));u=math.sin((z-x)/2)**2+math.cos(x)*math.cos(z)*math.sin((d-b)/2)**2
+                return 3958.7613*2*math.asin(min(1.,math.sqrt(max(0.,u))))
+            def zone(origin):
+                try:
+                    delta=(kick.astimezone(ZoneInfo(v[2])).utcoffset()-kick.astimezone(ZoneInfo(origin[2])).utcoffset()).total_seconds()/3600
+                    return abs(delta),int(delta>0),int(delta<0)
+                except Exception:return None,None,None
+            ht,he,hw=zone(h);atc,ae,aw=zone(a)
+            rec=dict(Team_Travel_Miles=distance(h),Opp_Travel_Miles=distance(a),Team_Time_Zones_Crossed=ht,Opp_Time_Zones_Crossed=atc,
+                Team_Travel_Eastward=he,Opp_Travel_Eastward=ae,Team_Travel_Westward=hw,Opp_Travel_Westward=aw,Travel_Destination_Resolved=1,
+                Neutral_Site=int(game[4]) if game[4] is not None else None)
+            result[gid]={k:v for k,v in rec.items() if v is not None}
+    return result,{'status':'READ' if result else 'HOLD_CFBD_GEOGRAPHY','games':len(result),'holds':dict(holds),'source':'VERIFIED_CFBD_GAMES_VENUES_FBS_CAMPUSES'}
+
+
 def _v55_miner_returning_inputs(bq_client,seasons,at):
     """Recover same-season preseason returning production by exact school."""
     from google.cloud import bigquery
@@ -3384,6 +3438,8 @@ def _v55_raw_build_portal_features(df: pd.DataFrame, year: int, prior_player_ppa
             if frame is None or len(frame) == 0:
                 return 0.0
             z = _v55_raw__num(frame[col]).dropna()
+            if resolved_values is not None and len(z)!=len(frame):
+                return np.nan
             return float(z.sum()) if len(z) else np.nan
         rec = {'Season': year, 'Team_Key': tk, 'CFBD_Portal_In_Count': int(len(inc)), 'CFBD_Portal_Out_Count': int(len(out)), 'CFBD_Portal_Net_Count': int(len(inc) - len(out)), 'CFBD_Portal_In_Avg_Rating': avg(inc['rating_num']), 'CFBD_Portal_Out_Avg_Rating': avg(out['rating_num']), 'CFBD_Portal_In_Max_Rating': mx(inc['rating_num']), 'CFBD_Portal_Out_Max_Rating': mx(out['rating_num']), 'CFBD_Portal_In_4StarPlus': int((inc['stars_num'] >= 4).sum()), 'CFBD_Portal_Out_4StarPlus': int((out['stars_num'] >= 4).sum()), 'CFBD_Portal_In_QB_Count': int(inc['position_u'].eq('QB').sum()), 'CFBD_Portal_Out_QB_Count': int(out['position_u'].eq('QB').sum()), 'CFBD_Portal_In_QB_Best_Rating': mx(inc.loc[inc['position_u'].eq('QB'), 'rating_num']), 'CFBD_Portal_Out_QB_Best_Rating': mx(out.loc[out['position_u'].eq('QB'), 'rating_num']), 'CFBD_Portal_In_Prior_TotalPPA': flow_sum(inc, 'Prior_Total_PPA'), 'CFBD_Portal_Out_Prior_TotalPPA': flow_sum(out, 'Prior_Total_PPA'), 'CFBD_Portal_In_Prior_Usage': flow_sum(inc, 'Prior_Usage'), 'CFBD_Portal_Out_Prior_Usage': flow_sum(out, 'Prior_Usage'), 'CFBD_Portal_In_QB_Prior_TotalPPA': flow_sum(inc.loc[inc['position_u'].eq('QB')], 'Prior_Total_PPA'), 'CFBD_Portal_Out_QB_Prior_TotalPPA': flow_sum(out.loc[out['position_u'].eq('QB')], 'Prior_Total_PPA'), 'CFBD_Portal_Prior_Value_Matched_In': int(inc['Prior_Total_PPA'].notna().sum()), 'CFBD_Portal_Prior_Value_Matched_Out': int(out['Prior_Total_PPA'].notna().sum())}
         rec['CFBD_Portal_Net_Rating'] = rec['CFBD_Portal_In_Avg_Rating'] - rec['CFBD_Portal_Out_Avg_Rating'] if np.isfinite(rec['CFBD_Portal_In_Avg_Rating']) and np.isfinite(rec['CFBD_Portal_Out_Avg_Rating']) else np.nan
@@ -3394,6 +3450,10 @@ def _v55_raw_build_portal_features(df: pd.DataFrame, year: int, prior_player_ppa
     if not outdf.empty:
         outdf['CFBD_Portal_Net_PriorPPA_Pct'] = _v55_raw__num(outdf['CFBD_Portal_Net_Prior_TotalPPA']).rank(pct=True, method='average')
         outdf['CFBD_Portal_Net_PriorUsage_Pct'] = _v55_raw__num(outdf['CFBD_Portal_Net_Prior_Usage']).rank(pct=True, method='average')
+        if resolved_values is not None:
+            for raw,rank in (('CFBD_Portal_Net_Prior_TotalPPA','CFBD_Portal_Net_PriorPPA_Pct'),
+                             ('CFBD_Portal_Net_Prior_Usage','CFBD_Portal_Net_PriorUsage_Pct')):
+                if outdf[raw].isna().any():outdf[rank]=np.nan
     return outdf
 
 def _v55_raw_build_prior_rating_features(sp: pd.DataFrame, srs: pd.DataFrame, fpi: pd.DataFrame, core: pd.DataFrame, target_year: int) -> pd.DataFrame:
@@ -3527,6 +3587,7 @@ def _v55_cfbd_collect_complete_sources(season, token, *, reader=None, now=None):
         responses.append(entry)
         return entry.get('rows',[])
     games=pull('/games',{'year':season,'seasonType':'both','classification':'fbs'})
+    pull('/venues',{})
     for path,params in _v55_cfbd_recovery_requests(season,games,at):pull(path,params)
     # Target the known missing schools, plus FBS schools entirely absent from
     # either national production response. No player value is inferred from absence.
@@ -3538,7 +3599,10 @@ def _v55_cfbd_collect_complete_sources(season, token, *, reader=None, now=None):
     represented=[{_v55_cfbd_school_key(r.get('team')) for r in rows(ep,national)}
                  for ep in ('/ppa/players/season','/player/usage')]
     schools={_v55_cfbd_school_key(r.get('school') or r.get('team')):s(r.get('school') or r.get('team')) for r in fbs}
-    targets={'georgia','indiana'} | {t for t in schools if t and any(t not in v for v in represented)}
+    slate_teams={_v55_cfbd_school_key(g.get(side)) for g in games
+                 if (k:=clock(g.get('startDate'))) and at<k<=at+timedelta(days=14)
+                 for side in ('homeTeam','awayTeam')}-{''}
+    targets=slate_teams | {t for t in schools if t and any(t not in v for v in represented)}
     # Also check schools where all outgoing player names are unmatched or
     # one name has competing production values in the national source.
     portal_rows=rows('/player/portal',{'year':season})
@@ -3555,7 +3619,7 @@ def _v55_cfbd_collect_complete_sources(season, token, *, reader=None, now=None):
         for r in pd.json_normalize(rows(ep,national),sep='.').to_dict('records'):
             t=_v55_cfbd_school_key(r.get('team')); n=_v55_raw__person_key(r.get('name')); v=num(r.get(field))
             if t and n and v is not None:observed[t][n].add(v)
-        targets.update(t for t,names in outgoing.items() if not names.intersection(observed[t]) or any(len(observed[t][n])>1 for n in names))
+        targets.update(t for t,names in outgoing.items() if (t in slate_teams and any(len(observed[t][n])!=1 for n in names)) or not names.intersection(observed[t]) or any(len(observed[t][n])>1 for n in names))
     pull('/roster',{'year':prior,'classification':'fbs'})
     for t in sorted(targets & schools.keys()):
         school=schools[t]
@@ -3564,7 +3628,7 @@ def _v55_cfbd_collect_complete_sources(season, token, *, reader=None, now=None):
         pull('/roster',{'year':prior,'team':school})
     # Evidence-only requests. Unfiltered production is NOT a substitute for
     # the frozen garbage-time-filtered fields. Positive play stats are not snaps.
-    for t in sorted({'georgia','indiana'} & schools.keys()):
+    for t in sorted(slate_teams & schools.keys()):
         school=schools[t]
         for ep in ('/ppa/players/season','/player/usage'):
             pull(ep,{'year':prior,'excludeGarbageTime':'false','team':school})
@@ -3577,7 +3641,7 @@ def _v55_cfbd_collect_complete_sources(season, token, *, reader=None, now=None):
             pd.json_normalize(rows('/ppa/players/season',national),sep='.'),
             pd.json_normalize(rows('/player/usage',national),sep='.'),current_index,prior,min(starts))
         wanted={(r['origin'],r['athlete_id']) for r in identity['target_and_conflict_player_details']
-            if r['origin'] in ('georgia','indiana') and r['athlete_id'] and str(r['athlete_id']).isdigit()
+            if r['origin'] in slate_teams and r['athlete_id'] and str(r['athlete_id']).isdigit()
             and any(v=='NO_RECORDED_PRODUCTION_UNVERIFIED' for v in r['states'].values())}
         for t,aid in sorted(wanted):
             if t in schools:pull('/plays/stats',{'year':prior,'team':schools[t],'athleteId':int(aid),'seasonType':'both'})
@@ -3875,7 +3939,7 @@ def _v55_portal_identity_values(portal, ppa, usage, index, year, cutoff):
             elif len(unique)>1 or (not i and len(known)>1) or (i and not matches and bool(known-{i})):state='SOURCE_CONFLICT'
             else:state='NO_RECORDED_PRODUCTION_UNVERIFIED'
             states[metric]=state;counts[state]+=1
-        if t in ('georgia','indiana') or 'SOURCE_CONFLICT' in states.values():
+        if any(v in ('SOURCE_CONFLICT','NO_RECORDED_PRODUCTION_UNVERIFIED') for v in states.values()):
             detail.append({'origin':t,'destination':clean(r.get('destination')),'player':n,'athlete_id':i or None,'explicit_portal_athlete_id':explicit or None,'states':states,'values':values[ix]})
     for d in detail:
         d['participation_evidence']=_v55_portal_participation_evidence(index,year,d)
@@ -3996,7 +4060,9 @@ def _v55_raw_cfbd_recovery(bq, fixtures, features, seasons, at, static, complete
                     'original_population_sha256':sha(original_records),'corrected_population_sha256':sha(corrected_records),
                     'population_team_count':len(corrected_records),'differences':differences,
                     'corrected_population':corrected_records,'historical_vintage_certified':False}
-                report['portal_duplicate_key_policy']='ORIGINAL_RECIPE_FOR_FROZEN_SCREEN__IDENTITY_CORRECTED_SEPARATE_RESEARCH'
+                report['portal_duplicate_key_policy']='EXACT_IDENTITY_CORRECTED_SHADOW__INCOMPLETE_SUMS_AND_RANKS_HELD'
+                report['portal_corrected_identity_candidate']['status']='APPLIED_TO_SHADOW_SCREEN_ONLY'
+                rebuilt=corrected
             # Require agreement with populated original fields before using a
             # reconstructed season percentile from a potentially partial archive.
             matches=0; conflicts=0; candidates={}; full_candidates={}; details={}
@@ -4351,7 +4417,7 @@ def _v55_miner_current_pt_rows(storage_client,bucket,board_rows,at,team_key,pars
 
     matches={}
     sources={}
-    for file in ('current_live.csv','current.csv','raw/ncaapredictions.csv'):
+    for file in ('current_live.csv','current.csv','raw/ncaapredictions.csv','raw/r10_dated_ncaapredictions.csv'):
         name=prefix+file
         diag=sources[file]={'status':'NOT_READ'}
         if file.startswith('raw/') and not callable(parse_csv):
@@ -5272,6 +5338,11 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                     bq_client,relevant,features,seasons,at,atom_globals)
             except Exception as exc:
                 audit['travel_inputs']={'status':'HOLD_TRAVEL_REFERENCE','error':type(exc).__name__+':'+str(exc)[:240]}
+            fallback,geo_audit=_v55_r10_travel_from_cfbd(relevant,features,seasons,at,complete_sources)
+            for gid,values in fallback.items():
+                if travel_fields.get(gid,{}).get('Travel_Destination_Resolved')!=1:
+                    travel_fields[gid]=values
+            audit['r10_cfbd_travel_fallback']=geo_audit
             try:
                 static_prior_fields,audit['static_prior_recovery']=_v55_miner_static_prior_inputs(bq_client,relevant,seasons,at)
                 try:
@@ -7812,6 +7883,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
                 specs[name]=spec
             shadow=score_snapshot(specs,md,ml_feature_rows,qrows,signals,storage_client=gcs,
                                   capture_model_origins=not bool(feature_uri))
+            signals.extend(shadow.pop('_r10_captured_model_events',[]))
             per_game=defaultdict(list)
             for record in shadow.get('records',[]):
                 per_game[record['game_id']].append(record)
@@ -7850,6 +7922,9 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     audit['r4_production_decision_path']={'status':'R4_UNIFIED_FINAL_DECISION_EXECUTED' if r4_active else 'R4_HISTORICAL_SOURCE_NOT_READY',
         'history_status':r4_history.get('status'),'legacy_roi_required_for_r4':False,
         'qualification':{k:v for k,v in (r4_history.get('r4_qualification') or {}).items() if k!='systems'},
+        'r10_production_controls':{'cutover_mode':mode,'authority_switch':os.getenv('NCAAF_V55_BET_AUTHORITY_MODE','OFF'),
+            'board_reader_switch':os.getenv('NCAAF_V55_R5_BOARD_READER_DEPLOYED','OFF'),
+            'market_aware_ui_switch':os.getenv('NCAAF_V55_MARKET_AWARE_UI_READY','OFF')},
         'reader_policy_ready':_v55_r4_reader_ready(),'authorized':audit.get('v55_authorized_bet_rows',0)}
     log('[NCAAF-V55-R4-FINAL-DECISION] '+json.dumps(audit['r4_production_decision_path'],sort_keys=True,default=str))
     # Do not let the separate combined-model publisher bypass the single R4
@@ -9112,7 +9187,8 @@ def _v55_r7_build_or_read(doc,histories,library,digest,library_digest,gcs,bucket
     import gzip
     uri=s(os.getenv('NCAAF_V55_R7_QUALIFICATION_URI'));expected=s(os.getenv('NCAAF_V55_R7_QUALIFICATION_SHA256'))
     build=os.getenv('NCAAF_V55_R7_BUILD_QUALIFICATION','0')=='1'
-    if os.getenv('NCAAF_V55_R8_COMPONENT_QUALIFICATION','0')=='1' or os.getenv('NCAAF_V55_R9_MARKET_RECOVERY','0')=='1':
+    if (os.getenv('NCAAF_V55_R8_COMPONENT_QUALIFICATION','0')=='1' or os.getenv('NCAAF_V55_R9_MARKET_RECOVERY','0')=='1'
+            or os.getenv('NCAAF_V55_R10_REUSE_R9_MARKET','0')=='1'):
         if build:raise ValueError('R8_REQUIRES_PINNED_R7_NOT_REBUILD')
         if not uri and not expected:
             expected=V55_R8_R7_SHA;uri='gs://'+bucket+'/'+V55_R7_ROOT+'r7/'+expected+'.json.gz'
@@ -9519,6 +9595,39 @@ def _v55_r9_recover_market_evidence(gcs,bq,bucket,bundle,histories,verified,libr
         'source_counts':counts,'production_proof_created':False,'bet_authority':0}
 
 
+V55_R10_R9_MARKET_SHA='fb298864587568af04ef65b2b57628fa7e70a824cca8312ade04c487a1f60434'
+
+
+def _v55_r10_load_r9_market_references(gcs,bucket,bundle,histories,verified):
+    """Consume the immutable actual R9 market references; do not rerun archive SQL."""
+    import gzip
+    checksum=s(os.getenv('NCAAF_V55_R10_R9_MARKET_SHA256')) or V55_R10_R9_MARKET_SHA
+    if len(checksum)!=64 or any(c not in '0123456789abcdef' for c in checksum):raise ValueError('R10_INVALID_R9_PIN')
+    path=V55_R7_ROOT+'r9_market_recovery/'+checksum+'.json.gz'
+    raw=gcs.bucket(bucket).blob(path).download_as_bytes()
+    if hashlib.sha256(raw).hexdigest()!=checksum:raise ValueError('R10_R9_MARKET_HASH_MISMATCH')
+    d=json.loads(gzip.decompress(raw))
+    if (d.get('schema')!='NCAAF_V55_R9_CFBD_MARKET_REFERENCE_RECOVERY'
+        or d.get('history_sha256')!=bundle['history_sha256']
+        or d.get('miner_library_sha256')!=bundle['miner_library_sha256']
+        or d.get('uses_2026_outcomes') is not False or d.get('operator_approved') is not False
+        or d.get('bet_authority')!=0 or d.get('source')!=V55_R9_MARKET_TABLE
+        or (d.get('r8_receipt') or {}).get('sha256')!=V55_R9_R8_SHA):
+        raise ValueError('R10_R9_MARKET_SCOPE_MISMATCH')
+    prices=defaultdict(dict)
+    for y,g,book,h,a in d['price_pairs']:
+        y=int(y);g=s(g);book=s(book).lower();h=num(h);a=num(a)
+        if not 2013<=y<=2025 or not g or not book or profit(h) is None or profit(a) is None or book in prices[y,g]:
+            raise ValueError('R10_INVALID_R9_PROVIDER_PRICE_PAIR')
+        prices[y,g][book]=(h,a)
+    ml={o:h for o,h in verified.items() if o[2]=='h2h'}
+    return prices,{'status':'R10_REUSED_PINNED_R9_MARKET_REFERENCES','receipt':{'uri':'gs://'+bucket+'/'+path,'sha256':checksum},
+        'games_with_paired_ml_reference':len(prices),'provider_pairs':sum(map(len,prices.values())),
+        'ml_systems_with_reference_prices':sum(any(k in prices for k in h) for h in ml.values()),
+        'ml_occurrences_with_reference_prices':sum(sum(k in prices for k in h) for h in ml.values()),
+        'source_counts':d.get('source_counts',{}),'production_proof_created':False,'bet_authority':0}
+
+
 def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, quotes, results, miner_rules, *, at, truncated=False, recovered_links=None, r7_verified=None, r9_prices=None):
     """Build actual decision candidates directly from reviewed history and live
     signals. No prior ROI candidate or legacy ROI certificate is a prerequisite.
@@ -9661,7 +9770,8 @@ def _v55_r4_reader_ready():
     """Do not publish new authority under the old OOS-only reader contract."""
     if os.getenv('NCAAF_V55_R5_BOARD_READER_DEPLOYED','OFF').upper()!='ON':return False
     try:
-        from ncaaf_v55_board import _verify_audit
+        from ncaaf_v55_board import _verify_audit, _verify_authorized_rows, V55_BOARD_READER_REVISION
+        if V55_BOARD_READER_REVISION!='R10':return False
         test={'status':'COMPLETE_V55_INDEPENDENT_WEEKLY_SHADOW','production_v1_probabilities_used':False,
               'v55_bet_authority':1,'v55_authorized_bet_rows':1,'v55_authority_policy_id':V55_R4_POLICY,
               'v55_authority_policy_status':V55_R4_POLICY_STATUS,'v55_authority_probability_basis':V55_R4_PROBABILITY_BASIS}
@@ -9766,7 +9876,13 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             proofs,r7_review=_v55_r7_compile_reviewed_proofs(proofs,histories,r7_verified,gcs,bucket,receipts,
                 digest=digest,library_digest=current_digest)
         r9_prices=None;r9_audit={'status':'R9_NOT_CONFIGURED','bet_authority':0}
-        if os.getenv('NCAAF_V55_R9_MARKET_RECOVERY','0')=='1':
+        if os.getenv('NCAAF_V55_R10_REUSE_R9_MARKET','0')=='1':
+            try:
+                if r7_bundle is None or r7_verified is None:raise ValueError('R10_PINNED_R7_REQUIRED')
+                r9_prices,r9_audit=_v55_r10_load_r9_market_references(gcs,bucket,r7_bundle,histories,r7_verified)
+            except Exception as exc:
+                r9_audit={'status':'HOLD_PINNED_R9_MARKET_REFERENCES','error':type(exc).__name__+':'+str(exc)[:300],'bet_authority':0}
+        elif os.getenv('NCAAF_V55_R9_MARKET_RECOVERY','0')=='1':
             try:
                 if r7_bundle is None or r7_verified is None:raise ValueError('R9_PINNED_R7_REQUIRED')
                 from google.cloud import bigquery
@@ -9777,13 +9893,16 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
         r4_candidates,qualification=_v55_r4_build_candidates(histories,proofs,receipts,signals,proposals,verified_quotes,results,
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R9'
+        qualification['backend_revision']='R10'
         qualification['r9_market_recovery']=r9_audit
         if os.getenv('NCAAF_V55_R8_COMPONENT_QUALIFICATION','0')=='1':
             if r7_bundle is None or r7_verified is None:raise ValueError('R8_PINNED_R7_REQUIRED')
             qualification['r8_component_evidence']=_v55_r8_persist_component_evidence(r7_bundle,histories,r7_verified,r7_audit['receipt'],gcs,bucket)
         qualification['r7_reference_qualification']=r7_audit
         qualification['r7_reviewed_proof_release']=r7_review
+        qualification['r10_production_qualification']={'status':'REVIEWED_PROOFS_AVAILABLE' if proofs else 'HOLD_NO_SUPPORTED_REVIEWED_PROOFS',
+            'proof_count':len(proofs),'reader_policy_ready':_v55_r4_reader_ready(),
+            'reference_records_are_not_production_certificates':True}
         if r7_verified is not None:qualification['proof_records']=len(proofs)
         qualification['r5_recovered_history_links']=recovery
         if os.getenv('NCAAF_V55_R5_PERSIST_RECOVERY','0')=='1':
@@ -10181,6 +10300,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
             'holds':dict(holds),'records':records,'bet_authority':0,
             'saved_historical_direction_research':saved_history,
             'r4_prospective_model_capture':model_capture_audit,
+            '_r10_captured_model_events':captured,
             'model_directional_shadow_candidates':model_origins,
             'model_directional_shadow_counts':dict(Counter(c['source_family'] for c in model_origins)),
             'model_directional_shadow_policy':'POSITIVE_MODEL_EV_RESEARCH_ONLY_NOT_ORIGINAL_RULE_CAPTURE'}
