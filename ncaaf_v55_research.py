@@ -3616,6 +3616,9 @@ def publish_v55_ml_artifacts(report,models,*,publish_uri,storage_client=None):
                          'features':model_spec['features'],
                          'forward_eligible':bool(model_spec.get('forward_eligible',False)),
                          'research_reference_only':name.endswith('_reference')}
+            if model_spec.get('recipe_sha256'):
+                if _v55_r11_recipe_digest(model_spec['recipe'])!=model_spec['recipe_sha256']:raise ValueError('R11_RECIPE_DIGEST_MISMATCH')
+                names[name]['recipe_sha256']=model_spec['recipe_sha256']
     manifest=dict(report,artifacts=names,
                   trained_utc=datetime.now(timezone.utc).isoformat(),
                   registry_policy='ML_SHADOW_ONLY_NO_BET_AUTHORITY')
@@ -3754,10 +3757,12 @@ def run_v55_ml_training(*,client=None,storage_client=None,project='sharplogger',
         _buf=io.StringIO();_csv=csv.DictWriter(_buf,fieldnames=_fields,extrasaction='ignore');_csv.writeheader()
         for _row in game_audit_rows:_csv.writerow({k:('' if _row.get(k) is None else _row.get(k)) for k in _fields})
         _blob_key='research/ncaaf/v55/ml/combined_edge_game_audit_latest.csv.gz'
+        _payload=gzip.compress(_buf.getvalue().encode('utf-8'),mtime=0)
+        if os.getenv('NCAAF_V55_R11_ISOLATED_RECIPE_REFRESH','0')=='1':
+            _blob_key='research/ncaaf/v55/ml/r11_evidence/'+hashlib.sha256(_payload).hexdigest()+'.csv.gz'
+            game_audit_uri='gs://'+bucket+'/'+_blob_key
         _blob=_client.bucket(bucket).blob(_blob_key)
-        _upload=_v55_verified_audit_upload(
-            _blob,gzip.compress(_buf.getvalue().encode('utf-8')),
-            content_type='application/gzip')
+        _upload=_v55_verified_audit_upload(_blob,_payload,content_type='application/gzip')
         full_report['game_level_audit']={'status':'PUBLISHED','uri':game_audit_uri,
           'transport_verification':_upload,
           'rows':len(game_audit_rows),'schema':'V55_COMBINED_EDGE_GAME_AUDIT_V1',
@@ -3779,12 +3784,16 @@ def run_v55_ml_training(*,client=None,storage_client=None,project='sharplogger',
         _client=storage_client or _storage.Client()
         _brain_fields=['season','canonical_game_id','home_team','away_team',
             'final_home_margin','core_margin_oof','stat_margin_oof','full_combined_margin_oof','stacked_margin_oof',
+            'core_total_oof','stat_total_oof','full_combined_total_oof',
             'core_prior_numeric_fields','stat_prior_numeric_fields',
             'market_rich_historical_present','market_rich_numeric_fields',
             'retrospective_expert_capture_certified','market_rich_forward_feed_used_for_training',
             'expert_source_no_fire_certified',
             'PATHI_context_home_count','PATHI_context_away_count',
             'BIGAL_context_home_count','BIGAL_context_away_count']
+        for _brain in ('CORE','STAT','COMBINED'):
+            for _target in ('margin','total'):
+                _brain_fields.extend([f'FULL_{_brain}_{_target}_recipe_sha256',f'FULL_{_brain}_{_target}_train_end_season'])
         for _family in _V55_FH_FAMILIES:
             _brain_fields.extend([f'{_family}_{_key}' for _key in (
                 'home_fires','away_fires','net','log_fire_imbalance',
@@ -3805,13 +3814,16 @@ def run_v55_ml_training(*,client=None,storage_client=None,project='sharplogger',
                     if _flag in ('1','true','yes'):_row['home_team']=_name
                     elif _flag in ('0','false','no'):_row['away_team']=_name
             _writer.writerow({k:('' if _row.get(k) is None else _row.get(k)) for k in _brain_fields})
-        _blob=_client.bucket(bucket).blob('research/ncaaf/v55/ml/seven_brain_game_input_audit_latest.csv.gz')
-        _upload=_v55_verified_audit_upload(
-            _blob,gzip.compress(_buf.getvalue().encode('utf-8')),
-            content_type='application/gzip')
+        _payload=gzip.compress(_buf.getvalue().encode('utf-8'),mtime=0)
+        _key='research/ncaaf/v55/ml/r11_evidence/'+hashlib.sha256(_payload).hexdigest()+'.csv.gz'
+        _blob=_client.bucket(bucket).blob(_key)
+        _upload=_v55_verified_audit_upload(_blob,_payload,content_type='application/gzip')
+        brain_uri='gs://'+bucket+'/'+_key
+        if os.getenv('NCAAF_V55_R11_ISOLATED_RECIPE_REFRESH','0')!='1':
+            _v55_verified_audit_upload(_client.bucket(bucket).blob('research/ncaaf/v55/ml/seven_brain_game_input_audit_latest.csv.gz'),_payload,content_type='application/gzip')
         full_report['seven_brain_game_audit']={'status':'PUBLISHED','uri':brain_uri,
           'transport_verification':_upload,
-            'rows':len(brain_audit_rows),'schema':'V55_SEVEN_BRAIN_GAME_INPUT_AUDIT_V2',
+            'rows':len(brain_audit_rows),'schema':'V55_SEVEN_BRAIN_GAME_INPUT_AUDIT_R11',
             'core_stat_oof_stacked_into_full_stacked_margin':True,
             'legacy_full_combined_is_direct_overlapping_prior_features':True,
             'no_source_fire_certification':True,'bet_authority':0}
@@ -3919,8 +3931,8 @@ def run_v55_ml_training(*,client=None,storage_client=None,project='sharplogger',
     report['forward_market_feed_uri']=market_feed_uri or ('gs://'+bucket+'/research/ncaaf/v55/market_rich/pregame_events_latest.jsonl.gz')
     report['market_rich_trained']=any(k.startswith('MARKET_RICH_') for k in models)
     try:
-        published=publish_v55_ml_artifacts(report,models,publish_uri=(manifest_uri or
-             'gs://'+bucket+'/research/ncaaf/v55/ml/current_manifest.json'),
+        _manifest_default='gs://'+bucket+'/research/ncaaf/v55/ml/'+('r11_recipe_manifest.json' if os.getenv('NCAAF_V55_R11_ISOLATED_RECIPE_REFRESH','0')=='1' else 'current_manifest.json')
+        published=publish_v55_ml_artifacts(report,models,publish_uri=(manifest_uri or _manifest_default),
              storage_client=storage_client)
         return dict(report,publication=published)
     except Exception as exc:
@@ -4351,7 +4363,10 @@ def v55_build_seven_brain_game_audit(rows,allpred):
         for model_name,field in (('FULL_COMBINED_margin','full_combined_margin_oof'),
                                  ('FULL_STACKED_margin','stacked_margin_oof'),
                                  ('FULL_CORE_margin','core_margin_oof'),
-                                 ('FULL_STAT_margin','stat_margin_oof')):
+                                 ('FULL_STAT_margin','stat_margin_oof'),
+                                 ('FULL_CORE_total','core_total_oof'),
+                                 ('FULL_STAT_total','stat_total_oof'),
+                                 ('FULL_COMBINED_total','full_combined_total_oof')):
             arr=allpred.get(model_name)
             if arr is not None and idx<len(arr) and math.isfinite(_v55_fh_finite(arr[idx])):
                 rec[field]=float(arr[idx])
@@ -5076,6 +5091,23 @@ def v55_fit_independent_score_stack(rows, base_core, base_stat, *, min_train=240
     return preds,report,fitted
 
 
+def _v55_r11_recipe_digest(value):
+    return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False,default=str).encode()).hexdigest()
+
+
+def _v55_r11_score_recipe(name, cols, target, estimator, min_train, min_test):
+    import ast, inspect, sklearn
+    sources={fn.__name__:_v55_r11_recipe_digest(ast.dump(ast.parse(inspect.getsource(fn)),include_attributes=False))
+             for fn in (_v55_fh_prepare_rows,_v55_fh_finite,fit_full_history,ml_cfbd_prior_training_rows)}
+    return {'schema':'V55_SCORE_RECIPE_R11','model_name':name,'target':target,
+            'features':list(cols),'estimator':type(estimator).__name__,
+            'estimator_params':estimator.get_params(deep=False),'sklearn_version':sklearn.__version__,
+            'implementation_sha256':sources,'fold_policy':'TRAIN_STRICTLY_EARLIER_SEASONS',
+            'min_train':int(min_train),'min_test':int(min_test),'season_min':2013,'season_max':2025,
+            'input_source':'CFBD_CANONICAL_PREGAME_PRIORS','missing_value_policy':'HGB_NATIVE_NAN',
+            'direction_policy':'POINT_DIRECTION_AT_MARKET_REFERENCE'}
+
+
 def fit_full_history(historical_rows,events,team_map,*,market_rows=None,context_by_game=None,
                      archived_reference_rows=None,min_train=240,min_test=30,
                      audit_rows=None,brain_audit_rows=None):
@@ -5102,6 +5134,7 @@ def fit_full_history(historical_rows,events,team_map,*,market_rows=None,context_
             'historical_brain_capture_certified':False,'historical_feature_vintage_certified':False,
             'bet_authority':0,'live_scoring_authority':0}
     fitted={}
+    if any(not 2013<=int(r['season'])<=2025 for r in rows):raise ValueError('R11_SCORE_TRAINING_NONHISTORICAL_SEASON')
     if len(rows)<min_train+min_test:return report,fitted
     prior=sorted({k for r in rows for k in r['features'] if k.startswith('CFBD_DIFF_')})
     stat=[k for k in prior if ('_Season_' in k or '_Recent3_' in k or '_Recent5_' in k) and ('_Off_' in k or '_Def_' in k)]
@@ -5131,6 +5164,11 @@ def fit_full_history(historical_rows,events,team_map,*,market_rows=None,context_
             if not cols:continue
             X=np.asarray([[_v55_fh_finite(r['features'].get(k)) for k in cols] for r in rows],float)
             pred=np.full(len(rows),np.nan);cal=[];folds=[];earlier_errors=[]
+            name=f'FULL_{brain}_{target}'
+            recipe_model=HistGradientBoostingRegressor(max_iter=90,learning_rate=.05,max_leaf_nodes=9,
+                     min_samples_leaf=55,l2_regularization=8.0,random_state=20261109)
+            recipe=_v55_r11_score_recipe(name,cols,_V55_FH_TARGETS[target],recipe_model,min_train,min_test)
+            recipe_sha=_v55_r11_recipe_digest(recipe)
             for season in sorted(set(years)):
                 train=np.where(years<season)[0];test=np.where(years==season)[0]
                 if len(train)<min_train or len(test)<min_test:continue
@@ -5143,7 +5181,12 @@ def fit_full_history(historical_rows,events,team_map,*,market_rows=None,context_
                     z=(y[test]-p)/sigma
                     cal.append({'season':int(season),'test_games':len(test),'earlier_oof_residuals':len(earlier_errors),
                                 'sigma_before_season':round(sigma,6),'empirical_68pct_interval_coverage':round(float(np.mean(abs(z)<=1)),5)})
-                folds.append({'season':int(season),'train_games':len(train),'test_games':len(test)})
+                folds.append({'season':int(season),'train_games':len(train),'test_games':len(test),
+                    'train_end_season':int(max(years[train])),
+                    'train_ids_sha256':_v55_r11_recipe_digest([[int(years[i]),str(rows[i]['game_id'])] for i in train]),
+                    'test_ids_sha256':_v55_r11_recipe_digest([[int(years[i]),str(rows[i]['game_id'])] for i in test]),
+                    'test_forecasts_sha256':_v55_r11_recipe_digest([[int(years[i]),str(rows[i]['game_id']),float(pred[i])] for i in test]),
+                    'train_matrix_sha256':hashlib.sha256(X[train].astype('<f8').tobytes()+y[train].astype('<f8').tobytes()).hexdigest()})
                 earlier_errors.extend((y[test]-p).tolist())
             valid=np.isfinite(pred);name=f'FULL_{brain}_{target}'
             info={'target':_V55_FH_TARGETS[target],'feature_count':len(cols),'training_games':len(rows),
@@ -5154,6 +5197,7 @@ def fit_full_history(historical_rows,events,team_map,*,market_rows=None,context_
                   'forward_residual_sigma':round(float(np.std(earlier_errors,ddof=1)),6) if len(earlier_errors)>1 else None,
                   'calibration_method':'EARLIER_SEASON_OOF_RESIDUAL_SIGMA_NORMAL_APPROX_SHADOW',
                   'original_feature_vintage_certified':False,'bet_authority':0}
+            info['recipe']=recipe;info['recipe_sha256']=recipe_sha
             report['models'][name]=info;allpred[name]=pred
             if valid.any() and len(earlier_errors)>1:
                 final=HistGradientBoostingRegressor(max_iter=90,learning_rate=.05,max_leaf_nodes=9,
@@ -5163,7 +5207,7 @@ def fit_full_history(historical_rows,events,team_map,*,market_rows=None,context_
                     'prediction_target':_V55_FH_TARGETS[target], 'residual_sigma':info['forward_residual_sigma'],
                     'forward_eligible':False,'bet_authority':0,'feature_vintage_certified':False,
                     'family_evidence_capture_certified':False,
-                    'seven_brain_combined_features':brain=='COMBINED'}
+                    'seven_brain_combined_features':brain=='COMBINED','recipe':recipe,'recipe_sha256':recipe_sha}
         names=[f'FULL_{b}_{target}' for b in definitions]
         if all(n in allpred for n in names):
             mask=np.logical_and.reduce([np.isfinite(allpred[n]) for n in names]);paired=int(mask.sum())
@@ -5205,7 +5249,16 @@ def fit_full_history(historical_rows,events,team_map,*,market_rows=None,context_
     # Publish an exact per-game trace of every brain and four OOF scores.
     # This does not modify the learner's feature matrix or historical decisions.
     if brain_audit_rows is not None:
-        brain_audit_rows.extend(v55_build_seven_brain_game_audit(rows,allpred))
+        trace_rows=v55_build_seven_brain_game_audit(rows,allpred)
+        for rec in trace_rows:
+            for brain in ('CORE','STAT','COMBINED'):
+                for target in ('margin','total'):
+                    name=f'FULL_{brain}_{target}';meta=report['models'].get(name,{})
+                    fold=next((f for f in meta.get('folds',[]) if f['season']==rec['season']),None)
+                    if rec.get(f'{brain.lower() if brain!="COMBINED" else "full_combined"}_{target}_oof') is not None and fold:
+                        rec[name+'_recipe_sha256']=meta['recipe_sha256']
+                        rec[name+'_train_end_season']=fold['train_end_season']
+        brain_audit_rows.extend(trace_rows)
     coverage['seven_brain_oof_margin_coverage']={name:int(np.isfinite(allpred.get(name,np.array([]))).sum())
         for name in ('FULL_CORE_margin','FULL_STAT_margin','FULL_COMBINED_margin','FULL_STACKED_margin')}
     # Keep objective score forecasting and ATS-specific research separate.
