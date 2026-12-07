@@ -9112,7 +9112,7 @@ def _v55_r7_build_or_read(doc,histories,library,digest,library_digest,gcs,bucket
     import gzip
     uri=s(os.getenv('NCAAF_V55_R7_QUALIFICATION_URI'));expected=s(os.getenv('NCAAF_V55_R7_QUALIFICATION_SHA256'))
     build=os.getenv('NCAAF_V55_R7_BUILD_QUALIFICATION','0')=='1'
-    if os.getenv('NCAAF_V55_R8_COMPONENT_QUALIFICATION','0')=='1':
+    if os.getenv('NCAAF_V55_R8_COMPONENT_QUALIFICATION','0')=='1' or os.getenv('NCAAF_V55_R9_MARKET_RECOVERY','0')=='1':
         if build:raise ValueError('R8_REQUIRES_PINNED_R7_NOT_REBUILD')
         if not uri and not expected:
             expected=V55_R8_R7_SHA;uri='gs://'+bucket+'/'+V55_R7_ROOT+'r7/'+expected+'.json.gz'
@@ -9316,7 +9316,210 @@ def _v55_r8_persist_component_evidence(bundle,histories,verified,receipt,gcs,buc
         'production_proof_created':False,'bet_authority':0}
 
 
-def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, quotes, results, miner_rules, *, at, truncated=False, recovered_links=None, r7_verified=None):
+# R9: recover actual market reference inputs, not new discovery or synthetic approval.
+V55_R9_R8_SHA='227758dca79625c499d8be5f7fe9c7fc153406f4cf92470991e13c2a00b2274d'
+V55_R9_MARKET_ATOMS=frozenset(('FAV_7_10','FAV_10_14','DOG_3_7','DOG_10_14',
+    'TOTAL_58_PLUS','TOTAL_55_PLUS','TOTAL_60_99','IMPLIED_OPP_SCORE_LE_10',
+    'IMPLIED_OPP_SCORE_LE_14','SPREAD_TOTAL_RATIO_25P_PLUS','SPREAD_TOTAL_RATIO_35P_PLUS',
+    'BIG_FAVORITE_LOW_IMPLIED_OPP'))
+V55_R9_MARKET_TABLE='sharplogger.sharp_data.ncaaf_archive_market_provider_quotes_v1'
+
+
+def _v55_r9_read_r8(gcs,bucket,bundle,histories,verified):
+    import gzip
+    uri='gs://'+bucket+'/'+V55_R7_ROOT+'r8/'+V55_R9_R8_SHA+'.json.gz'
+    raw=gcs.bucket(bucket).blob(uri.split('/',3)[3]).download_as_bytes()
+    if hashlib.sha256(raw).hexdigest()!=V55_R9_R8_SHA:raise ValueError('R9_R8_PIN_MISMATCH')
+    doc=json.loads(gzip.decompress(raw))
+    if (doc.get('schema')!='NCAAF_V55_R8_COMPONENT_QUALIFICATION_EVIDENCE_V1'
+        or doc.get('history_sha256')!=bundle['history_sha256']
+        or doc.get('miner_library_sha256')!=bundle['miner_library_sha256']
+        or doc.get('uses_2026_outcomes') is not False or doc.get('bet_authority')!=0
+        or doc.get('operator_approved') is not False
+        or (doc.get('r7_receipt') or {}).get('sha256')!=V55_R8_R7_SHA):
+        raise ValueError('R9_R8_SCOPE_MISMATCH')
+    if set(doc['records'])!={'|'.join(o) for o in histories}:raise ValueError('R9_R8_SYSTEM_SET_MISMATCH')
+    priority={}
+    for o,h in histories.items():
+        key='|'.join(o); r=doc['records'][key]; prior=bundle['records'][key]
+        if (r.get('record_sha256')!=sha({k:v for k,v in r.items() if k!='record_sha256'})
+            or r.get('r7_record_sha256')!=prior['record_sha256']
+            or r.get('historical_occurrence_sha256')!=sha(_v55_r4_occurrence_rows(h))
+            or r.get('frozen_rule_identity')!=prior.get('frozen_rule_identity')):
+            raise ValueError('R9_R8_RECORD_DRIFT:'+key)
+        subset={}
+        for y,g,side,line,outcome in r['prior_selection_occurrences']:
+            k=(int(y),s(g)); v=(side,line,outcome)
+            if not 2013<=k[0]<=2025 or k in subset or h.get(k)!=v:raise ValueError('R9_R8_BAD_SUBSET:'+key)
+            subset[k]=v
+        if r.get('prior_selection_sha256')!=sha(_v55_r4_occurrence_rows(subset)):raise ValueError('R9_R8_SUBSET_HASH_DRIFT:'+key)
+        if o in verified and o[2]!='h2h' and r['reference_statistical_screen']['pass'] and r['prior_selection_screen']['pass']:
+            priority[o]=subset
+    return doc,priority,{'uri':uri,'sha256':V55_R9_R8_SHA}
+
+
+def _v55_r9_provider_market_rows(rows,fixtures,team_map):
+    """CFBD /lines: paired reference prices, exact ordered names, no timestamp invention.
+    Reject conflicting versions for the same provider/game. All observations are
+    reference-only; original executable price and actual capture time remain unknown.
+    """
+    import statistics
+    seen=defaultdict(lambda:defaultdict(set)); counts=Counter()
+    for raw in rows:
+        r=dict(raw.items()); counts['rows_read']+=1
+        y=num(r.get('season')); gid=_v55_live_id(r.get('game_id'))
+        if y is None or y!=int(y) or not 2013<=y<=2025:continue
+        k=(int(y),gid); f=fixtures.get(k)
+        if not f or s(r.get('source_endpoint'))!='/lines':continue
+        ss=team_map.get(k,{})
+        for side,field in (('home','home_team'),('away','away_team')):
+            name=f[side]; source=ss.get(name,{})
+            if _v55_cfbd_school_key(r.get(field)) not in {_v55_cfbd_school_key(name),_v55_cfbd_school_key(source.get('source_team_label'))}- {''}:break
+        else:
+            book=s(r.get('provider')).strip().lower()
+            if not book:continue
+            d=seen[k,book]; counts['identity_matched_rows']+=1
+            for fld,lo,hi in (('spread_open',-100,100),('total_open',1,150)):
+                v=num(r.get(fld))
+                if v is not None and lo<=v<=hi:d[fld].add(v)
+            h,a=num(r.get('home_ml_quoted')),num(r.get('away_ml_quoted'))
+            if profit(h) is not None:d['home_ml'].add(h)
+            if profit(a) is not None:d['away_ml'].add(a)
+            # Both sides must occur in the same source row; never assemble a pair
+            # from separate incomplete historical rows.
+            if profit(h) is not None and profit(a) is not None:d['paired_ml'].add((h,a))
+            continue
+        counts['ordered_identity_mismatch']+=1
+    opens=defaultdict(lambda:defaultdict(dict)); prices=defaultdict(dict)
+    for (k,book),d in seen.items():
+        for fld in ('spread_open','total_open'):
+            v=d.get(fld,set())
+            if len(v)==1:opens[k][fld][book]=next(iter(v))
+            elif len(v)>1:counts['conflicting_'+fld]+=1
+        if len(d.get('paired_ml',()))==len(d.get('home_ml',()))==len(d.get('away_ml',()))==1:
+            prices[k][book]=next(iter(d['paired_ml']))
+        elif d.get('paired_ml'):counts['conflicting_ml_provider_pair']+=1
+    refs={}
+    for k,fields in opens.items():
+        refs[k]={}
+        for fld,books in fields.items():
+            vals=[v for b,v in books.items() if 'consensus' in b] or list(books.values())
+            if vals and max(vals)-min(vals)<=7:refs[k][fld]=float(statistics.median(vals))
+            else:counts['dispersed_'+fld]+=1
+    return dict(prices),refs,dict(counts)
+
+
+def _v55_r9_market_replay(priority,histories,library,fixtures,opening_refs,evaluator):
+    """Run the actual hash-verified frozen evaluator on opener-only inputs.
+    Check all canonical games with required inputs, not just winning occurrences.
+    Never replace an opener with its closing/quoted line. No discovery/refit.
+    """
+    import pandas as pd
+    rules={(r['rule_id'],r['market']):r for r in library}
+    groups={o:rules[o[1],o[2]] for o in priority if o[0]=='SYSTEM_MINER'
+            and (o[1],o[2]) in rules and set(rules[o[1],o[2]]['atoms'])<=V55_R9_MARKET_ATOMS}
+    out={}
+    for m in sorted({o[2] for o in groups}):
+        keys=sorted(fixtures); rows=[]
+        for k in keys:
+            f=fixtures[k]; op=opening_refs.get(k,{})
+            rows.append({'Season':k[0],'Game_Start':f['date'],'Is_Home':1,
+                         'Team_Norm':f['home'],'Opponent_Norm':f['away'],
+                         'Opening_Spread':f['open_spread'] if f['open_spread'] is not None else op.get('spread_open'),
+                         'Opening_Total':op.get('total_open')})
+        frame=pd.DataFrame(rows)
+        if frame.empty:continue
+        atoms={a['name']:a['mask'] for a in evaluator(frame,for_live=True,market=m,enforce_support_floor=False)}
+        for o,r in groups.items():
+            if o[2]!=m:continue
+            names=r['atoms']; available=set(); fires=set(); exact=[]; mismatches=[]; missing=[]
+            need_sp=any(not x.startswith('TOTAL_') for x in names)
+            need_tot=any(not x.startswith(('DOG_','FAV_')) for x in names)
+            side=('OVER' if r['direction']=='PLAY_ON' else 'UNDER') if m=='totals' else ('HOME' if r['direction']=='PLAY_ON' else 'AWAY')
+            for i,k in enumerate(keys):
+                v=rows[i]
+                if (need_sp and num(v['Opening_Spread']) is None) or (need_tot and num(v['Opening_Total']) is None) or any(x not in atoms for x in names):continue
+                available.add(k)
+                if all(bool(atoms[x][i]) for x in names):fires.add(k)
+            for k,v in priority[o].items():
+                if k not in available:missing.append(list(k))
+                elif k not in fires or v[0]!=side:mismatches.append(list(k))
+                else:exact.append([k[0],k[1],*v])
+            out['|'.join(o)]={'atoms':names,'direction':r['direction'],'priority_occurrences':len(priority[o]),
+                'reproduced_prior_occurrences':exact,'missing_input_games':missing,'predicate_mismatch_games':mismatches,
+                'available_canonical_games':len(available),'fired_canonical_games':len(fires),
+                'fires_absent_from_full_saved_history':len(fires-set(histories[o])),
+                'all_prior_predicates_reproduced':len(exact)==len(priority[o]) and bool(exact),
+                'feature_source':'CANONICAL_PAIRED_SPREAD_AND_CFBD_PROVIDER_OPEN_FIELDS',
+                'historical_capture_timestamp_certified':False,'selection_bias_certified':False,'bet_authority':0}
+    return out
+
+
+def _v55_r9_ml_reference_diagnostic(history,q,prices):
+    """Comparable archived American price bands; one game, one provider.
+    Prefer exact current provider; otherwise use a fixed lexicographic provider
+    policy chosen before looking at its price or outcome. Explicitly research-only.
+    """
+    target=profit(q['odds'])
+    if target is None:return {'status':'HOLD_INVALID_LIVE_ODDS','research_only':True,'bet_authority':0}
+    # Fixed 5-percentage-point implied-probability bins, not tuned to results.
+    band=min(19,int((1/(1+target))*20)); selected={}; returns=[]; books=Counter(); source_rows=[]
+    for k,v in sorted(history.items()):
+        if v[0]!=q['side'] or v[1] is not None:continue
+        choices=prices.get(k,{})
+        # Prefer the actual current book. Consensus is not a bookmaker.
+        choices={b:p for b,p in choices.items() if 'consensus' not in b}
+        if not choices:continue
+        book=q['book'] if q['book'] in choices else min(choices)
+        h,a=choices[book]; price=h if v[0]=='HOME' else a; net=profit(price)
+        if net is None or min(19,int((1/(1+net))*20))!=band:continue
+        selected[k]=v;books[book]+=1;source_rows.append([k[0],k[1],v[0],v[2],book,price])
+        returns.append(net if v[2]=='WIN' else -1. if v[2]=='LOSS' else 0.)
+    _,screen=_v55_r4_history_screen(selected,odds=q['odds']);metrics=_v55_r4_current_ev(selected,q['odds'])
+    passed=bool(screen['pass'] and metrics and metrics['repriced_roi']>=V55_R4_MIN_EV and metrics['repriced_lower_roi']>0)
+    return {'status':'PASS_ARCHIVED_MONEYLINE_REFERENCE_SCREEN' if passed else 'HOLD_ARCHIVED_MONEYLINE_REFERENCE_SCREEN',
+            'research_only':True,'bet_authority':0,'sample_games':len(selected),'sample_sha256':sha(_v55_r4_occurrence_rows(selected)),
+            'price_sample_sha256':sha(source_rows),'price_band_implied_probability':[band/20,(band+1)/20],
+            'provider_counts':dict(books),'archived_reference_roi':sum(returns)/len(returns) if returns else None,
+            'screen':screen,'hypothetical_current_price_return':metrics,
+            'historical_price_source':V55_R9_MARKET_TABLE,'historical_executable_price_certified':False,
+            'provider_policy':'EXACT_CURRENT_BOOK_ELSE_LEXICOGRAPHIC_NONCONSENSUS_BEFORE_PRICE_FILTER'}
+
+
+def _v55_r9_recover_market_evidence(gcs,bq,bucket,bundle,histories,verified,library,evaluator,receipts):
+    import gzip
+    import ncaaf_v55_research as research
+    r8,priority,r8_receipt=_v55_r9_read_r8(gcs,bucket,bundle,histories,verified)
+    canonical=tuple(_v55_r7_read_source(gcs,receipts,n) for n in V55_R7_CANONICAL)
+    _,games,_,team_map,_=research._checked_canonical(*canonical)
+    fixtures=_v55_r7_canonical_fixtures(games,team_map)
+    fields={f.name for f in bq.get_table(V55_R9_MARKET_TABLE).schema}
+    required={'season','game_id','home_team','away_team','provider','source_endpoint','spread_open','total_open','home_ml_quoted','away_ml_quoted'}
+    if not required<=fields:raise ValueError('R9_CFBD_PROVIDER_SCHEMA_MISSING:'+str(sorted(required-fields)))
+    sql='SELECT '+','.join(sorted(required))+f' FROM `{V55_R9_MARKET_TABLE}` WHERE SAFE_CAST(season AS INT64) BETWEEN 2013 AND 2025 AND source_endpoint=\'/lines\''
+    prices,openers,counts=_v55_r9_provider_market_rows(bq.query(sql).result(page_size=10000),fixtures,team_map)
+    replay=_v55_r9_market_replay(priority,histories,library,fixtures,openers,evaluator)
+    # Exact normalized references become reusable data rather than merely a count.
+    payload={'schema':'NCAAF_V55_R9_CFBD_MARKET_REFERENCE_RECOVERY','r8_receipt':r8_receipt,
+        'history_sha256':bundle['history_sha256'],'miner_library_sha256':bundle['miner_library_sha256'],
+        'source':V55_R9_MARKET_TABLE,'query_sha256':sha(sql),'source_counts':counts,
+        'price_pairs':[[y,g,b,h,a] for (y,g),p in sorted(prices.items()) for b,(h,a) in sorted(p.items())],
+        'opening_references':[[y,g,v] for (y,g),v in sorted(openers.items())],
+        'priority_market_replay':replay,'uses_2026_outcomes':False,'bet_authority':0,'operator_approved':False}
+    raw=gzip.compress(json.dumps(payload,sort_keys=True,separators=(',',':'),allow_nan=False).encode(),mtime=0)
+    checksum=hashlib.sha256(raw).hexdigest()
+    receipt=_v55_r7_write_immutable(gcs,bucket,V55_R7_ROOT+'r9_market_recovery/'+checksum+'.json.gz',raw,'application/gzip')
+    ml_histories={o:h for o,h in verified.items() if o[2]=='h2h'}
+    return prices,{'status':'R9_CFBD_MARKET_REFERENCES_RECOVERED' if prices or openers else 'HOLD_NO_CFBD_MARKET_REFERENCES',
+        'receipt':receipt,'r8_receipt':r8_receipt,'priority_systems':len(priority),'market_predicates_replayed':len(replay),
+        'market_predicate_results':{k:{x:(len(y) if x in ('reproduced_prior_occurrences','missing_input_games','predicate_mismatch_games') else y) for x,y in v.items()} for k,v in replay.items()},
+        'games_with_paired_ml_reference':len(prices),'provider_pairs':sum(map(len,prices.values())),
+        'ml_systems_with_reference_prices':sum(any(k in prices for k in h) for h in ml_histories.values()),
+        'ml_occurrences_with_reference_prices':sum(sum(k in prices for k in h) for h in ml_histories.values()),
+        'source_counts':counts,'production_proof_created':False,'bet_authority':0}
+
+
+def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, quotes, results, miner_rules, *, at, truncated=False, recovered_links=None, r7_verified=None, r9_prices=None):
     """Build actual decision candidates directly from reviewed history and live
     signals. No prior ROI candidate or legacy ROI certificate is a prerequisite.
     Missing evidence generates an explicit candidate HOLD, not disappearance.
@@ -9429,11 +9632,12 @@ def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, qu
                 if screen and not screen['pass']:holds.add(screen['reason'])
                 if metrics is None or metrics['repriced_roi']<V55_R4_MIN_EV:holds.add('CURRENT_EXPECTED_EV_BELOW_THRESHOLD')
                 if metrics is None or metrics['repriced_lower_roi']<=0:holds.add('CURRENT_EXPECTED_EV_LOWER_BOUND_NOT_POSITIVE')
-            rk=(components,q['side'],q['line'],q['odds'])
+            rk=(components,q['side'],q['line'],q['odds'],q['book'] if r9_prices is not None and q['market']=='h2h' else None)
             if rk not in reference_cache:
                 numerical_history=histories if r7_verified is None else r7_verified
                 raw_samples=[numerical_history[o] for o in components if o in numerical_history]
-                reference_cache[rk]=(_v55_r6_reference_diagnostic(_v55_r4_intersection(raw_samples),q)
+                reference_cache[rk]=((_v55_r9_ml_reference_diagnostic(_v55_r4_intersection(raw_samples),q,r9_prices)
+                    if q['market']=='h2h' and r9_prices is not None else _v55_r6_reference_diagnostic(_v55_r4_intersection(raw_samples),q))
                     if len(raw_samples)==len(components) else {'status':'HOLD_MISSING_COMPONENT_HISTORY','research_only':True,'bet_authority':0})
             diagnostic=reference_cache[rk];reference_counts[diagnostic['status']]+=1
             ready=not holds
@@ -9489,7 +9693,7 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
         doc=json.loads(gzip.decompress(raw))
     if doc.get('schema')!=V55_HISTORICAL_LIBRARY_SCHEMA or doc.get('bet_authority')!=0 or doc.get('research_only') is not True:
         raise ValueError('INVALID_HISTORY_SCHEMA')
-    library,_,_,current_digest,_=_v55_published_miner_library(gcs,bucket)
+    library,_,_,current_digest,r9_evaluator=_v55_published_miner_library(gcs,bucket)
     if doc.get('miner_library_sha256') and doc['miner_library_sha256']!=current_digest:raise ValueError('R2_FROZEN_LIBRARY_DRIFT')
     allowed={(r['rule_id'],r['market']) for r in library}
     histories=defaultdict(dict)
@@ -9561,10 +9765,20 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
         if r7_verified is not None:
             proofs,r7_review=_v55_r7_compile_reviewed_proofs(proofs,histories,r7_verified,gcs,bucket,receipts,
                 digest=digest,library_digest=current_digest)
+        r9_prices=None;r9_audit={'status':'R9_NOT_CONFIGURED','bet_authority':0}
+        if os.getenv('NCAAF_V55_R9_MARKET_RECOVERY','0')=='1':
+            try:
+                if r7_bundle is None or r7_verified is None:raise ValueError('R9_PINNED_R7_REQUIRED')
+                from google.cloud import bigquery
+                r9_prices,r9_audit=_v55_r9_recover_market_evidence(gcs,bigquery.Client(project='sharplogger'),bucket,
+                    r7_bundle,histories,r7_verified,library,r9_evaluator,receipts)
+            except Exception as exc:
+                r9_audit={'status':'HOLD_R9_MARKET_RECOVERY','error':type(exc).__name__+':'+str(exc)[:300],'bet_authority':0}
         r4_candidates,qualification=_v55_r4_build_candidates(histories,proofs,receipts,signals,proposals,verified_quotes,results,
-            {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified)
+            {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R8'
+        qualification['backend_revision']='R9'
+        qualification['r9_market_recovery']=r9_audit
         if os.getenv('NCAAF_V55_R8_COMPONENT_QUALIFICATION','0')=='1':
             if r7_bundle is None or r7_verified is None:raise ValueError('R8_PINNED_R7_REQUIRED')
             qualification['r8_component_evidence']=_v55_r8_persist_component_evidence(r7_bundle,histories,r7_verified,r7_audit['receipt'],gcs,bucket)
