@@ -8908,7 +8908,7 @@ def _v55_r11_validate_recipe_export(manifest, rows):
     return indexed,records,issues
 
 
-def _v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery):
+def _v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery,verified_reference_history=None):
     """Attach actual model-recipe evidence to the saved CFBD occurrence sample.
 
     Never overwrite the original pinned ledger; new totals are a separately identified
@@ -8933,7 +8933,7 @@ def _v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery):
     _,games,_,team_map,_=research._checked_canonical(*canonical)
     fixtures=_v55_r7_canonical_fixtures(games,team_map)
     refs=defaultdict(set)
-    for h in histories.values():
+    for h in (verified_reference_history or {}).values():
         for k,(side,line,outcome) in h.items():
             if side in ('OVER','UNDER') and line is not None:refs[k].add(line)
     old={}
@@ -8988,6 +8988,44 @@ def _v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery):
     return {'status':'R11_RECIPE_EXPORT_VERIFIED','manifest_uri':uri,'manifest_sha256':hashlib.sha256(manifest_raw).hexdigest(),
             'oof_receipt':{'uri':audit['uri'],'sha256':rec['sha256']},'models':models,'links':summary,'issues':issues,
             'original_pregame_vintage_certified':False,'bet_authority':0},overlays,links
+
+
+def _v55_r12_overlay_records(overlays, recipe_audit, base_verified):
+    """A reference integrity supplement, not an independent qualification proof."""
+    records={}; verified={}
+    for origin,h in sorted(overlays.items()):
+        key='|'.join(origin); link=(recipe_audit.get('links') or {}).get(key) or {}
+        if (origin in base_verified or origin[0] not in ('CORE','STAT') or origin[2]!='totals'
+                or link.get('status')!='RECIPE_AND_REFERENCE_SAMPLE_LINKED'
+                or link.get('historical_occurrence_sha256')!=sha(_v55_r4_occurrence_rows(h))
+                or link.get('sample_games')!=len(h) or not h):continue
+        records[key]={'historical_occurrences':_v55_r4_occurrence_rows(h),
+                      'historical_occurrence_sha256':link['historical_occurrence_sha256'],
+                      'recipe_sha256':link['recipe_sha256'],'grade_integrity_verified':True,
+                      'operator_approved':False,'bet_authority':0}
+        verified[origin]=h
+    return records,verified
+
+
+def _v55_r12_reconcile_model_captures(signals, recipe_audit):
+    """Only the current verified model artifact may originate its OOF signal.
+    Leave nonmodel families intact, and do not rewrite any captured event."""
+    links=recipe_audit.get('links') or {}; kept=[]; excluded=Counter()
+    for e in signals:
+        if not isinstance(e,dict):continue
+        fam=family(e.get('source_family')); sid=s(e.get('system_id')); m=market(e.get('market'))
+        if fam not in ('CORE','STAT') or sid not in ('OOF_MARGIN_DIRECTION_V1','OOF_TOTAL_DIRECTION_V1'):
+            kept.append(e);continue
+        link=links.get('|'.join((fam,sid,m))) or {}
+        if link.get('status')!='RECIPE_AND_REFERENCE_SAMPLE_LINKED':
+            excluded['UNVERIFIED_CURRENT_RECIPE']+=1;continue
+        if (e.get('producer')!=V55_R4_MODEL_PRODUCER
+                or e.get('model_artifact_sha256')!=link.get('model_artifact_sha256')
+                or e.get('model_recipe_sha256')!=link.get('recipe_sha256')
+                or e.get('frozen_definition_sha256')!=link.get('expected_live_definition_sha256')):
+            excluded['INCOMPATIBLE_OR_STALE_MODEL_CAPTURE']+=1;continue
+        kept.append(e)
+    return kept,dict(excluded)
 
 
 def _v55_r5_recover_history_links(doc, histories, library, digest, signals):
@@ -9063,10 +9101,12 @@ def _v55_r4_read_proofs(doc,gcs,bucket):
         rec=source_receipts.get(name) or {}
         if not isinstance(rec,dict):continue
         uri=s(rec.get('uri'))
+        if name=='qualified_independent_brains_v55_current.json':
+            uri=s(os.getenv('NCAAF_V55_R12_PINNED_REGISTRY_URI')) or uri
         if not uri.startswith('gs://'):continue
         try:
             b,k=uri[5:].split('/',1);raw=gcs.bucket(b).blob(k).download_as_bytes()
-            if hashlib.sha256(raw).hexdigest()==rec.get('sha256'):receipts[name]=rec
+            if hashlib.sha256(raw).hexdigest()==rec.get('sha256'):receipts[name]={**rec,'uri':uri}
             else:issues['receipt:'+name]='HASH_MISMATCH'
         except Exception as exc:issues['receipt:'+name]=type(exc).__name__+':'+str(exc)[:120]
     return proofs,receipts,{'proof_sha256':proof_sha,'proof_records':len(proofs),'verified_source_receipts':len(receipts),'verified_receipt_names':sorted(receipts),'source_issues':issues}
@@ -9366,7 +9406,7 @@ def _v55_r7_build_or_read(doc,histories,library,digest,library_digest,gcs,bucket
     return bundle,verified,summary
 
 
-def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipts,*,digest,library_digest):
+def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipts,*,digest,library_digest,r9_prices=None):
     """Publish actual reviewed proofs, never substitute reference records.
 
     Optional external reviewed bundle is explicitly pinned. Existing approved
@@ -9403,6 +9443,9 @@ def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipt
             if price.get('status')!='PASS' or not price.get('audit_ref'):holds.add('REFERENCE_REPRICING_NOT_REVIEWED')
             if o[2]=='h2h' and (price.get('scope')!='VERIFIED_HISTORICAL_MONEYLINE_PRICE_BAND' or price.get('historical_odds_verified') is not True or not price.get('price_conditioned_occurrences')):
                 holds.add('MONEYLINE_PRICE_CONDITIONED_HISTORY_REQUIRED')
+        if not holds and o[2]=='h2h':
+            ph=_v55_r11_verify_ml_proof_prices(p,r9_prices)
+            if ph:holds.add(ph)
         if holds:issues[key]=sorted(holds);continue
         accepted[key]=p;samples[o]=sample
     for key,p in candidate.items():
@@ -9418,6 +9461,9 @@ def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipt
         joint=_v55_r4_intersection([samples[o] for o in components]);m=components[0][2]
         if any(o[2]!=m for o in components):issues[key]=['COMBINATION_MARKET_MISMATCH'];continue
         _,holds=_v55_r4_proof_validity(p,joint,m,receipts,combo=True)
+        if not holds and m=='h2h':
+            ph=_v55_r11_verify_ml_proof_prices(p,r9_prices)
+            if ph:holds.add(ph)
         if holds:issues[key]=sorted(holds);continue
         accepted[key]=p
     audit={'status':'R7_NO_COMPLETE_REVIEWED_PROOFS' if not accepted else 'R7_REVIEWED_PROOFS_VALIDATED',
@@ -10029,9 +10075,6 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
         recovery=_v55_r5_recover_history_links(doc,histories,library,current_digest,signals)
         r7_bundle,r7_verified,r7_audit=_v55_r7_build_or_read(doc,histories,library,digest,current_digest,gcs,bucket,receipts)
         r7_review={'status':'R7_NOT_CONFIGURED','accepted_proof_records':0,'bet_authority':0}
-        if r7_verified is not None:
-            proofs,r7_review=_v55_r7_compile_reviewed_proofs(proofs,histories,r7_verified,gcs,bucket,receipts,
-                digest=digest,library_digest=current_digest)
         r9_prices=None;r9_audit={'status':'R9_NOT_CONFIGURED','bet_authority':0}
         if os.getenv('NCAAF_V55_R10_REUSE_R9_MARKET','0')=='1':
             try:
@@ -10048,10 +10091,30 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             except Exception as exc:
                 r9_audit={'status':'HOLD_R9_MARKET_RECOVERY','error':type(exc).__name__+':'+str(exc)[:300],'bet_authority':0}
         try:
-            recipe_audit,recipe_overlay,_=_v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery)
+            recipe_audit,recipe_overlay,_=_v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery,r7_verified)
         except Exception as exc:
             recipe_audit={'status':'HOLD_R11_RECIPE_EVIDENCE','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0};recipe_overlay={}
-        # Preserve the pinned R7 population, and expose newly recovered totals only as research.
+        # Extend only the in-memory verified reference map, never mutate R7 bytes.
+        overlay_audit={'status':'NO_VERIFIED_OVERLAY','bet_authority':0}
+        if r7_verified is not None and recipe_overlay:
+            records,verified_overlay=_v55_r12_overlay_records(recipe_overlay,recipe_audit,r7_verified)
+            recipe_overlay=verified_overlay
+            if records:
+                envelope={'schema':'V55_R12_VERIFIED_TOTALS_REFERENCE_OVERLAY','history_sha256':digest,
+                          'r7_receipt':r7_audit['receipt'],'manifest_sha256':recipe_audit['manifest_sha256'],
+                          'oof_receipt':recipe_audit['oof_receipt'],'records':records,
+                          'operator_approved':False,'uses_2026_outcomes':False,'bet_authority':0}
+                raw=json.dumps(envelope,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
+                checksum=hashlib.sha256(raw).hexdigest()
+                try:
+                    receipt=_v55_r7_write_immutable(gcs,bucket,V55_R7_ROOT+'r12_totals/'+checksum+'.json',raw,'application/json')
+                    receipts['R12_TOTALS_REFERENCE_OVERLAY']=receipt
+                    r7_verified={**r7_verified,**verified_overlay}
+                    overlay_audit={'status':'VERIFIED_REFERENCE_OVERLAY_PERSISTED','receipt':receipt,'systems':len(records),'bet_authority':0}
+                except Exception as exc:
+                    recipe_overlay={};overlay_audit={'status':'HOLD_OVERLAY_PERSISTENCE','error':str(exc)[:240],'bet_authority':0}
+        else:recipe_overlay={}
+        signals,excluded_model_captures=_v55_r12_reconcile_model_captures(signals,recipe_audit)
         if recipe_overlay:
             histories.update(recipe_overlay)
             for r in signals:
@@ -10071,6 +10134,9 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
                             'historical_direction_screen':cache[combo],'independence_certified':False,'research_only':True,'bet_authority':0})
                     if truncated:break
                 if truncated:break
+        if r7_verified is not None:
+            proofs,r7_review=_v55_r7_compile_reviewed_proofs(proofs,histories,r7_verified,gcs,bucket,receipts,
+                digest=digest,library_digest=current_digest,r9_prices=r9_prices)
         # Reviewed exact-definition proofs can link any family, but only when the proof
         # has passed the existing source, sample, vintage and selection review checks.
         for link in recovery.get('records',[]):
@@ -10085,14 +10151,16 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
         r4_candidates,qualification=_v55_r4_build_candidates(histories,proofs,receipts,signals,proposals,verified_quotes,results,
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R11_LINKAGE_2'
+        qualification['backend_revision']='R12_P0_REPAIR'
+        qualification['r12_totals_integrity']=overlay_audit
+        qualification['r12_excluded_model_captures']=excluded_model_captures
         qualification['r11_model_recipe_linkage']=recipe_audit
         qualification['r11_totals_reference_overlay']={'systems':len(recipe_overlay),'occurrences':sum(map(len,recipe_overlay.values())),
             'pinned_r7_population_changed':False,'research_only':True,'bet_authority':0}
         qualification['r9_market_recovery']=r9_audit
         if os.getenv('NCAAF_V55_R8_COMPONENT_QUALIFICATION','0')=='1':
             if r7_bundle is None or r7_verified is None:raise ValueError('R8_PINNED_R7_REQUIRED')
-            qualification['r8_component_evidence']=_v55_r8_persist_component_evidence(r7_bundle,histories,r7_verified,r7_audit['receipt'],gcs,bucket)
+            qualification['r8_component_evidence']=_v55_r8_persist_component_evidence(r7_bundle,{o:h for o,h in histories.items() if '|'.join(o) in r7_bundle['records']},{o:h for o,h in r7_verified.items() if '|'.join(o) in r7_bundle['records']},r7_audit['receipt'],gcs,bucket)
         qualification['r7_reference_qualification']=r7_audit
         qualification['r7_reviewed_proof_release']=r7_review
         qualification['r10_production_qualification']={'status':'REVIEWED_PROOFS_AVAILABLE' if proofs else 'HOLD_NO_SUPPORTED_REVIEWED_PROOFS',

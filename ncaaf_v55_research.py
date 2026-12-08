@@ -1571,6 +1571,8 @@ def v55_recover_qualification_evidence_inventory(report, source_receipts, *,
 def publish_v55_recovery_queue(queue, *, storage_client, bucket='sharp-models'):
     key='research/ncaaf/v55/qualification_evidence/recovery_queue_latest.json'
     body=(json.dumps(queue,sort_keys=True,allow_nan=False)+'\n').encode()
+    if os.getenv('NCAAF_V55_R11_ISOLATED_RECIPE_REFRESH','0')=='1':
+        key='research/ncaaf/v55/qualification_evidence/isolated/'+hashlib.sha256(body).hexdigest()+'.json'
     storage_client.bucket(bucket).blob(key).upload_from_string(
         body, content_type='application/json')
     return {'status':queue['status'],'uri':'gs://'+bucket+'/'+key,
@@ -1587,9 +1589,12 @@ def publish_v55_frozen_qualification(report, *, storage_client=None,
     """
     from google.cloud import storage
     client = storage_client or storage.Client()
-    uri = 'gs://'+bucket+'/'+V55_QUALIFICATION_BLOB
     body = (json.dumps(report,sort_keys=True,default=str,allow_nan=False)+'\n').encode()
-    client.bucket(bucket).blob(V55_QUALIFICATION_BLOB).upload_from_string(
+    key=V55_QUALIFICATION_BLOB
+    if os.getenv('NCAAF_V55_R11_ISOLATED_RECIPE_REFRESH','0')=='1':
+        key='research/ncaaf/v55/qualification_evidence/isolated/'+hashlib.sha256(body).hexdigest()+'.json'
+    uri = 'gs://'+bucket+'/'+key
+    client.bucket(bucket).blob(key).upload_from_string(
         body,content_type='application/json')
     return {'status':report['status'],'uri':uri,'sha256':hashlib.sha256(body).hexdigest(),
             'candidate_systems':report['candidate_system_count'],
