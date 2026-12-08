@@ -2330,7 +2330,7 @@ def connect_v55_existing_historical_rules(storage_client, bucket, *, now=None):
         audit['systems_held']=dict(holds)
         audit['executable_shadow_rules']=len(ready)
         audit['source_uri']=uri
-        audit['historical_registry_uri']='gs://'+bucket+'/'+registry_key
+        audit['historical_registry_uri']=registry_receipt['uri']
         audit['historical_registry_sha256']=hashlib.sha256(raw).hexdigest()
         audit['current_live_recipe_coverage']='SUPPORTED_ATOMS_ONLY'
         if not ready:
@@ -7063,7 +7063,10 @@ def run_v55_prospective_producer_pass(board, book_quotes, feature_rows, *,
     except Exception as exc:
         audit['expert_producer']={'status':'HOLD_PRODUCER_EXCEPTION',
            'error':type(exc).__name__+':'+str(exc)[:250]}
-    qualified,lookup_audit=discover_v55_qualified_registry(storage_client,bucket,now=at)
+    try:
+        qualified,lookup_audit=discover_v55_qualified_registry(storage_client,bucket,now=at)
+    except Exception as exc:
+        qualified=None;lookup_audit={'status':'HOLD_RULE_REGISTRY_LOOKUP','reason':type(exc).__name__+':'+str(exc)[:240]}
     audit['rule_registry']={'status':lookup_audit.get('status'),
         'selected_uri':lookup_audit.get('selected_uri'),
         'configured_uri':lookup_audit.get('configured_uri'),
@@ -7090,7 +7093,8 @@ def run_v55_prospective_producer_pass(board, book_quotes, feature_rows, *,
     for e in events:
         ref=s(e.get('signal_capture_ref'))
         if not ref or ref in refs:
-            raise RuntimeError('PRODUCER_RETURNED_MISSING_OR_DUPLICATE_CAPTURE_REF')
+            audit['invalid_or_duplicate_capture_refs']=audit.get('invalid_or_duplicate_capture_refs',0)+1
+            continue
         refs.add(ref);unique.append(e)
     audit['original_events_persisted']=len(unique)
     audit['by_family']=dict(Counter(family(e.get('source_family')) for e in unique))
@@ -7857,6 +7861,29 @@ def evaluate_v55_grade_handoff(board, signals, registry, grades, *, extra_quotes
     return rows,audit
 
 
+def v55_reconcile_seven_brain_captures(events, *, now=None):
+    """R13 capture-level reconciliation; no qualification or authority promotion."""
+    at=clock(now) if now is not None else datetime.now(timezone.utc)
+    if at is None:raise ValueError('INVALID_RECONCILIATION_TIME')
+    accepted=[]; seen=set(); refs=set(); counts=Counter(); games=defaultdict(set); holds=Counter()
+    for e in events:
+        if not isinstance(e,dict):holds['INVALID_EVENT']+=1;continue
+        f=family(e.get('source_family') or e.get('Source_Family'))
+        gid=s(e.get('game_id') or e.get('Game_ID'))
+        sid=s(e.get('system_id') or e.get('Signal_Family') or e.get('Rule_ID'))
+        ref=s(e.get('signal_capture_ref') or e.get('source_capture_ref') or e.get('original_capture_id'))
+        observed=clock(e.get('signal_observed_at_utc') or e.get('Observed_At_UTC'))
+        kick=clock(e.get('kickoff_utc') or e.get('Game_Start_UTC'))
+        if f not in BRAINS or not gid or not sid or not ref or not observed or not kick or not observed<=at<kick or not truth(e.get('direction_verified',e.get('Direction_Verified'))):
+            holds['MISSING_OR_INVALID_CURRENT_CAPTURE']+=1;continue
+        key=(f,sid,gid,market(e.get('market') or e.get('Market')),s(e.get('side') or e.get('Signal_Side')).upper(),s(e.get('book') or e.get('Observed_Book')).lower(),num(e.get('line',e.get('Observed_Spread'))),num(e.get('odds')),clock(e.get('quote_observed_at_utc') or e.get('Observed_Quote_UTC')),s(e.get('frozen_definition_sha256') or e.get('Rule_Definition_SHA256')))
+        if key in seen or ref in refs:holds['DUPLICATE_CAPTURE']+=1;continue
+        seen.add(key);refs.add(ref);accepted.append(e);counts[f]+=1;games[f].add(gid)
+    return accepted,{'status':'FINAL_CAPTURE_RECONCILED','input_rows':len(events),'accepted_events':len(accepted),
+        'by_family':{f:{'captured_events':counts[f],'distinct_games':len(games[f]),'status':'CAPTURE_PRESENT' if counts[f] else 'NO_CAPTURE__CHECK_PRODUCER_AUDIT'} for f in sorted(BRAINS)},
+        'holds':dict(holds),'bet_authority_granted_by_reconciliation':False}
+
+
 def seven_brain_live_combination_audit(signals, *, max_examples=150):
     """Enumerate cross-family live evidence without approving it by count.
 
@@ -8150,7 +8177,10 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
             feature_audit={'status':'LIVE_FEATURE_ROWS_LOADED','source':feature_uri,
                            'feature_rows':len(ml_feature_rows),'bet_authority':0}
         elif feature_table:
-            manifest=read_registry(ml_uri)
+            try:
+                manifest=read_registry(ml_uri) or {}
+            except Exception:
+                manifest={}
             wanted={c for key,spec in (manifest.get('artifacts') or {}).items()
                     if key.startswith('FULL_') for c in spec.get('features',[])}
             # Only explicit qualified Miner prior-field recipes extend the
@@ -8182,16 +8212,24 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     log('[NCAAF-V55-FULL-HISTORY-FEATURE-AUDIT] '+json.dumps(feature_audit,sort_keys=True))
     # Full-history Miner V5 evaluates side-specific, audited pregame feature
     # records; no V2 votes and no retrospective replay promoted to live.
-    miner_registry,miner_lookup=discover_v55_qualified_registry(gcs,bucket)
+    try:
+        miner_registry,miner_lookup=discover_v55_qualified_registry(gcs,bucket)
+    except Exception as exc:
+        miner_registry=None
+        miner_lookup={'status':'HOLD_MINER_REGISTRY_READ','reason':type(exc).__name__+':'+str(exc)[:240]}
     miner_registry_hold=None if miner_registry else miner_lookup.get('reason') or miner_lookup.get('status')
     miner_audit={'status':'HOLD_QUALIFICATION_REGISTRY', 'reason':miner_registry_hold,
                  'captured':0}
     if miner_registry is not None:
-        new_miner,miner_audit=produce_v55_full_history_miner(
-            board,ml_feature_rows,miner_registry,storage_client=gcs,bucket=bucket)
-        signals.extend(new_miner)
-        if new_miner and source_hold=='LIVE_ORIGINAL_DIRECTIONAL_SIGNAL_FEED_NOT_CONFIGURED':
-            source_hold=None
+        try:
+            new_miner,miner_audit=produce_v55_full_history_miner(
+                board,ml_feature_rows,miner_registry,storage_client=gcs,bucket=bucket)
+            signals.extend(new_miner)
+            if new_miner and source_hold=='LIVE_ORIGINAL_DIRECTIONAL_SIGNAL_FEED_NOT_CONFIGURED':
+                source_hold=None
+        except Exception as exc:
+            miner_audit={'status':'HOLD_MINER_PRODUCER_EXCEPTION','captured':0,
+                         'error':type(exc).__name__+':'+str(exc)[:240]}
     log('[NCAAF-V55-FULL-HISTORY-MINER-PRODUCER-AUDIT] '+json.dumps(
         miner_audit,sort_keys=True,default=str))
     seven_brain_input_audit['full_history_miner_producer']=miner_audit
@@ -8296,6 +8334,18 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
             shadow={'status':'HOLD_FULL_HISTORY_SCORING_EXCEPTION',
                     'error':type(exc).__name__+':'+str(exc),'bet_authority':0}
             log('[NCAAF-V55-FULL-HISTORY-SCORING-HOLD] '+json.dumps(shadow,sort_keys=True))
+    # R13: reconcile all producer outputs AFTER model capture, not the early input-only audit.
+    signals,live_identity_audit=canonicalize_live_signal_game_ids(signals,board)
+    signals,final_capture_audit=v55_reconcile_seven_brain_captures(signals,now=datetime.now(timezone.utc))
+    combination_audit=seven_brain_live_combination_audit(signals)
+    audit['two_engine_live_identity_matching']=live_identity_audit
+    audit['seven_brain_live_combinations']={k:v for k,v in combination_audit.items() if k!='examples'}
+    seven_brain_input_audit['total_original_events_including_new_capture']=len(signals)
+    seven_brain_input_audit['final_capture_reconciliation']=final_capture_audit
+    seven_brain_input_audit['published_miner_library']=library_audit
+    seven_brain_input_audit['model_capture']=shadow.get('r4_prospective_model_capture',{})
+    log('[NCAAF-V55-R13-FINAL-SEVEN-BRAIN-CAPTURE] '+json.dumps(final_capture_audit,sort_keys=True))
+    if signals and source_hold=='LIVE_ORIGINAL_DIRECTIONAL_SIGNAL_FEED_NOT_CONFIGURED':source_hold=None
     # R4: final decision is made here, AFTER scoring. Legacy and R4 inputs
     # share one selection, conflict veto, emergency switch and game cap.
     # The expert-only branch works even if no CORE/STAT model was available.
@@ -10674,6 +10724,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
                 signal_holds['EXPERT_MISSING_UNIQUE_SYSTEM_ID']+=1;continue
             directional_counts[(key,mkt,side,fam,ident)]=1
     result=[];holds=Counter(quote_holds);holds.update(signal_holds);records=[];model_capture_rows=[]
+    model_family_audit={f:Counter() for f in ('CORE','STAT','COMBINED')}
     for q in quotes:
         gid=str(q.get('game_id') or '')
         r=by_id.get(gid)
@@ -10757,14 +10808,23 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
         independent_base_point={}
         for brain in ('CORE','STAT','COMBINED'):
             name=f'FULL_{brain}_{model_target}';spec=models.get(name)
-            if spec is None:continue
+            if spec is None:
+                model_family_audit[brain]['artifact_missing']+=1;continue
+            model_family_audit[brain]['attempted_quote_sides']+=1
             cols=spec['features']
             # Exact parity: missing columns != zero, and all numeric nonfinite
             # source values are preserved as explicitly present NaN only.
-            if any(k not in raw for k in cols):holds['FEATURE_SCHEMA_PARITY_MISSING_COLUMNS']+=1;continue
+            if any(k not in raw for k in cols):
+                holds['FEATURE_SCHEMA_PARITY_MISSING_COLUMNS']+=1;model_family_audit[brain]['missing_schema']+=1;continue
             x=np.asarray([[_v55_fh_finite(raw[k]) for k in cols]],float)
-            if not np.isfinite(x).any():holds['NO_NUMERIC_LIVE_FEATURES']+=1;continue
-            p=float(spec['model'].predict(x)[0]);sigma=_v55_fh_finite(spec.get('residual_sigma'))
+            if not np.isfinite(x).any():
+                holds['NO_NUMERIC_LIVE_FEATURES']+=1;model_family_audit[brain]['missing_numeric_features']+=1;continue
+            try:
+                p=float(spec['model'].predict(x)[0]);sigma=_v55_fh_finite(spec.get('residual_sigma'))
+                if not math.isfinite(p):raise ValueError('NONFINITE_FORECAST')
+            except Exception:
+                model_family_audit[brain]['prediction_error']+=1;continue
+            model_family_audit[brain]['point_forecasts']+=1
             # Independent stack needs point forecasts, not CORE/STAT's own
             # Gaussian residual calibrators. Missing base sigma should not
             # veto an otherwise valid stacked research observation.
@@ -10804,8 +10864,10 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
                         'research_residual_cdf_probability':round(hybrid,6) if hybrid is not None else None,
                         'research_residual_cdf_ev_per_unit':round(hybrid*net-(1-hybrid),6) if hybrid is not None and net is not None else None,
                         'research_calibration_status':'OOF_RESIDUAL_DISTRIBUTION_SHADOW_NOT_ATS_CERTIFIED' if hybrid is not None else 'NO_RESIDUAL_CDF_ARTIFACT'}
-            if capture_model_origins and brain in ('CORE','STAT') and estimated_ev is not None and estimated_ev>0:
-                holds['R5_MODEL_CAPTURE_POSITIVE_EV_PROPOSALS']+=1
+            if capture_model_origins and brain in ('CORE','STAT'):
+                holds['R13_MODEL_CAPTURE_POINT_DIRECTION_EVALUATIONS']+=1
+                if estimated_ev is not None and estimated_ev>0:
+                    holds['R5_MODEL_CAPTURE_POSITIVE_EV_PROPOSALS']+=1
                 point_edge=(p-threshold)*(1 if side in ('HOME','OVER') else -1)
                 art=(manifest.get('artifacts') or {}).get(name) or {};model_sha=s(art.get('sha256'))
                 # This is the actual new forward observation, not an assertion
@@ -10957,9 +11019,11 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
         except Exception as exc:model_capture_audit={'status':'HOLD_ORIGINAL_MODEL_CAPTURE_FAILED','captured':0,'error':type(exc).__name__+':'+str(exc)[:180]}
     model_capture_audit['attempted']=bool(capture_model_origins)
     model_capture_audit['by_family']=dict(Counter(e.get('source_family') for e in captured))
-    model_capture_audit['contract_counts']={k:v for k,v in holds.items() if k.startswith('R5_MODEL_CAPTURE_')}
+    model_capture_audit['contract_counts']={k:v for k,v in holds.items() if k.startswith(('R5_MODEL_CAPTURE_','R13_MODEL_CAPTURE_'))}
+    model_capture_audit['by_family_evaluation']={f:dict(c) for f,c in model_family_audit.items()}
     try:
-        saved_history=v55_saved_history_live_research(list(signals)+captured,model_origins,verified_quotes=quotes,boards=inputs,
+        combined_events,_=v55_reconcile_seven_brain_captures(list(signals)+captured,now=datetime.now(timezone.utc) if capture_model_origins else now)
+        saved_history=v55_saved_history_live_research(combined_events,model_origins,verified_quotes=quotes,boards=inputs,
             storage_client=storage_client,now=datetime.now(timezone.utc) if capture_model_origins else now)
     except Exception as exc:
         saved_history={'status':'HOLD_SAVED_HISTORICAL_LIBRARY','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0}
