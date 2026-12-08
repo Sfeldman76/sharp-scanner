@@ -4815,7 +4815,10 @@ def _v55_miner_current_pt_rows(storage_client,bucket,board_rows,at,team_key,pars
 
     matches={}
     sources={}
-    for file in ('current_live.csv','current.csv','raw/ncaapredictions.csv','raw/r10_dated_ncaapredictions.csv'):
+    configured=[v.strip() for v in os.getenv('NCAAF_V55_R14_PT_SOURCE_FILES','').split(',') if v.strip()]
+    # Additional dated feeds must stay within the original PT source namespace.
+    configured=[v for v in configured if re.fullmatch(r'(?:raw/)?[A-Za-z0-9_.-]+\.csv',v) and '..' not in v]
+    for file in dict.fromkeys(('current_live.csv','current.csv','raw/ncaapredictions.csv','raw/r10_dated_ncaapredictions.csv',*configured)):
         name=prefix+file
         diag=sources[file]={'status':'NOT_READ'}
         if file.startswith('raw/') and not callable(parse_csv):
@@ -4865,7 +4868,7 @@ def _v55_miner_current_pt_rows(storage_client,bucket,board_rows,at,team_key,pars
         ordered_pairs=Counter()
         undated=archive_rows=0
         for row in records:
-            if file=='current.csv' and s(row.get('source_kind')).upper()!='LIVE_CURRENT':
+            if not file.startswith('raw/') and file!='current_live.csv' and s(row.get('source_kind')).upper()!='LIVE_CURRENT':
                 archive_rows+=1
                 continue
             season=_v55_live_id(row.get('season'))
@@ -6774,6 +6777,11 @@ def _v55_expert_pathi_key_rows(source, board, utils, *, bq_client, at, horizon_d
     if not isinstance(ready,pd.DataFrame) or not {
             V55_PATHI_KEY_RULE,'Pathi_FB_Key_DataReady','V55_Recorded_Opening_Spread'}.issubset(ready):
         raise RuntimeError('PATHI_DIRECTIONAL_KEY_FIELDS_MISSING')
+    audit['r14_symmetric_key_movement_context']={}
+    for col in ('Pathi_FB_Moved_Off_Key','Pathi_FB_Moved_Onto_Key','Pathi_FB_Moved_Through_Key'):
+        if col in ready:
+            vals=pd.to_numeric(ready[col],errors='coerce');ok=pd.to_numeric(ready['Pathi_FB_Key_DataReady'],errors='coerce').eq(1)
+            audit['r14_symmetric_key_movement_context'][col]={'ready_sides':int((ok & vals.notna()).sum()),'true_sides':int((ok & vals.eq(1)).sum()),'directional_event_emitted':False,'status':'SYMMETRIC_CONTEXT_REQUIRES_SAVED_SIDE_SELECTION'}
     audit['games_with_recorded_opener']=len({key[0] for key in home_open})
     audit['game_book_pairs_with_recorded_opener']=len(home_open)
     return ready,audit
@@ -9354,6 +9362,86 @@ def _v55_r11_validate_recipe_export(manifest, rows):
     return indexed,records,issues
 
 
+def _v55_r14_recipe_manifest(gcs,bucket,current_manifest):
+    """Read the existing isolated R11 export only for identical model artifacts.
+
+    The selected manifest is evidence metadata, not a model replacement.
+    Hash and feature order must match all four CORE/STAT score artifacts.
+    """
+    def has_export(m):
+        return ((m.get('full_history_score_research') or {}).get('seven_brain_game_audit') or {}).get('schema')=='V55_SEVEN_BRAIN_GAME_INPUT_AUDIT_R11'
+    if has_export(current_manifest):return current_manifest,{'status':'CURRENT_R11_EXPORT_PRESENT'}
+    uri=s(os.getenv('NCAAF_V55_R14_RECIPE_MANIFEST_URI')) or f'gs://{bucket}/research/ncaaf/v55/ml/r11_recipe_manifest.json'
+    if not uri.startswith('gs://'):return current_manifest,{'status':'HOLD_INVALID_R14_RECIPE_URI'}
+    try:
+        b,k=uri[5:].split('/',1);raw=gcs.bucket(b).blob(k).download_as_bytes();candidate=json.loads(raw)
+        pin=s(os.getenv('NCAAF_V55_R14_RECIPE_MANIFEST_SHA256'))
+        digest=hashlib.sha256(raw).hexdigest()
+        if pin and digest!=pin:raise ValueError('RECIPE_MANIFEST_CHECKSUM_MISMATCH')
+        if not has_export(candidate):raise ValueError('ISOLATED_R11_EXPORT_REQUIRED')
+        original=current_manifest.get('artifacts') or {};recovered=candidate.get('artifacts') or {}
+        mismatches=[]
+        for fam in ('CORE','STAT'):
+            for target in ('margin','total'):
+                name=f'FULL_{fam}_{target}';a=original.get(name) or {};c=recovered.get(name) or {}
+                if (len(s(a.get('sha256')))!=64 or a.get('sha256')!=c.get('sha256') or not a.get('features') or a.get('features')!=c.get('features')):mismatches.append(name)
+        if mismatches:return current_manifest,{'status':'HOLD_ISOLATED_RECIPE_MODEL_ARTIFACT_MISMATCH','uri':uri,'sha256':digest,'models':mismatches,'bet_authority':0}
+        return candidate,{'status':'R14_ISOLATED_RECIPE_MANIFEST_EXACT_ARTIFACT_MATCH','uri':uri,'sha256':digest,'bet_authority':0}
+    except Exception as exc:return current_manifest,{'status':'HOLD_ISOLATED_RECIPE_MANIFEST','uri':uri,'error':type(exc).__name__+':'+str(exc)[:200],'bet_authority':0}
+
+
+def _v55_r14_model_reference_capture_valid(event,q,at):
+    """Exact quote, point direction and actual captured artifact; no recipe approval."""
+    if event.get('producer')!=V55_R4_MODEL_PRODUCER or event.get('original_event_created_prospectively') is not True:return False
+    if not truth(event.get('direction_verified')) or not s(event.get('signal_capture_ref') or event.get('source_capture_ref')):return False
+    if not s(event.get('quote_capture_ref')) or len(s(event.get('model_artifact_sha256')))!=64 or len(s(event.get('model_input_sha256')))!=64:return False
+    if _v55_r4_quote_key(event)!=_v55_r4_quote_key(q):return False
+    obs=clock(event.get('signal_observed_at_utc'));quoted=clock(event.get('quote_observed_at_utc'));kick=clock(event.get('kickoff_utc'))
+    if not (obs and quoted and kick and quoted<=obs<=at<kick and kick==clock(q.get('kickoff_utc') or q.get('kickoff'))):return False
+    m=market(event.get('market'));side=s(event.get('side')).upper();fam=family(event.get('source_family'))
+    if fam not in ('CORE','STAT') or m not in ('spreads','totals','h2h'):return False
+    if event.get('system_id')!=('OOF_TOTAL_DIRECTION_V1' if m=='totals' else 'OOF_MARGIN_DIRECTION_V1'):return False
+    p=num(event.get('predicted_home_margin_or_total'));line=num(event.get('line'))
+    if p is None or (m!='h2h' and line is None):return False
+    if m=='totals':return side in ('OVER','UNDER') and (p-line)*(1 if side=='OVER' else -1)>1e-7
+    return side in ('HOME','AWAY') and p*(1 if side=='HOME' else -1)+(line if m=='spreads' else 0)>1e-7
+
+
+def _v55_r14_capture_reference_grades(histories,signals,quotes,*,at,recipe_audit=None):
+    """Reuse pinned historical reference grades after all current captures exist.
+
+    No new history SQL, replay, approved proof or executable ROI inferred.
+    Separate exact original captures from positive-EV proposals and old quotes.
+    """
+    qmap={(_v55_r4_quote_key(q),clock(q.get('kickoff_utc') or q.get('kickoff'))):q for q in quotes}
+    links=(recipe_audit or {}).get('links') or {};counts={f:Counter() for f in sorted(BRAINS)};picks={};rejected=Counter()
+    for e in signals:
+        if not isinstance(e,dict):continue
+        fam=family(e.get('source_family'));m=market(e.get('market'));sid=s(e.get('system_id'));o=(fam,sid,m)
+        if fam not in BRAINS or not sid:continue
+        q=qmap.get((_v55_r4_quote_key(e),clock(e.get('kickoff_utc'))))
+        obs=clock(e.get('signal_observed_at_utc'));quoted=clock(e.get('quote_observed_at_utc'));kick=clock(e.get('kickoff_utc'))
+        if not q or not(obs and quoted and kick and max(obs,quoted)<=at<kick) or not truth(e.get('direction_verified')) or not s(e.get('signal_capture_ref') or e.get('source_capture_ref')):
+            rejected['NOT_EXACT_CURRENT_ORIGINAL_CAPTURE']+=1;continue
+        if e.get('producer')==V55_RECOVERED_MARKET_PRODUCER:continue
+        if fam in ('CORE','STAT') and sid in ('OOF_MARGIN_DIRECTION_V1','OOF_TOTAL_DIRECTION_V1') and not _v55_r14_model_reference_capture_valid(e,q,at):
+            rejected['MODEL_REFERENCE_CAPTURE_INVALID']+=1;continue
+        key=(o,_v55_r4_quote_key(e),kick)
+        old=picks.get(key)
+        if old is None or obs>clock(old.get('signal_observed_at_utc')):picks[key]=e
+    rows=[]
+    for (o,k,kick),e in sorted(picks.items(),key=lambda kv:str(kv[0])):
+        fam,sid,m=o;h=histories.get(o) or {};counts[fam]['exact_current_picks']+=1
+        link=links.get('|'.join(o)) or {};linked=(link.get('status')=='RECIPE_AND_REFERENCE_SAMPLE_LINKED' and e.get('model_artifact_sha256')==link.get('model_artifact_sha256') and e.get('model_recipe_sha256')==link.get('recipe_sha256') and e.get('frozen_definition_sha256')==link.get('expected_live_definition_sha256'))
+        q=qmap[k,kick];norm=quote_normal(q,at)
+        diag=_v55_r6_reference_diagnostic(h,norm) if h and norm is not None else {'status':'HOLD_NO_CURRENT_REFERENCE_SAMPLE' if h else 'HOLD_NO_SAVED_DIRECTION_HISTORY','research_only':True,'bet_authority':0}
+        if h:counts[fam]['saved_history_matched_picks']+=1
+        if linked:counts[fam]['recipe_linked_picks']+=1
+        counts[fam][diag['status']]+=1
+        rows.append({'source_family':fam,'system_id':sid,'market':m,'game_id':k[0],'side':k[2],'book':k[3],'line':k[4],'odds':k[5],'quote_observed_at_utc':k[6].isoformat(),'kickoff_utc':kick.isoformat(),'signal_capture_ref':s(e.get('signal_capture_ref') or e.get('source_capture_ref')),'historical_reference_games':len(h),'reference_status':diag['status'],'reference_diagnostic':diag,'model_recipe_linked':linked if fam in ('CORE','STAT') else None,'research_only':True,'bet_authority':0})
+    return {'status':'R14_ORIGINAL_CAPTURE_REFERENCE_HANDOFF','by_family':{f:dict(c) for f,c in counts.items()},'rejected':dict(rejected),'picks':rows,'history_is_reference_not_approved_proof':True,'bet_authority':0}
+
+
 def _v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery,verified_reference_history=None):
     """Attach actual model-recipe evidence to the saved CFBD occurrence sample.
 
@@ -9367,9 +9455,12 @@ def _v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery,verif
         if not u.startswith('gs://'):raise ValueError('R11_INVALID_SOURCE_URI')
         b,k=u[5:].split('/',1);return gcs.bucket(b).blob(k).download_as_bytes()
     manifest_raw=read_uri(uri);manifest=json.loads(manifest_raw)
+    manifest,manifest_recovery=_v55_r14_recipe_manifest(gcs,bucket,manifest)
+    manifest_digest=manifest_recovery.get('sha256') if manifest_recovery['status']=='R14_ISOLATED_RECIPE_MANIFEST_EXACT_ARTIFACT_MATCH' else hashlib.sha256(manifest_raw).hexdigest()
+    if manifest_recovery['status']=='R14_ISOLATED_RECIPE_MANIFEST_EXACT_ARTIFACT_MATCH':uri=manifest_recovery['uri']
     audit=(manifest.get('full_history_score_research') or {}).get('seven_brain_game_audit') or {}
     if audit.get('schema')!='V55_SEVEN_BRAIN_GAME_INPUT_AUDIT_R11':
-        return {'status':'HOLD_HISTORICAL_RECIPE_EXPORT_REQUIRED','manifest_uri':uri,'bet_authority':0}, {}, {}
+        return {'status':'HOLD_HISTORICAL_RECIPE_EXPORT_REQUIRED','manifest_uri':uri,'r14_manifest_recovery':manifest_recovery,'bet_authority':0}, {}, {}
     rec=audit.get('transport_verification') or {};raw=read_uri(s(audit.get('uri')))
     if hashlib.sha256(raw).hexdigest()!=rec.get('sha256') or not rec.get('verified'):raise ValueError('R11_OOF_AUDIT_HASH_MISMATCH')
     indexed,models,issues=_v55_r11_validate_recipe_export(manifest,csv.DictReader(io.StringIO(gzip.decompress(raw).decode('utf-8-sig'))))
@@ -9418,10 +9509,12 @@ def _v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery,verif
                 summary[key]={'status':'HOLD_SAVED_FORECAST_SAMPLE_NOT_REPRODUCED','sample_games':len(h),'mismatches':mismatch};continue
             definition=sha((V55_R4_MODEL_PRODUCER,name,model['model_artifact_sha256'],sha(model['features']),m,'POINT_DIRECTION'))
             observed=[e for e in signals if family(e.get('source_family'))==fam and market(e.get('market'))==m and e.get('producer')==V55_R4_MODEL_PRODUCER and e.get('model_artifact_sha256')==model['model_artifact_sha256']]
-            if any(e.get('frozen_definition_sha256')!=definition or e.get('model_recipe_sha256')!=model['recipe_sha256'] for e in observed):
-                summary[key]={'status':'HOLD_LIVE_RECIPE_DRIFT'};continue
+            matching=[e for e in observed if e.get('frozen_definition_sha256')==definition and e.get('model_recipe_sha256')==model['recipe_sha256']]
+            # Old null-recipe captures are never rewritten. Exclude them individually
+            # instead of letting them veto the verified recipe and newer exact events.
+            mismatched=len(observed)-len(matching)
             record={**model,'status':'RECIPE_AND_REFERENCE_SAMPLE_LINKED','sample_games':len(h),'historical_occurrence_sha256':sha(_v55_r4_occurrence_rows(h)),
-                    'expected_live_definition_sha256':definition,'live_matching_captures':len(observed),'overlay_reference_only':o in overlays,'bet_authority':0}
+                    'expected_live_definition_sha256':definition,'live_matching_captures':len(matching),'r14_stale_or_unlinked_captures':mismatched,'overlay_reference_only':o in overlays,'bet_authority':0}
             summary[key]=record
             link=links.get(o)
             if link is None:
@@ -9431,7 +9524,7 @@ def _v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery,verif
             link.update(identity_status='R11_MODEL_RECIPE_REFERENCE_SAMPLE_MATCH',expected_live_definition_sha256=definition,
                         historical_recipe_sha256=model['recipe_sha256'],model_artifact_sha256=model['model_artifact_sha256'])
     recovery['identity_counts']=dict(Counter(r['identity_status'] for r in recovery['records']))
-    return {'status':'R11_RECIPE_EXPORT_VERIFIED','manifest_uri':uri,'manifest_sha256':hashlib.sha256(manifest_raw).hexdigest(),
+    return {'status':'R11_RECIPE_EXPORT_VERIFIED','manifest_uri':uri,'manifest_sha256':manifest_digest,'r14_manifest_recovery':manifest_recovery,
             'oof_receipt':{'uri':audit['uri'],'sha256':rec['sha256']},'models':models,'links':summary,'issues':issues,
             'original_pregame_vintage_certified':False,'bet_authority':0},overlays,links
 
@@ -10275,7 +10368,7 @@ def _v55_r11_verify_ml_proof_prices(proof, prices):
     return None
 
 
-def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, quotes, results, miner_rules, *, at, truncated=False, recovered_links=None, r7_verified=None, r9_prices=None):
+def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, quotes, results, miner_rules, *, at, truncated=False, recovered_links=None, r7_verified=None, r9_prices=None, observed_signals=()):
     """Build actual decision candidates directly from reviewed history and live
     signals. No prior ROI candidate or legacy ROI certificate is a prerequisite.
     Missing evidence generates an explicit candidate HOLD, not disappearance.
@@ -10300,6 +10393,16 @@ def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, qu
             conflicts.add((key,origin));continue
         if old is None or (clock(e.get('signal_observed_at_utc')) or datetime.min.replace(tzinfo=timezone.utc))>(clock(old.get('signal_observed_at_utc')) or datetime.min.replace(tzinfo=timezone.utc)):
             events[key][origin]=e
+    # R14: retain genuine but recipe-held model origins as explicit HOLD candidates.
+    # They never enter the validated event map and cannot receive authority.
+    reference_captures=defaultdict(set)
+    for e in observed_signals:
+        if not isinstance(e,dict) or e.get('producer')!=V55_R4_MODEL_PRODUCER:continue
+        key=_v55_r4_quote_key(e);origin=(family(e.get('source_family')),s(e.get('system_id')),key[1])
+        if key not in qmap or origin[0] not in ('CORE','STAT'):continue
+        if not _v55_r14_model_reference_capture_valid(e,qmap[key],at):continue
+        raw_origins[key].add(origin)
+        reference_captures[key,origin].add(s(e.get('signal_capture_ref') or e.get('source_capture_ref')))
     for r in proposals:
         key=_v55_r4_quote_key(r,proposal=True);fam=family(r.get('source_family'))
         if key in qmap and fam in ('CORE','STAT'):
@@ -10351,6 +10454,8 @@ def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, qu
                 if (key,origin) in conflicts:holds.add('CONFLICTING_LIVE_COMPONENT_DEFINITION')
                 eh=_v55_r4_event_hold(e,origin,q,proof or identity_only,at)
                 if eh:holds.add(eh)
+                if not e and reference_captures.get((key,origin)):
+                    holds.add('R14_ORIGINAL_MODEL_CAPTURE_PRESENT_RECIPE_NOT_LINKED')
                 if e:
                     captures.append(s(e.get('signal_capture_ref') or e.get('source_capture_ref')))
                     groups=_v55_r4_dependency_groups(origin,proof,e,miner_rules)
@@ -10407,6 +10512,7 @@ def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, qu
                 'components':components,'historical_qualification_id':rid,'historical_sample_sha256':sample_id,
                 'historical_price_screen':screen,'expected_current_return':metrics,'r6_reference_diagnostic':diagnostic,
                 'dependency_groups':sorted(deps),'capture_refs':sorted(set(captures)),
+                'r14_unqualified_original_model_capture_refs':sorted(set().union(*(reference_captures.get((key,o),set()) for o in components)) - set(captures)),
                 'eligible':ready,'status':'QUALIFIED_CURRENT_EDGE' if ready else 'HOLD','holds':sorted(holds),'bet_authority':0}
             decisions.append(record);hold_counts.update(holds)
     return decisions,{'status':'R4_DIRECT_QUALIFICATION_EVALUATED','historical_systems':len(reports),
@@ -10521,7 +10627,13 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
         at=now or datetime.now(timezone.utc)
         proofs,receipts,proof_audit=_v55_r4_read_proofs(doc,gcs,bucket)
         recovery=_v55_r5_recover_history_links(doc,histories,library,current_digest,signals)
-        r7_bundle,r7_verified,r7_audit=_v55_r7_build_or_read(doc,histories,library,digest,current_digest,gcs,bucket,receipts)
+        try:
+            r7_bundle,r7_verified,r7_audit=_v55_r7_build_or_read(doc,histories,library,digest,current_digest,gcs,bucket,receipts)
+        except Exception as exc:
+            # Fail closed for qualification if a requested reference release is unavailable.
+            r7_bundle=None;r7_verified={};r7_audit={'status':'HOLD_R7_PINNED_REFERENCE_READ','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0}
+            proofs={}
+
         r7_review={'status':'R7_NOT_CONFIGURED','accepted_proof_records':0,'bet_authority':0}
         r9_prices=None;r9_audit={'status':'R9_NOT_CONFIGURED','bet_authority':0}
         if os.getenv('NCAAF_V55_R10_REUSE_R9_MARKET','0')=='1':
@@ -10544,7 +10656,7 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             recipe_audit={'status':'HOLD_R11_RECIPE_EVIDENCE','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0};recipe_overlay={}
         # Extend only the in-memory verified reference map, never mutate R7 bytes.
         overlay_audit={'status':'NO_VERIFIED_OVERLAY','bet_authority':0}
-        if r7_verified is not None and recipe_overlay:
+        if r7_bundle is not None and r7_verified is not None and recipe_overlay:
             records,verified_overlay=_v55_r12_overlay_records(recipe_overlay,recipe_audit,r7_verified)
             recipe_overlay=verified_overlay
             if records:
@@ -10562,6 +10674,7 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
                 except Exception as exc:
                     recipe_overlay={};overlay_audit={'status':'HOLD_OVERLAY_PERSISTENCE','error':str(exc)[:240],'bet_authority':0}
         else:recipe_overlay={}
+        observed_signals=list(signals)
         signals,excluded_model_captures=_v55_r12_reconcile_model_captures(signals,recipe_audit)
         if recipe_overlay:
             histories.update(recipe_overlay)
@@ -10582,7 +10695,7 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
                             'historical_direction_screen':cache[combo],'independence_certified':False,'research_only':True,'bet_authority':0})
                     if truncated:break
                 if truncated:break
-        if r7_verified is not None:
+        if r7_bundle is not None and r7_verified is not None:
             proofs,r7_review=_v55_r7_compile_reviewed_proofs(proofs,histories,r7_verified,gcs,bucket,receipts,
                 digest=digest,library_digest=current_digest,r9_prices=r9_prices)
         # Reviewed exact-definition proofs can link any family, but only when the proof
@@ -10597,9 +10710,10 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
                     link.update(identity_status='REVIEWED_EXACT_HISTORICAL_LIVE_DEFINITION',expected_live_definition_sha256=d)
         recovery['identity_counts']=dict(Counter(r['identity_status'] for r in recovery['records']))
         r4_candidates,qualification=_v55_r4_build_candidates(histories,proofs,receipts,signals,proposals,verified_quotes,results,
-            {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices)
+            {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals)
+        qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R12_P0_AUTO_REGISTRY'
+        qualification['backend_revision']='R14_PINNED_HISTORY_CAPTURE_HANDOFF'
         qualification['r12_totals_integrity']=overlay_audit
         qualification['r12_excluded_model_captures']=excluded_model_captures
         qualification['r11_model_recipe_linkage']=recipe_audit
@@ -10669,6 +10783,20 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
         storage_client=storage.Client(project='sharplogger')
     now=now or datetime.now(timezone.utc)
     if now.tzinfo is None:raise ValueError('NAIVE_NOW')
+    r14_capture_recipe_audit={'status':'NOT_REQUESTED'};r14_capture_recipe_models={}
+    if capture_model_origins and storage_client is not None:
+        try:
+            import gzip
+            candidate,r14_capture_recipe_audit=_v55_r14_recipe_manifest(storage_client,os.getenv('MODEL_BUCKET','sharp-models'),manifest)
+            export=(candidate.get('full_history_score_research') or {}).get('seven_brain_game_audit') or {}
+            if export.get('schema')=='V55_SEVEN_BRAIN_GAME_INPUT_AUDIT_R11':
+                ref=s(export.get('uri'));receipt=export.get('transport_verification') or {}
+                if not ref.startswith('gs://') or not receipt.get('verified'):raise ValueError('R14_OOF_EXPORT_RECEIPT_REQUIRED')
+                b,k=ref[5:].split('/',1);raw=storage_client.bucket(b).blob(k).download_as_bytes()
+                if hashlib.sha256(raw).hexdigest()!=receipt.get('sha256'):raise ValueError('R14_OOF_EXPORT_CHECKSUM_MISMATCH')
+                _,r14_capture_recipe_models,issues=_v55_r11_validate_recipe_export(candidate,csv.DictReader(io.StringIO(gzip.decompress(raw).decode('utf-8-sig'))))
+                r14_capture_recipe_audit.update(verified_models=sorted(r14_capture_recipe_models),validation_issues=issues)
+        except Exception as exc:r14_capture_recipe_audit={'status':'HOLD_R14_RECIPE_CAPTURE_LINK','error':type(exc).__name__+':'+str(exc)[:180]};r14_capture_recipe_models={}
     by_id={str(r.get('game_id') or r.get('Game_ID')):r for r in inputs if isinstance(r,dict)}
     # The input may contain one quote claiming paired_source_verified without
     # its other side. Accept only genuinely same-book paired line/odds rows.
@@ -10886,7 +11014,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
                         event.update(source_family=brain,system_id='OOF_TOTAL_DIRECTION_V1' if target=='totals' else 'OOF_MARGIN_DIRECTION_V1',
                             evidence_family_key='CFBD_CORE_STAT_SHARED_MODELS',independence_group='CFBD_CORE_STAT_SHARED_MODELS',
                             frozen_definition_sha256=definition,model_artifact_sha256=model_sha,model_feature_schema=list(cols),model_input_values=vals,
-                            model_recipe_sha256=art.get('recipe_sha256'),
+                            model_recipe_sha256=(r14_capture_recipe_models.get(name) or {}).get('recipe_sha256') or art.get('recipe_sha256'),
                             model_input_sha256=input_sha,model_artifact_name=name,feature_read_at_utc=r['feature_read_at_utc'],
                             signal_observed_at_utc=evaluated.isoformat(),predicted_home_margin_or_total=p,forecast_probability=probability,
                             producer=V55_R4_MODEL_PRODUCER,direction_verified=True,original_event_created_prospectively=True,
@@ -11017,6 +11145,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
             captured,model_capture_audit=persist_v55_prospective_events(model_capture_rows,storage_client,
                 os.getenv('MODEL_BUCKET','sharp-models'),now=at)
         except Exception as exc:model_capture_audit={'status':'HOLD_ORIGINAL_MODEL_CAPTURE_FAILED','captured':0,'error':type(exc).__name__+':'+str(exc)[:180]}
+    model_capture_audit['r14_recipe_manifest_recovery']=r14_capture_recipe_audit
     model_capture_audit['attempted']=bool(capture_model_origins)
     model_capture_audit['by_family']=dict(Counter(e.get('source_family') for e in captured))
     model_capture_audit['contract_counts']={k:v for k,v in holds.items() if k.startswith(('R5_MODEL_CAPTURE_','R13_MODEL_CAPTURE_'))}
