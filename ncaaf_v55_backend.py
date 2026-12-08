@@ -8166,8 +8166,10 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     ml_uri=s(os.environ.get('NCAAF_V55_ML_MANIFEST_URI')) or (
         'gs://'+bucket+'/research/ncaaf/v55/ml/current_manifest.json')
     try:
-        ml_audit=audit_ml_research_manifest(read_registry(ml_uri))
+        active_manifest=read_registry(ml_uri)
+        ml_audit=audit_ml_research_manifest(active_manifest)
     except Exception as exc:
+        active_manifest=None
         ml_audit={'status':'HOLD_ML_MANIFEST_UNAVAILABLE',
                   'error':type(exc).__name__+':'+str(exc),'bet_authority':0}
     log('[NCAAF-V55-ML-SHADOW-MANIFEST] '+json.dumps(ml_audit,sort_keys=True))
@@ -8186,7 +8188,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
                            'feature_rows':len(ml_feature_rows),'bet_authority':0}
         elif feature_table:
             try:
-                manifest=read_registry(ml_uri) or {}
+                manifest=active_manifest or {}
             except Exception:
                 manifest={}
             wanted={c for key,spec in (manifest.get('artifacts') or {}).items()
@@ -8310,7 +8312,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
         try:
             import joblib
             import io
-            md=read_registry(ml_uri)
+            md=active_manifest
             specs={}
             for name,ref in sorted((md.get('artifacts') or {}).items()):
                 if not name.startswith('FULL_'):continue
@@ -8361,7 +8363,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     if r4_history.get('status')!='PINNED_HISTORY_READ' and s(os.getenv('NCAAF_V55_SAVED_HISTORY_URI')):
         try:
             r4_history=v55_saved_history_live_research(signals,[],verified_quotes=verified_pairs,storage_client=gcs,
-                                                     boards=board_rows,now=datetime.now(timezone.utc))
+                                                     boards=board_rows,now=datetime.now(timezone.utc),active_manifest=active_manifest)
         except Exception as exc:r4_history={'status':'HOLD_SAVED_HISTORICAL_LIBRARY','error':type(exc).__name__+':'+str(exc)[:180]}
     r4_active=r4_history.get('status')=='PINNED_HISTORY_READ' and isinstance(r4_history.get('r4_qualification'),dict)
     if r4_active:
@@ -9371,7 +9373,8 @@ def _v55_r14_recipe_manifest(gcs,bucket,current_manifest):
     def has_export(m):
         return ((m.get('full_history_score_research') or {}).get('seven_brain_game_audit') or {}).get('schema')=='V55_SEVEN_BRAIN_GAME_INPUT_AUDIT_R11'
     if has_export(current_manifest):return current_manifest,{'status':'CURRENT_R11_EXPORT_PRESENT'}
-    uri=s(os.getenv('NCAAF_V55_R14_RECIPE_MANIFEST_URI')) or f'gs://{bucket}/research/ncaaf/v55/ml/r11_recipe_manifest.json'
+    uri=s(os.getenv('NCAAF_V55_R14_RECIPE_MANIFEST_URI'))
+    if not uri:return current_manifest,{'status':'HOLD_ACTIVE_GENERATION_RECIPE_EXPORT_REQUIRED','bet_authority':0}
     if not uri.startswith('gs://'):return current_manifest,{'status':'HOLD_INVALID_R14_RECIPE_URI'}
     try:
         b,k=uri[5:].split('/',1);raw=gcs.bucket(b).blob(k).download_as_bytes();candidate=json.loads(raw)
@@ -9442,7 +9445,7 @@ def _v55_r14_capture_reference_grades(histories,signals,quotes,*,at,recipe_audit
     return {'status':'R14_ORIGINAL_CAPTURE_REFERENCE_HANDOFF','by_family':{f:dict(c) for f,c in counts.items()},'rejected':dict(rejected),'picks':rows,'history_is_reference_not_approved_proof':True,'bet_authority':0}
 
 
-def _v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery,verified_reference_history=None):
+def _v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery,verified_reference_history=None, *, active_manifest=None):
     """Attach actual model-recipe evidence to the saved CFBD occurrence sample.
 
     Never overwrite the original pinned ledger; new totals are a separately identified
@@ -9454,7 +9457,12 @@ def _v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery,verif
     def read_uri(u):
         if not u.startswith('gs://'):raise ValueError('R11_INVALID_SOURCE_URI')
         b,k=u[5:].split('/',1);return gcs.bucket(b).blob(k).download_as_bytes()
-    manifest_raw=read_uri(uri);manifest=json.loads(manifest_raw)
+    if active_manifest is None:
+        manifest_raw=read_uri(uri);manifest=json.loads(manifest_raw)
+    else:
+        manifest=active_manifest
+        manifest_raw=json.dumps(manifest,sort_keys=True,default=str,allow_nan=False).encode()
+        uri='IN_MEMORY_SCORING_MANIFEST'
     manifest,manifest_recovery=_v55_r14_recipe_manifest(gcs,bucket,manifest)
     manifest_digest=manifest_recovery.get('sha256') if manifest_recovery['status']=='R14_ISOLATED_RECIPE_MANIFEST_EXACT_ARTIFACT_MATCH' else hashlib.sha256(manifest_raw).hexdigest()
     if manifest_recovery['status']=='R14_ISOLATED_RECIPE_MANIFEST_EXACT_ARTIFACT_MATCH':uri=manifest_recovery['uri']
@@ -9524,7 +9532,7 @@ def _v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery,verif
             link.update(identity_status='R11_MODEL_RECIPE_REFERENCE_SAMPLE_MATCH',expected_live_definition_sha256=definition,
                         historical_recipe_sha256=model['recipe_sha256'],model_artifact_sha256=model['model_artifact_sha256'])
     recovery['identity_counts']=dict(Counter(r['identity_status'] for r in recovery['records']))
-    return {'status':'R11_RECIPE_EXPORT_VERIFIED','manifest_uri':uri,'manifest_sha256':manifest_digest,'r14_manifest_recovery':manifest_recovery,
+    return {'status':'R11_RECIPE_EXPORT_VERIFIED','manifest_uri':uri,'manifest_sha256':manifest_digest,'manifest_digest_kind':('CANONICAL_JSON' if active_manifest is not None and manifest_recovery['status']!='R14_ISOLATED_RECIPE_MANIFEST_EXACT_ARTIFACT_MATCH' else 'TRANSPORT_BYTES'),'r14_manifest_recovery':manifest_recovery,
             'oof_receipt':{'uri':audit['uri'],'sha256':rec['sha256']},'models':models,'links':summary,'issues':issues,
             'original_pregame_vintage_certified':False,'bet_authority':0},overlays,links
 
@@ -10536,7 +10544,7 @@ def _v55_r4_reader_ready():
     except Exception:return False
 
 
-def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), storage_client=None, boards=(), now=None):
+def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), storage_client=None, boards=(), now=None, active_manifest=None):
     """Read a pinned library, match exact current quotes; no authority mutation."""
     uri=os.getenv('NCAAF_V55_SAVED_HISTORY_URI','').strip()
     digest=os.getenv('NCAAF_V55_SAVED_HISTORY_SHA256','').strip()
@@ -10651,7 +10659,7 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             except Exception as exc:
                 r9_audit={'status':'HOLD_R9_MARKET_RECOVERY','error':type(exc).__name__+':'+str(exc)[:300],'bet_authority':0}
         try:
-            recipe_audit,recipe_overlay,_=_v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery,r7_verified)
+            recipe_audit,recipe_overlay,_=_v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery,r7_verified,active_manifest=active_manifest)
         except Exception as exc:
             recipe_audit={'status':'HOLD_R11_RECIPE_EVIDENCE','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0};recipe_overlay={}
         # Extend only the in-memory verified reference map, never mutate R7 bytes.
@@ -11153,7 +11161,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
     try:
         combined_events,_=v55_reconcile_seven_brain_captures(list(signals)+captured,now=datetime.now(timezone.utc) if capture_model_origins else now)
         saved_history=v55_saved_history_live_research(combined_events,model_origins,verified_quotes=quotes,boards=inputs,
-            storage_client=storage_client,now=datetime.now(timezone.utc) if capture_model_origins else now)
+            storage_client=storage_client,now=datetime.now(timezone.utc) if capture_model_origins else now,active_manifest=manifest)
     except Exception as exc:
         saved_history={'status':'HOLD_SAVED_HISTORICAL_LIBRARY','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0}
     expert_first_rows=sum(bool(r['expert_first_without_core_value']) for r in records)

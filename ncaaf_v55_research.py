@@ -3633,8 +3633,48 @@ def publish_v55_ml_artifacts(report,models,*,publish_uri,storage_client=None):
     manifest=dict(report,artifacts=names,
                   trained_utc=datetime.now(timezone.utc).isoformat(),
                   registry_policy='ML_SHADOW_ONLY_NO_BET_AUTHORITY')
-    bucket.blob(loc.path.lstrip('/')).upload_from_string(json.dumps(manifest,sort_keys=True,
-         default=str,allow_nan=False),content_type='application/json')
+    payload=json.dumps(manifest,sort_keys=True,default=str,allow_nan=False).encode()
+    digest=hashlib.sha256(payload).hexdigest()
+    immutable=bucket.blob(f'{root}/manifests/{digest}.json')
+    from google.api_core.exceptions import NotFound, PreconditionFailed
+    try:
+        immutable.upload_from_string(payload,content_type='application/json',if_generation_match=0)
+    except PreconditionFailed:
+        if immutable.download_as_bytes()!=payload:raise ValueError('ML_IMMUTABLE_MANIFEST_COLLISION')
+    # All artifacts are published before the pointer. Never regress the active
+    # generation if two research jobs finish or publish concurrently.
+    pointer=bucket.blob(loc.path.lstrip('/'))
+    for attempt in range(5):
+        try:
+            pointer.reload();generation=int(pointer.generation)
+            existing=json.loads(pointer.download_as_bytes(if_generation_match=generation))
+        except NotFound:
+            generation=0;existing=None
+        except PreconditionFailed:
+            continue
+        if existing is not None:
+            old=datetime.fromisoformat(existing['trained_utc'].replace('Z','+00:00'))
+            new=datetime.fromisoformat(manifest['trained_utc'].replace('Z','+00:00'))
+            if old>=new:
+                return {'status':'ML_NEWER_OR_EQUAL_MANIFEST_ALREADY_ACTIVE','manifest_uri':publish_uri,'bet_authority':0}
+        # A partial research run must not replace a complete active package.
+        if loc.path.endswith('/current_manifest.json'):
+            required={'FULL_CORE_margin','FULL_CORE_total','FULL_STAT_margin','FULL_STAT_total','FULL_COMBINED_margin','FULL_COMBINED_total','FULL_STACKED_margin'}
+            if not required.issubset(names):raise ValueError('ML_ACTIVE_PACKAGE_INCOMPLETE')
+            if existing is not None and not set(existing.get('artifacts',{})).issubset(names):raise ValueError('ML_ACTIVE_PACKAGE_ARTIFACT_COVERAGE_REGRESSION')
+            prior=((existing or {}).get('full_history_score_research') or {}).get('seven_brain_game_audit') or {}
+            export=(manifest.get('full_history_score_research') or {}).get('seven_brain_game_audit') or {}
+            if prior.get('schema')=='V55_SEVEN_BRAIN_GAME_INPUT_AUDIT_R11' and export.get('schema')!='V55_SEVEN_BRAIN_GAME_INPUT_AUDIT_R11':raise ValueError('ML_ACTIVE_RECIPE_EXPORT_REGRESSION')
+            if export.get('schema')=='V55_SEVEN_BRAIN_GAME_INPUT_AUDIT_R11':
+                receipt=export.get('transport_verification') or {}
+                if not receipt.get('verified') or len(str(receipt.get('sha256','')))!=64:raise ValueError('ML_ACTIVE_RECIPE_EXPORT_NOT_VERIFIED')
+                if any(len(str(names[n].get('recipe_sha256','')))!=64 for n in required if n.startswith(('FULL_CORE_','FULL_STAT_'))):raise ValueError('ML_ACTIVE_RECIPE_IDENTITY_MISSING')
+        try:
+            pointer.upload_from_string(payload,content_type='application/json',if_generation_match=generation)
+            break
+        except PreconditionFailed:
+            continue
+    else:raise RuntimeError('ML_MANIFEST_CONCURRENT_PUBLICATION_RETRY_EXHAUSTED')
     return {'status':report['status'],'manifest_uri':publish_uri,'models':sorted(names),
             'bet_authority':0}
 
@@ -3767,13 +3807,13 @@ def run_v55_ml_training(*,client=None,storage_client=None,project='sharplogger',
           'retrospective_only','audit_hold']
         _buf=io.StringIO();_csv=csv.DictWriter(_buf,fieldnames=_fields,extrasaction='ignore');_csv.writeheader()
         for _row in game_audit_rows:_csv.writerow({k:('' if _row.get(k) is None else _row.get(k)) for k in _fields})
-        _blob_key='research/ncaaf/v55/ml/combined_edge_game_audit_latest.csv.gz'
         _payload=gzip.compress(_buf.getvalue().encode('utf-8'),mtime=0)
-        if os.getenv('NCAAF_V55_R11_ISOLATED_RECIPE_REFRESH','0')=='1':
-            _blob_key='research/ncaaf/v55/ml/r11_evidence/'+hashlib.sha256(_payload).hexdigest()+'.csv.gz'
-            game_audit_uri='gs://'+bucket+'/'+_blob_key
+        _blob_key='research/ncaaf/v55/ml/r11_evidence/'+hashlib.sha256(_payload).hexdigest()+'.csv.gz'
+        game_audit_uri='gs://'+bucket+'/'+_blob_key
         _blob=_client.bucket(bucket).blob(_blob_key)
         _upload=_v55_verified_audit_upload(_blob,_payload,content_type='application/gzip')
+        if os.getenv('NCAAF_V55_R11_ISOLATED_RECIPE_REFRESH','0')!='1':
+            _v55_verified_audit_upload(_client.bucket(bucket).blob('research/ncaaf/v55/ml/combined_edge_game_audit_latest.csv.gz'),_payload,content_type='application/gzip')
         full_report['game_level_audit']={'status':'PUBLISHED','uri':game_audit_uri,
           'transport_verification':_upload,
           'rows':len(game_audit_rows),'schema':'V55_COMBINED_EDGE_GAME_AUDIT_V1',
