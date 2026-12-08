@@ -1593,9 +1593,15 @@ def publish_v55_frozen_qualification(report, *, storage_client=None,
     key=V55_QUALIFICATION_BLOB
     if os.getenv('NCAAF_V55_R11_ISOLATED_RECIPE_REFRESH','0')=='1':
         key='research/ncaaf/v55/qualification_evidence/isolated/'+hashlib.sha256(body).hexdigest()+'.json'
+    from ncaaf_v55_backend import _v55_r7_write_immutable, _v55_r12_historical_registry
+    _v55_r12_historical_registry(client,bucket)
+    immutable_key='research/ncaaf/v55/qualification_evidence/registry_archive/'+hashlib.sha256(body).hexdigest()+'.json'
+    _v55_r7_write_immutable(client,bucket,immutable_key,body,'application/json')
     uri = 'gs://'+bucket+'/'+key
-    client.bucket(bucket).blob(key).upload_from_string(
-        body,content_type='application/json')
+    if key==V55_QUALIFICATION_BLOB:
+        client.bucket(bucket).blob(key).upload_from_string(body,content_type='application/json')
+    else:
+        _v55_r7_write_immutable(client,bucket,key,body,'application/json')
     return {'status':report['status'],'uri':uri,'sha256':hashlib.sha256(body).hexdigest(),
             'candidate_systems':report['candidate_system_count'],
             'qualified_systems':len(report['systems']),
@@ -5784,9 +5790,10 @@ def v55_read_frozen_miner_evidence(*, storage_client, bucket):
     names={'SYSTEM_MINER':'retrospective_game_decision_ledger_v5.csv',
            'FROZEN_MINER':'season_forward_frozen_rules_v5.csv'}
     default=root+'20261105T011910606679Z/'
-    registry_uri='gs://'+bucket+'/research/ncaaf/v55/qualified_independent_brains_v55_current.json'
     try:
-        registry=json.loads(_obj_bytes(registry_uri,storage_client))
+        from ncaaf_v55_backend import _v55_r12_historical_registry
+        registry_raw,registry_receipt=_v55_r12_historical_registry(storage_client,bucket)
+        registry=json.loads(registry_raw)
     except Exception as exc:
         registry=None
         registry_read='UNAVAILABLE:'+type(exc).__name__
