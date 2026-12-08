@@ -4806,6 +4806,12 @@ def _v55_miner_current_pt_rows(storage_client,bucket,board_rows,at,team_key,pars
         gid,_,_,kickoff,_,_=_v55_board_fixture_identity(fixture)
         home,away=(team_key(_v55_live_id(fixture.get(side+'_Team_Norm')) or _v55_live_id(fixture.get(side+'_Team')))
                    for side in ('Home','Away'))
+        if not home or not away:
+            matchup=s(fixture.get('Matchup') or fixture.get('matchup'))
+            if matchup.count('@')==1:
+                raw_away,raw_home=(v.strip() for v in matchup.split('@',1))
+                ph,pa=team_key(raw_home),team_key(raw_away)
+                if (not home or home==ph) and (not away or away==pa):home,away=ph,pa
         season=_v55_live_id(fixture.get('Season'))
         if gid and season and kickoff and home and away and home!=away:
             day=kickoff.astimezone(ZoneInfo('America/New_York')).date().isoformat()
@@ -4915,6 +4921,74 @@ def _v55_miner_current_pt_rows(storage_client,bucket,board_rows,at,team_key,pars
     status='READ' if any(d['status']=='READ' for d in sources.values()) else 'HOLD_PT_LIVE_FORECAST_SOURCE'
     return {gid:(row,ref,slate) for gid,(row,ref,_,_,slate) in matches.items()},{
         'status':status,'matched_games':len(matches),'eligible_board_games':len(matchups),'sources':sources}
+
+
+# R18: independent research origination from immutable, dated PT forecasts.
+V55_R18_PT_PRODUCER = 'V55_R18_CURRENT_FIVE_PT_FORECAST'
+V55_R18_MARKET_PRODUCER = 'V55_R18_MARKET_RICH_REFERENCE_CLASSIFIER'
+
+
+def _v55_r18_reference_event(q, *, family_name, system, producer, definition, source_ref, observed, payload):
+    """Capture an actually evaluated direction; never confer historical qualification."""
+    quoted=clock(q.get('quote_observed_at_utc')); kick=clock(q.get('kickoff_utc'))
+    if not quoted or not kick or not quoted<=observed<kick or observed-quoted>V55_EXECUTION_QUOTE_MAX_AGE:
+        return None
+    if not source_ref or profit(q.get('odds')) is None:return None
+    e={k:q.get(k) for k in ('game_id','market','side','book','line','odds','quote_observed_at_utc','kickoff_utc')}
+    e.update(source_family=family_name,system_id=system,producer=producer,
+        evidence_family_key=family_name,independence_group=family_name,
+        frozen_definition_sha256=definition,source_capture_ref=source_ref,
+        signal_observed_at_utc=observed.isoformat(),direction_verified=True,
+        original_event_created_prospectively=True,prospective_evaluation_after_quote=True,
+        research_reference_quote=True,qualification_level='HISTORICAL_SCREEN_ONLY',
+        r18_unqualified_reference=True,research_only=True,bet_authority=0,
+        quote_capture_ref=q.get('quote_capture_ref') or 'bq://sharplogger.sharp_data.moves_with_features_merged#'+sha(_v55_r4_quote_key(q)))
+    e.update(payload)
+    e['capture_id']=sha((definition,source_ref,_v55_r4_quote_key(q),e['signal_observed_at_utc'],payload))
+    return e
+
+
+def _v55_r18_pt_events(matches, quotes, components, *, at):
+    """Only the current five-source equal-weight contract; no imputed forecast."""
+    approved,holds=v55_validate_shadow_quote_pairs(quotes); events=[]; diagnostics=Counter(holds)
+    for q in approved:
+        gid=s(q.get('game_id')); mk=market(q.get('market')); side=s(q.get('side')).upper()
+        if mk not in ('spreads','h2h') or gid not in matches:continue
+        row,ref,slate=matches[gid]
+        if row.get('pt_header_contract')!='CURRENT_FIVE_VERIFIED' or num(row.get('meta_system_count'))!=5:
+            diagnostics['CURRENT_FIVE_CONTRACT_NOT_VERIFIED']+=1;continue
+        vals={k:num(row.get(v)) for k,v in components.items()}
+        if len(vals)!=5 or any(v is None for v in vals.values()):
+            diagnostics['FIVE_COMPONENTS_REQUIRED']+=1;continue
+        forecast=sum(vals.values())/5.; published=num(row.get('meta_margin_home'))
+        if published is None or abs(forecast-published)>1e-5:
+            diagnostics['META_RECIPE_MISMATCH']+=1;continue
+        line=num(q.get('line')) if mk=='spreads' else 0.
+        if line is None:continue
+        edge=(forecast if side=='HOME' else -forecast)+line
+        if edge<=1e-7:continue
+        system='PT_CURRENT_FIVE_EQUAL_WEIGHT_DIRECTION_V1'
+        definition=sha((V55_R18_PT_PRODUCER,system,sorted(components.items()),mk,'CURRENT_QUOTE_POINT_DIRECTION'))
+        event=_v55_r18_reference_event(q,family_name='PREDICTION_TRACKER',system=system,
+            producer=V55_R18_PT_PRODUCER,definition=definition,source_ref=ref,observed=at,
+            payload={'forecast_home_margin':forecast,'forecast_components':vals,'forecast_point_edge':edge,
+                     'pt_slate_evidence':slate,'pt_forecast_row_sha256':sha((sorted(vals.items()),published,row.get('game_date')))})
+        if event:events.append(event)
+        else:diagnostics['QUOTE_CHRONOLOGY_HOLD']+=1
+    return events,dict(diagnostics)
+
+
+def _v55_r18_pt_producer(board_rows,quotes,storage_client,bucket,*,at):
+    from ncaaf_v55_research import _pt_team_key,_pt_parse_csv,PT_STABLE_FIVE_SHADOW_SOURCES
+    matches,audit=_v55_miner_current_pt_rows(storage_client,bucket,board_rows,at,_pt_team_key,_pt_parse_csv)
+    evaluated=datetime.now(timezone.utc)
+    fixtures={_v55_board_fixture_identity(r)[0]:_v55_board_fixture_identity(r)[3] for r in board_rows}
+    exact=[q for q in quotes if fixtures.get(s(q.get('game_id')))==clock(q.get('kickoff_utc'))]
+    events,holds=_v55_r18_pt_events(matches,exact,PT_STABLE_FIVE_SHADOW_SOURCES,at=evaluated)
+    captured,receipt=persist_v55_prospective_events(events,storage_client,bucket,now=evaluated)
+    audit.update(status='PASS_PT_REFERENCE_CAPTURE' if captured else 'NO_CURRENT_PT_DIRECTIONAL_CAPTURE',
+                 accepted_events=len(captured),capture_audit=receipt,directional_holds=holds,bet_authority=0)
+    return captured,audit
 
 
 def _v55_miner_schedule_classifications(bq_client,seasons,at):
@@ -8262,6 +8336,14 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
                           'quote_observed_at_utc':q['quote'].isoformat(),
                           'quote_capture_ref':raw.get('quote_capture_ref')})
     verified_pairs,_=v55_validate_shadow_quote_pairs(qrows)
+    pt_audit={'status':'NO_VERIFIED_MARKET_PAIRS','bet_authority':0}
+    if verified_pairs:
+        try:
+            new_pt,pt_audit=_v55_r18_pt_producer(board_rows,verified_pairs,gcs,bucket,at=quote_clock)
+            signals.extend(new_pt)
+        except Exception as exc:
+            pt_audit={'status':'HOLD_PT_PRODUCER','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0}
+    seven_brain_input_audit['r18_pt_producer']=pt_audit
     library_audit={'status':'NO_MARKET_PAIRS_FOR_PUBLISHED_MINER'}
     if verified_pairs:
         try:
@@ -8308,29 +8390,34 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
         row['V55_Current_Pick_Historical_Grades_JSON']=json.dumps(
             history_by_game.get(s(row.get('Game_ID') or row.get('game_id')),[]),allow_nan=False)
     shadow={'status':'HOLD_ML_FEATURE_SOURCE_OR_MANIFEST','bet_authority':0}
-    if ml_feature_rows and ml_audit.get('status')=='ML_SHADOW_MANIFEST_PRESENT':
+    if (ml_feature_rows or verified_pairs) and ml_audit.get('status')=='ML_SHADOW_MANIFEST_PRESENT':
         try:
             import joblib
             import io
             md=active_manifest
             specs={}
+            artifact_holds={}
             for name,ref in sorted((md.get('artifacts') or {}).items()):
-                if not name.startswith('FULL_'):continue
-                uri=s(ref.get('uri'))
-                if not uri.startswith('gs://'):continue
-                b,k=uri[5:].split('/',1)
-                blob=gcs.bucket(b).blob(k).download_as_bytes()
-                if hashlib.sha256(blob).hexdigest()!=s(ref.get('sha256')):
-                    raise ValueError('ML_ARTIFACT_SHA256_MISMATCH:'+name)
-                spec=joblib.load(io.BytesIO(blob))
-                if list(spec.get('features',[]))!=list(ref.get('features',[])):
-                    raise ValueError('ML_ARTIFACT_FEATURE_SCHEMA_MISMATCH:'+name)
-                if spec.get('bet_authority')!=0 or spec.get('forward_eligible') is not False:
-                    raise ValueError('ML_SHADOW_ONLY_ARTIFACT_REQUIRED:'+name)
-                specs[name]=spec
+                if not name.startswith(('FULL_','MARKET_RICH_')):continue
+                try:
+                    uri=s(ref.get('uri'))
+                    if not uri.startswith('gs://'):continue
+                    b,k=uri[5:].split('/',1)
+                    blob=gcs.bucket(b).blob(k).download_as_bytes()
+                    if hashlib.sha256(blob).hexdigest()!=s(ref.get('sha256')):
+                        raise ValueError('ML_ARTIFACT_SHA256_MISMATCH:'+name)
+                    spec=joblib.load(io.BytesIO(blob))
+                    if list(spec.get('features',[]))!=list(ref.get('features',[])):
+                        raise ValueError('ML_ARTIFACT_FEATURE_SCHEMA_MISMATCH:'+name)
+                    if spec.get('bet_authority')!=0 or spec.get('forward_eligible') is not False:
+                        raise ValueError('ML_SHADOW_ONLY_ARTIFACT_REQUIRED:'+name)
+                    specs[name]=spec
+                except Exception as exc:
+                    artifact_holds[name]=type(exc).__name__+':'+str(exc)[:200]
             shadow=score_snapshot(specs,md,ml_feature_rows,qrows,signals,storage_client=gcs,
-                                  capture_model_origins=not bool(feature_uri))
+                                  capture_model_origins=not bool(feature_uri),defer_history=True)
             signals.extend(shadow.pop('_r10_captured_model_events',[]))
+            shadow['r18_artifact_load_holds']=artifact_holds
             per_game=defaultdict(list)
             for record in shadow.get('records',[]):
                 per_game[record['game_id']].append(record)
@@ -8360,9 +8447,9 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     # share one selection, conflict veto, emergency switch and game cap.
     # The expert-only branch works even if no CORE/STAT model was available.
     r4_history=shadow.get('saved_historical_direction_research') or {}
-    if r4_history.get('status')!='PINNED_HISTORY_READ' and s(os.getenv('NCAAF_V55_SAVED_HISTORY_URI')):
+    if r4_history.get('status')!='PINNED_HISTORY_READ' and (s(os.getenv('NCAAF_V55_SAVED_HISTORY_URI')) or os.getenv('NCAAF_V55_SAVED_HISTORY_REBUILD_R2','0')=='1'):
         try:
-            r4_history=v55_saved_history_live_research(signals,[],verified_quotes=verified_pairs,storage_client=gcs,
+            r4_history=v55_saved_history_live_research(signals,shadow.get('model_directional_shadow_candidates',[]),verified_quotes=verified_pairs,storage_client=gcs,
                                                      boards=board_rows,now=datetime.now(timezone.utc),active_manifest=active_manifest)
         except Exception as exc:r4_history={'status':'HOLD_SAVED_HISTORICAL_LIBRARY','error':type(exc).__name__+':'+str(exc)[:180]}
     r4_active=r4_history.get('status')=='PINNED_HISTORY_READ' and isinstance(r4_history.get('r4_qualification'),dict)
@@ -8388,6 +8475,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
             for row in output:
                 row['V55_Current_Pick_Historical_Grades_JSON']=json.dumps(final_grades.get(s(row.get('Game_ID') or row.get('game_id')),[]),allow_nan=False)
 
+    audit['r18_seven_brain_readiness']=_v55_r18_readiness(signals,verified_pairs,r4_history,now=datetime.now(timezone.utc))
     audit['r4_production_decision_path']={'status':'R4_UNIFIED_FINAL_DECISION_EXECUTED' if r4_active else 'R4_HISTORICAL_SOURCE_NOT_READY',
         'history_status':r4_history.get('status'),'legacy_roi_required_for_r4':False,
         'qualification':{k:v for k,v in (r4_history.get('r4_qualification') or {}).items() if k!='systems'},
@@ -9304,6 +9392,7 @@ def _v55_r4_dependency_groups(origin, proof, event, miner_rules):
 
 def _v55_r4_event_hold(event, origin, q, proof, at):
     if not event:return 'NO_ORIGINAL_LIVE_DIRECTIONAL_CAPTURE'
+    if event.get('r18_unqualified_reference') is True:return 'R18_REFERENCE_RECIPE_NOT_HISTORICALLY_QUALIFIED'
     if event.get('producer')==V55_RECOVERED_MARKET_PRODUCER:return 'RECOVERED_MARKET_CONTEXT_NOT_ORIGINAL_DIRECTION'
     if not truth(event.get('direction_verified')) or not s(event.get('signal_capture_ref') or event.get('source_capture_ref')):
         return 'ORIGINAL_LIVE_SIGNAL_PROVENANCE_MISSING'
@@ -10724,7 +10813,7 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R16_UNIFIED_POST_RECONCILIATION_HANDOFF'
+        qualification['backend_revision']='R18_FINAL_RECONCILED_INDEPENDENT_PRODUCERS'
         qualification['r16_unified_handoff']=_v55_r16_handoff_report(_v55_r14_capture_reference_grades(histories,signals,verified_quotes,at=at,recipe_audit=recipe_audit),r4_candidates)
         qualification['r12_totals_integrity']=overlay_audit
         qualification['r12_excluded_model_captures']=excluded_model_captures
@@ -10780,8 +10869,66 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             'limitations':doc['limitations'],'results':results,'bet_authority':0}
 
 
+def _v55_r18_market_classifier(spec, features, target, side):
+    """Research inference only: aggregate-reference target, not exact-book EV."""
+    import numpy as np
+    expected={'spreads':'HOME_COVER','h2h':'HOME_WIN','totals':'OVER'}[target]
+    if spec.get('prediction_target')!=expected:
+        raise ValueError('MARKET_RICH_TARGET_MISMATCH')
+    cols=list(spec['features'])
+    if not cols or len(set(cols))!=len(cols):raise ValueError('MARKET_RICH_SCHEMA_INVALID')
+    # The live snapshot count is not the historical count of all events.
+    # Do not substitute it or assume American odds match historical Value.
+    excluded={'MARKET_SNAPSHOT_COUNT','MARKET_H2H_HOME_PRICE'}
+    vals=[_v55_fh_finite(features.get(c)) if c not in excluded else float('nan') for c in cols]
+    if not any(math.isfinite(v) for v in vals):raise ValueError('MARKET_RICH_NO_INPUTS')
+    model=spec['model']; classes=list(model.classes_)
+    if set(classes)!={0,1}:raise ValueError('MARKET_RICH_CLASS_CONTRACT')
+    p=float(model.predict_proba(np.asarray([vals],float))[0][classes.index(1)])
+    if not math.isfinite(p) or not 0<=p<=1:raise ValueError('MARKET_RICH_INVALID_PROBABILITY')
+    return {'aggregate_reference_probability':p if side in ('HOME','OVER') else 1-p,
+            'reference_direction':('OVER' if target=='totals' else 'HOME') if p>0.5 else (('UNDER' if target=='totals' else 'AWAY') if p<0.5 else None),
+            'missing_features':[c for c,v in zip(cols,vals) if not math.isfinite(v)],
+            'status':'HOLD_FEATURE_VINTAGE_AND_REFERENCE_PARITY','research_only':True,'bet_authority':0}
+
+
+def _v55_r18_market_quote_inference(models, manifest, q, live_market, *, capture, observed, holds):
+    """Market-only inference; never require a CORE/STAT feature row or forecast."""
+    target=market(q.get('market')); per={}; model_capture_rows=[]
+    if target not in ('spreads','h2h','totals'):
+        return per,model_capture_rows
+    mr=models.get('MARKET_RICH_'+target)
+    if mr is not None:
+        try:
+            per['MARKET_RICH']=_v55_r18_market_classifier(mr,live_market,target,s(q.get('side')).upper())
+            holds['R18_MARKET_RICH_RESEARCH_INFERENCE']+=1
+            mr_result=per['MARKET_RICH']; qside=s(q.get('side')).upper()
+            line_field={'spreads':'MARKET_SPREAD_LATEST','totals':'MARKET_TOTAL_LATEST'}.get(target)
+            ref_line=num(live_market.get(line_field)) if line_field else None
+            qline=num(q.get('line')); art=(manifest.get('artifacts') or {}).get('MARKET_RICH_'+target) or {}
+            model_sha=s(art.get('sha256')); p_ref=num(mr_result.get('aggregate_reference_probability'))
+            # H2H historical Value encoding is not certified; no H2H capture.
+            # Aggregate reference classification is not a book-specific forecast at other lines.
+            if (capture and ref_line is not None and qline is not None
+                    and abs(((-qline if qside=='AWAY' and target=='spreads' else qline))-ref_line)<1e-7
+                    and qside==mr_result.get('reference_direction') and p_ref is not None and p_ref>0.5
+                    and len(model_sha)==64 and list(art.get('features') or [])==list(mr['features'])):
+                definition=sha((V55_R18_MARKET_PRODUCER,model_sha,list(mr['features']),target,'AGGREGATE_REFERENCE_DIRECTION'))
+                event=_v55_r18_reference_event(q,family_name='MARKET_RICH',system='MARKET_RICH_REFERENCE_'+target.upper(),
+                    producer=V55_R18_MARKET_PRODUCER,definition=definition,source_ref=s(art.get('uri'))+'#'+model_sha,
+                    observed=observed,payload={'model_artifact_sha256':model_sha,
+                        'reference_probability':p_ref,'reference_line':ref_line,
+                        'model_input_values':{k:num(live_market.get(k)) for k in mr['features'] if k not in mr_result['missing_features']},
+                        'missing_features':mr_result['missing_features'],'feature_vintage_certified':False})
+                if event:model_capture_rows.append(event)
+
+        except Exception as exc:
+            holds['R18_MARKET_RICH_INFERENCE_HOLD:'+type(exc).__name__]+=1
+    return per,model_capture_rows
+
+
 def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,storage_client=None,
-                   capture_model_origins=None):
+                   capture_model_origins=None, defer_history=False):
     """Score audited forward feature snapshots and actual fresh paired quotes.
 
     No probability or odds is synthesized if a required feature or current quote
@@ -10830,7 +10977,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
     signal_holds=Counter()
     for ev in signals:
         if not isinstance(ev,dict):continue
-        if ev.get('producer')==V55_RECOVERED_MARKET_PRODUCER:
+        if ev.get('producer')==V55_RECOVERED_MARKET_PRODUCER or ev.get('r18_unqualified_reference') is True:
             continue
         key=str(ev.get('game_id') or ev.get('Game_ID') or '')
         fam=family(ev.get('source_family') or ev.get('Source_Family'))
@@ -10865,8 +11012,21 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
             directional_counts[(key,mkt,side,fam,ident)]=1
     result=[];holds=Counter(quote_holds);holds.update(signal_holds);records=[];model_capture_rows=[]
     model_family_audit={f:Counter() for f in ('CORE','STAT','COMBINED')}
+    market_only_records=[]
     for q in quotes:
         gid=str(q.get('game_id') or '')
+        qt=clock(q.get('quote_observed_at_utc')); kickoff=clock(q.get('kickoff_utc'))
+        if not qt or not kickoff or not qt<=now<kickoff:
+            holds['MARKET_QUOTE_CHRONOLOGY_INVALID']+=1;continue
+        market_per,market_events=_v55_r18_market_quote_inference(models,manifest,q,current_market_by_game.get(gid,{}),
+            capture=capture_model_origins,observed=datetime.now(timezone.utc) if capture_model_origins else now,holds=holds)
+        model_capture_rows.extend(market_events)
+        if market_per:
+            market_only_records.append({'game_id':gid,'market':q['market'],'side':q['side'],'book':q['book'],
+                'quote_observed_at_utc':qt.isoformat(),'kickoff_utc':kickoff.isoformat(),
+                'quoted_line':q.get('line'),'quoted_odds':q.get('odds'),'models':market_per,
+                'expert_first_without_core_value':False,'expert_origin_families':[],
+                'market_only_inference':True,'status':'SHADOW_NOT_AUTHORIZED','bet_authority':0})
         r=by_id.get(gid)
         if not r:holds['NO_EXACT_LIVE_FEATURE_GAME_ID']+=1;continue
         try:
@@ -10915,7 +11075,10 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
         # This is numeric market context, not a manufactured brain firing.
         live_market=current_market_by_game.get(gid,{})
         for field,value in live_market.items():
-            raw[field]=value
+            if field not in ('MARKET_SNAPSHOT_COUNT','MARKET_H2H_HOME_PRICE'):
+                raw[field]=value
+        raw['MARKET_SNAPSHOT_COUNT']=float('nan')
+        raw['MARKET_H2H_HOME_PRICE']=float('nan')
         raw['MARKET_RICH_HIST_PRESENT']=(1.0 if any(
             math.isfinite(_v55_fh_finite(raw.get(k)))
             for k in ('MARKET_SPREAD_LATEST','MARKET_TOTAL_LATEST'))
@@ -10944,7 +11107,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
         target=str(q.get('market') or '')
         if target not in ('spreads','h2h','totals'):continue
         model_target='total' if target=='totals' else 'margin'
-        per={}
+        per=dict(market_per)
         independent_base_point={}
         for brain in ('CORE','STAT','COMBINED'):
             name=f'FULL_{brain}_{model_target}';spec=models.get(name)
@@ -11136,6 +11299,10 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
                             'feature_original_capture_certified':r.get('original_feature_capture_verified') is True,
                             'brain_signal_families':sorted(signal_counts.get(gid,set())),
                             'status':'SHADOW_NOT_AUTHORIZED','bet_authority':0})
+    # Keep the ordinary full record when available; otherwise publish the
+    # independent market result instead of dropping it with the CFBD row.
+    existing={(r['game_id'],r['market'],r['side'],r['book']) for r in records}
+    records.extend(r for r in market_only_records if (r['game_id'],r['market'],r['side'],r['book']) not in existing)
     model_origins=[]
     for record in records:
         for fam in ('CORE','STAT'):
@@ -11162,12 +11329,14 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
     model_capture_audit['by_family']=dict(Counter(e.get('source_family') for e in captured))
     model_capture_audit['contract_counts']={k:v for k,v in holds.items() if k.startswith(('R5_MODEL_CAPTURE_','R13_MODEL_CAPTURE_'))}
     model_capture_audit['by_family_evaluation']={f:dict(c) for f,c in model_family_audit.items()}
-    try:
-        combined_events,_=v55_reconcile_seven_brain_captures(list(signals)+captured,now=datetime.now(timezone.utc) if capture_model_origins else now)
-        saved_history=v55_saved_history_live_research(combined_events,model_origins,verified_quotes=quotes,boards=inputs,
-            storage_client=storage_client,now=datetime.now(timezone.utc) if capture_model_origins else now,active_manifest=manifest)
-    except Exception as exc:
-        saved_history={'status':'HOLD_SAVED_HISTORICAL_LIBRARY','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0}
+    saved_history={'status':'DEFERRED_TO_FINAL_RECONCILED_BOARD','bet_authority':0}
+    if not defer_history:
+        try:
+            combined_events,_=v55_reconcile_seven_brain_captures(list(signals)+captured,now=datetime.now(timezone.utc) if capture_model_origins else now)
+            saved_history=v55_saved_history_live_research(combined_events,model_origins,verified_quotes=quotes,boards=inputs,
+                storage_client=storage_client,now=datetime.now(timezone.utc) if capture_model_origins else now,active_manifest=manifest)
+        except Exception as exc:
+            saved_history={'status':'HOLD_SAVED_HISTORICAL_LIBRARY','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0}
     expert_first_rows=sum(bool(r['expert_first_without_core_value']) for r in records)
     paired_games={(r['game_id'],r['market'],r['book']) for r in records}
     return {'status':'SHADOW_SCORED' if records else 'HOLD_LIVE_SCORING_INPUTS',
@@ -12044,6 +12213,34 @@ def normalize_sport(sport_key: str) -> str:
     }
     return mapping.get(s, s.upper() or "MLB")
 
+def _v55_r18_readiness(signals, quotes, history, *, now):
+    """Evidence-based readiness; absence of a firing is not certification or failure."""
+    paired,_=v55_validate_shadow_quote_pairs(quotes)
+    exact={(_v55_r4_quote_key(q),clock(q.get('kickoff_utc'))) for q in paired}
+    events,_=v55_reconcile_seven_brain_captures(signals,now=now)
+    counts=Counter(); systems=defaultdict(set); qualified=defaultdict(set); proof_counts=Counter()
+    for e in events:
+        if (_v55_r4_quote_key(e),clock(e.get('kickoff_utc'))) in exact:
+            f=family(e.get('source_family'));counts[f]+=1;systems[f].add(s(e.get('system_id')))
+    qh=(history or {}).get('r4_qualification') or {}
+    for row in qh.get('systems',[]):
+        if row.get('historical_proof_ready') is True:proof_counts[row['family']]+=1
+    for row in (history or {}).get('r4_candidates',[]):
+        if row.get('eligible') is not True or not row.get('historical_qualification_id'):continue
+        if len(row.get('components',[]))!=1:continue
+        if (_v55_r4_quote_key(row),clock(row.get('kickoff_utc'))) not in exact:continue
+        f,sid,m=row['components'][0]; qualified[f].add(sid)
+    by={f:{'exact_current_capture_count':counts[f],'captured_systems':sorted(systems[f]),
+        'reviewed_historical_systems':proof_counts[f],'qualified_current_systems':sorted(qualified[f]),
+        'status':('CURRENT_QUALIFIED_EDGE_OBSERVED' if qualified[f] else 'CAPTURED_NOT_QUALIFIED' if counts[f]
+            else 'NO_CURRENT_CAPTURE_CHECK_PRODUCER_AUDIT')} for f in sorted(BRAINS)}
+    return {'schema':'R18_SEVEN_BRAIN_READINESS_V1','by_family':by,
+        'families_with_exact_current_capture':sum(bool(counts[f]) for f in BRAINS),
+        'families_with_reviewed_history':sum(bool(proof_counts[f]) for f in BRAINS),
+        'families_with_qualified_current_edge':sum(bool(qualified[f]) for f in BRAINS),
+        'full_production_certification':'NOT_ASSERTED_BY_THIS_AUDIT','bet_authority':0}
+
+
 def integration_test_main(argv=None):
     """Read-only deterministic software tests; never publish fixtures or authority."""
     p=argparse.ArgumentParser(description='R17 isolated seven-brain handoff tests')
@@ -12122,12 +12319,65 @@ def integration_test_main(argv=None):
         require('_V210_PT_META_EDGE_POINTS' not in b,'invented opener')
         return 'PT feature calculation only; no source matching or directional producer exercised'
     test('pt_feature_calculation',pt)
+    def pt_direction():
+        components={k:k for k in ('PI_RATE_BIAS','KEEPER','ESPN_FPI','MASSEY','SAGARIN_PREDICTOR')}
+        row={k:4. for k in components};row.update(pt_header_contract='CURRENT_FIVE_VERIFIED',meta_system_count=5,meta_margin_home=4.)
+        matches={'R17-ISOLATED-FIXTURE':(row,'gs://fixture/pt.csv#1',None)}
+        es,diag=_v55_r18_pt_events(matches,quotes,components,at=at)
+        require(len(es)==1 and es[0]['side']=='HOME','PT positive side')
+        require(es[0]['r18_unqualified_reference'] and es[0]['bet_authority']==0,'PT authority')
+        es[0]['signal_capture_ref']='fixture://pt/capture'
+        require(len(v55_reconcile_seven_brain_captures(es,now=at)[0])==1,'PT reconciliation')
+        require(_v55_r4_event_hold(es[0],('PREDICTION_TRACKER',es[0]['system_id'],'spreads'),quote_normal(quotes[0],at),{},at)=='R18_REFERENCE_RECIPE_NOT_HISTORICALLY_QUALIFIED','PT authority veto')
+        row['meta_margin_home']=9.
+        require(not _v55_r18_pt_events(matches,quotes,components,at=at)[0],'inconsistent PT forecast accepted')
+        row['meta_margin_home']=4.;row.pop('KEEPER')
+        require(not _v55_r18_pt_events(matches,quotes,components,at=at)[0],'incomplete PT forecast accepted')
+        return 'Independent PT direction, immutable-reference contract, reconciliation and explicit authority veto'
+    test('r18_pt_directional_producer',pt_direction)
+
     def rich():
         a=v55_live_market_rich_quote_features(quotes,now=at)['R17-ISOLATED-FIXTURE']
         require(a.get('MARKET_SPREAD_LATEST')==3.5 and a.get('MARKET_SPREAD_BOOKS')==1,'spread orientation')
         require('MARKET_SPREAD_OPEN' not in a,'invented opener')
         return 'Market Rich quote context only; no directional ML producer exercised'
     test('market_rich_quote_context',rich)
+    def rich_classifier():
+        import numpy as np
+        class FixtureClassifier:
+            classes_=[1,0]
+            def predict_proba(self,x):
+                require(x.shape==(1,2) and np.isnan(x[0,1]),'snapshot count substituted')
+                return [[0.65,0.35]]
+        spec=dict(model=FixtureClassifier(),features=['MARKET_SPREAD_LATEST','MARKET_SNAPSHOT_COUNT'],prediction_target='HOME_COVER')
+        features=dict(MARKET_SPREAD_LATEST=3.5,MARKET_SNAPSHOT_COUNT=2)
+        a=_v55_r18_market_classifier(spec,features,'spreads','HOME')
+        b=_v55_r18_market_classifier(spec,features,'spreads','AWAY')
+        require(abs(a['aggregate_reference_probability']-0.65)<1e-9 and abs(b['aggregate_reference_probability']-0.35)<1e-9,'class orientation')
+        require(a['bet_authority']==0 and a['research_only'],'authority leak')
+        return 'R18 classifier adapter exercised with synthetic estimator; actual model not replayed'
+    test('r18_market_rich_classifier_adapter',rich_classifier)
+    def market_independent():
+        class FixtureClassifier:
+            classes_=[0,1]
+            def predict_proba(self,x):return [[0.25,0.75]]
+        spec=dict(model=FixtureClassifier(),features=['MARKET_SPREAD_LATEST'],prediction_target='HOME_COVER')
+        models={'MARKET_RICH_spreads':spec}
+        manifest={'artifacts':{}}
+        report=score_snapshot(models,manifest,[],quotes,now=at,capture_model_origins=False,defer_history=True)
+        require(report['scored_market_sides']==2,'market-only quotes dropped without CFBD features')
+        require(all(r['market_only_inference'] and 'MARKET_RICH' in r['models'] for r in report['records']),'market-only scoring absent')
+        require(report['saved_historical_direction_research']['status']=='DEFERRED_TO_FINAL_RECONCILED_BOARD','history not deferred')
+        require(report['bet_authority']==0,'authority leak')
+        return 'Actual score_snapshot path with no CORE/STAT models or feature rows; both sides scored'
+    test('r18_market_independent_score_path',market_independent)
+    def readiness_test():
+        a=_v55_r18_readiness(events,quotes,{},now=at)
+        require(a['families_with_exact_current_capture']==7,'capture counts')
+        require(a['families_with_reviewed_history']==0 and a['families_with_qualified_current_edge']==0,'synthetic certification')
+        require(a['full_production_certification']=='NOT_ASSERTED_BY_THIS_AUDIT','certification leak')
+        return 'All seven exact captures alone do not certify any family'
+    test('r18_seven_brain_readiness_no_false_certification',readiness_test)
     coverage={f:{'producer':'NOT_EXERCISED','handoff_fixture':next(c['status'] for c in checks if c['test']=='handoff_'+f)} for f in sorted(BRAINS)}
     if args.audit:
         def archived():
