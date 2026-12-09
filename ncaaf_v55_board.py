@@ -315,6 +315,10 @@ def read_published_latest(*, bq_client=None, max_market_age_minutes=180):
         frame["V55_Research_Decision"]="NO_CURRENT_QUOTE__STALE"
         frame["V55_Bet_Decision"]="NO CURRENT QUOTE — STALE"
         frame["V55_Bet_Authority"]=0
+        # Nested quote-bearing JSON was not included in the old stale mask.
+        for col in ('V55_Unified_Candidates_JSON','V55_R21_Historical_Candidates_JSON',
+                    'V55_Current_Pick_Historical_Grades_JSON','V55_ML_Full_History_Shadow_JSON'):
+            if col in frame.columns:frame[col]='[]'
         # Expired publications cannot retain seemingly active qualified votes.
         for col in ("Confirm_Count","Oppose_Count"):
             if col in frame.columns: frame[col]=0
@@ -3556,3 +3560,90 @@ def apply_v55_owner_betting_policy(frame, *, now=None, enabled=None):
     status["v55_bet_authority"]=1 if status["v55_authorized_bet_rows"] else 0
     status["v55_policy_status"]="USER_DIRECTED_PROVISIONAL_BETS_PUBLISHED" if status["v55_authorized_bet_rows"] else "NO_BETS_PASSED_POLICY"
     return out,status
+
+
+# R21: read-only dashboard route for the existing authoritative publication.
+def r21_dashboard_rows(frame, meta, *, now=None):
+    """Project the verified snapshot into separate slate and candidate views.
+
+    Research rows are never bets. Expired quotes cannot appear as current even
+    if the publication itself is recent. Only published authority is displayed.
+    """
+    from datetime import timedelta
+    from ncaaf_v55_backend import V55_EXECUTION_QUOTE_MAX_AGE
+    at=now or _utcnow(); stale=meta.get('publication_status')!='PASS'
+    slate=[]; candidate=[]
+    def parse_time(x):
+        try:
+            v=datetime.fromisoformat(str(x).replace('Z','+00:00'))
+            return v.astimezone(timezone.utc) if v.tzinfo else None
+        except (ValueError,TypeError):return None
+    published=parse_time(meta.get('published_at_utc'))
+    if published is None or not -5 <= (at-published).total_seconds()/60 <= 180:stale=True
+    for r in frame.to_dict('records'):
+        gid=str(r.get('Game_ID') or r.get('game_id') or '')
+        kickoff=parse_time(r.get('Game_Start_UTC'))
+        if not kickoff or kickoff<=at:continue
+        matchup=str(r.get('Matchup') or '')
+        authorized=not stale and r.get('V55_Bet_Authority')==1
+        action=str(r.get('V55_Bet_Decision')) if authorized else ('STALE' if stale else 'NO AUTHORIZED BET')
+        slate.append({'Game time (ET)':kickoff.astimezone(__import__('zoneinfo').ZoneInfo('America/New_York')).strftime('%a %b %d %I:%M %p'),
+                      'Matchup':matchup,'Action':action,'Market':r.get('V55_Selected_Market') if authorized else None,
+                      'Pick':r.get('Selected_Team') if authorized else None,'Odds':r.get('Odds_American') if authorized else None,
+                      'Expected return':r.get('V55_Policy_EV') if authorized else None})
+        if stale:continue
+        try: items=json.loads(r.get('V55_Unified_Candidates_JSON') or '[]')
+        except (TypeError,ValueError):items=[]
+        if not isinstance(items,list):items=[]
+        reference_counts={}
+        try: details=json.loads(r.get('V55_R21_Historical_Candidates_JSON') or '[]')
+        except (TypeError,ValueError):details=[]
+        for h in details if isinstance(details,list) else []:
+            if not isinstance(h,dict):continue
+            flag=h.get('r18_direct_reference_qualification') or {}
+            if flag.get('status')!='DIRECT_REFERENCE_CURRENT_SCREEN_PASS':continue
+            key=(h.get('market'),h.get('side'),h.get('book'),h.get('line'),h.get('odds'),parse_time(h.get('quote_observed_at_utc')))
+            reference_counts[key]=reference_counts.get(key,0)+1
+        for c in items:
+            if not isinstance(c,dict) or str(c.get('game_id'))!=gid:continue
+            quote=parse_time(c.get('quote_utc')); oldest=parse_time(c.get('oldest_pair_quote_observed_at_utc'))
+            if not (oldest and quote and oldest<=quote<=at<kickoff and at-oldest<=V55_EXECUTION_QUOTE_MAX_AGE):continue
+            is_auth=authorized and c.get('bet_authority')==1
+            qualified=bool(c.get('certificate_id') and c.get('validation_basis') and int(c.get('qualified_independent_families') or 0)>0 and c.get('status') not in ('CERTIFIED_OPPOSING_SIDE_VETO',))
+            status='AUTHORIZED BET' if is_auth else 'QUALIFIED EDGE — NOT AUTHORIZED' if qualified else 'RESEARCH ONLY'
+            refkey=(c.get('market'),c.get('side'),c.get('price_book'),c.get('price_spread'),c.get('price_odds'),quote)
+            candidate.append({'Matchup':matchup,'Market':c.get('market'),'Side':c.get('team') or c.get('side'),
+                'Book':c.get('price_book'),'Line':c.get('price_spread'),'Odds':c.get('price_odds'),
+                'Brains':', '.join(c.get('origins') or []),'Status':status,'Reference screen passes (research)':reference_counts.get(refkey,0),
+                'Expected return':c.get('validated_roi') if qualified or is_auth else None,
+                'Hold':'; '.join(c.get('r4_qualification_holds') or []) or c.get('hold') or c.get('status')})
+    return slate,candidate
+
+
+def render_r21_published_board(st, frame, meta):
+    slate,candidates=r21_dashboard_rows(frame,meta)
+    st.subheader('NCAAF V5.5 — Unified Seven-Brain Board')
+    st.caption('Verified backend publication · Spread / Moneyline / Totals · Research candidates are not bets.')
+    stale=meta.get('publication_status')!='PASS' or (bool(slate) and all(x['Action']=='STALE' for x in slate))
+    if stale:st.warning('Published snapshot is stale. Current prices, signals and betting actions are hidden until a new backend publication completes.')
+    elif meta.get('r21_board_mode')=='RESEARCH_BOARD_AUTHORITY_OFF':st.info('Current research publication. Betting authority is OFF.')
+    st.caption('Published: '+str(meta.get('published_at_utc','unknown'))+' · Snapshot: '+str(meta.get('snapshot_id','unknown')))
+    q=meta.get('r21_qualification') or {}
+    cols=st.columns(5)
+    for col,label,value in zip(cols,('Upcoming games','Current candidate sides','Qualified edges (not bets)','Authorized bets','Verified historical systems'),
+        (len(slate),len(candidates),sum(x['Status']=='QUALIFIED EDGE — NOT AUTHORIZED' for x in candidates),
+         sum(x['Action'] in ('BET','STRONG BET') for x in slate),q.get('verified_reference_systems','—'))):col.metric(label,value)
+    if slate:st.dataframe(slate,use_container_width=True,hide_index=True)
+    else:st.info('No upcoming fixtures in this verified publication.')
+    if not stale:
+        st.markdown('**Qualified / authorized edges**')
+        eligible=[c for c in candidates if c['Status']!='RESEARCH ONLY']
+        if eligible:st.dataframe(eligible,use_container_width=True,hide_index=True)
+        else:st.caption('No current qualified edges in this publication.')
+        with st.expander('Any-brain candidates — research only',expanded=True):
+            research=[c for c in candidates if c['Status']=='RESEARCH ONLY']
+            if research:st.dataframe(research,use_container_width=True,hide_index=True)
+            else:st.caption('No current research candidates.')
+    if q:
+        with st.expander('Historical qualification and seven-brain reconciliation'):
+            st.json(q,expanded=False)

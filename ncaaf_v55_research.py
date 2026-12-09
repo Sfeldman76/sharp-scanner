@@ -1309,6 +1309,117 @@ def v55_validate_rolling_folds(folds, by_season, frozen_definition_sha256):
             'wins':w,'losses':l}
 
 
+
+
+def v55_assemble_existing_qualification_fragments(documents, history_keys):
+    """Join reviewed proof fields already stored across pinned original research.
+
+    The caller has checked source bytes against saved receipts. Each piece must
+    carry explicit review approval, 2026 exclusion and exact sample/definition
+    identity. Missing fields or conflicts cannot become PASS. The assembled
+    record still goes through the normal backend proof/price/EV checks.
+    No separate qualification_evidence/current.json is necessary.
+    """
+    fields=('historical_occurrences','historical_validation_audit','rolling_folds',
+            'definition_frozen_at_utc','selection_end_season','independent_preholdout_freeze_ref','locked_holdout_ref',
+            'pregame_feature_audit','multiple_testing_audit','source_independence_audit','live_recipe','reference_repricing_audit')
+    groups={}; sources=defaultdict(set); conflicts=set()
+    for name,doc in documents:
+        if not isinstance(doc,dict):continue
+        envelope_review=doc.get('operator_approved') is True and doc.get('uses_2026_outcomes') is False and (
+            doc.get('schema')=='NCAAF_V55_REVIEWED_HISTORICAL_PROOF_RELEASE_R7' or doc.get('status')=='FROZEN_OOS_QUALIFIED')
+        for field in ('records','systems','qualification_records','reviewed_systems'):
+            data=doc.get(field)
+            if isinstance(data,dict):pairs=data.items()
+            elif isinstance(data,list):pairs=[('|'.join((normal_family(x.get('family')),str(x.get('system_id') or ''),normal_market(x.get('market','spreads')))),x) for x in data if isinstance(x,dict)]
+            else:continue
+            for key,row in pairs:
+                if key not in history_keys or not isinstance(row,dict):continue
+                if row.get('operator_approved',envelope_review) is not True or row.get('uses_2026_outcomes',False if envelope_review else None) is not False:continue
+                fp=str(row.get('historical_occurrence_sha256') or ''); definition=str(row.get('live_definition_sha256') or row.get('frozen_definition_sha256') or '')
+                base=str(row.get('pinned_source_name') or ''); pin=str(row.get('pinned_source_sha256') or ''); mode=row.get('validation_type')
+                if not (len(fp)==len(definition)==len(pin)==64 and base and mode in ('HISTORICAL_FULL_RECORD','INDEPENDENT_ROLLING_FOLDS')):continue
+                # Require identical exact full historical sample and known live
+                # identity; a complete standalone reviewed proof may separately
+                # use the existing exact-subset contract.
+                expected_sample,expected_definition=history_keys[key]
+                if fp!=expected_sample or not expected_definition or definition!=expected_definition:continue
+                ident=(fp,definition,base,pin,mode)
+                if key in groups and groups[key][0]!=ident:conflicts.add(key);continue
+                rec=groups.setdefault(key,(ident,{'family':key.split('|')[0],'system_id':key.split('|')[1],
+                    'market':key.split('|')[2],'historical_occurrence_sha256':fp,'live_definition_sha256':definition,
+                    'frozen_definition_sha256':row.get('frozen_definition_sha256') or definition,
+                    'pinned_source_name':base,'pinned_source_sha256':pin,'validation_type':mode,
+                    'operator_approved':True,'uses_2026_outcomes':False}))[1]
+                if row.get('frozen_definition_sha256') and rec['frozen_definition_sha256']!=row['frozen_definition_sha256']:conflicts.add(key);continue
+                for f in fields:
+                    if f not in row or row[f] is None:continue
+                    if f in rec and rec[f]!=row[f]:conflicts.add(key)
+                    else:rec[f]=row[f]
+                sources[key].add(name)
+    out={}
+    for key,(_,rec) in groups.items():
+        if key in conflicts:continue
+        # This assembler is useful only when evidence is complete enough for
+        # the existing proof validator; it does not manufacture any audit flag.
+        common=('pregame_feature_audit','multiple_testing_audit','source_independence_audit','live_recipe','reference_repricing_audit')
+        if not all(isinstance(rec.get(f),dict) for f in common):continue
+        if rec['validation_type']=='HISTORICAL_FULL_RECORD' and not isinstance(rec.get('historical_validation_audit'),dict):continue
+        if rec['validation_type']=='INDEPENDENT_ROLLING_FOLDS' and not isinstance(rec.get('rolling_folds'),list):continue
+        out[key]=rec
+    return out,{'assembled_records':len(out),'source_documents_by_system':{k:sorted(sources[k]) for k in out},'conflicting_systems':sorted(conflicts)}
+
+def v55_verify_existing_qualification_methodology(origin, history, proof, receipts):
+    """R21: validate the existing full-history method against exact saved rows.
+
+    This is a shared research/production contract, not a new discovery or test
+    season. A passing Bayesian screen alone is not selection/vintage proof.
+    The caller must have verified all receipt bytes, not merely their labels.
+    """
+    fam,sid,mkt=origin
+    holds=set(); years=defaultdict(lambda: {'wins':0,'losses':0,'pushes':0})
+    rows=[]
+    for (year,gid),(side,line,result) in history.items():
+        if (not 2013<=int(year)<=2025 or not str(gid).strip() or
+                side not in (('OVER','UNDER') if mkt=='totals' else ('HOME','AWAY')) or
+                result not in ('WIN','LOSS','PUSH') or
+                (mkt!='h2h' and num(line) is None) or (mkt=='h2h' and line is not None)):
+            holds.add('INVALID_EXISTING_HISTORICAL_OCCURRENCE');continue
+        rows.append([int(year),str(gid),side,line,result])
+        years[str(year)][{'WIN':'wins','LOSS':'losses','PUSH':'pushes'}[result]]+=1
+    # Same approved 80% Beta(1,1) stability method, no extra holdout.
+    screen=v55_full_history_statistical_screen(years)
+    fingerprint=digest(sorted(rows))
+    if mkt!='h2h' and not screen.get('pass'):holds.add(screen.get('reason','HISTORICAL_STATISTICAL_SCREEN_FAILED'))
+    if not isinstance(proof,dict):
+        holds.add('ORIGINAL_VALIDATION_METHODOLOGY_EVIDENCE_NOT_RECOVERED')
+    else:
+        if proof.get('historical_occurrence_sha256')!=fingerprint:holds.add('METHODOLOGY_SAMPLE_HASH_MISMATCH')
+        if proof.get('uses_2026_outcomes') is not False:holds.add('UNVERIFIED_2026_OUTCOME_EXCLUSION')
+        receipt=receipts.get(str(proof.get('pinned_source_name') or ''),{})
+        if len(str(proof.get('pinned_source_sha256') or ''))!=64 or receipt.get('sha256')!=proof.get('pinned_source_sha256'):
+            holds.add('METHODOLOGY_SOURCE_BYTES_NOT_VERIFIED')
+        if proof.get('market','spreads')!=mkt:holds.add('METHODOLOGY_MARKET_MISMATCH')
+        # Reuse the original research validation contracts. Full-history evidence
+        # does not need a new freeze/holdout; a rolling proof is verified on its
+        # original sample. The backend additionally checks live recipe and price.
+        mode=proof.get('validation_type')
+        h=proof.get('historical_validation_audit') or {}
+        if mode=='HISTORICAL_FULL_RECORD' and not (h.get('status')=='PASS' and h.get('audit_ref') and h.get('discovery_controls_ref') and h.get('source_sha256')==proof.get('pinned_source_sha256') and h.get('selection_bias_reviewed') is True):
+            holds.add('EXISTING_FULL_HISTORY_VALIDATION_EVIDENCE_NOT_LINKED')
+        if mode=='INDEPENDENT_ROLLING_FOLDS':
+            fold=v55_validate_rolling_folds(proof.get('rolling_folds'),years,proof.get('frozen_definition_sha256'))
+            if not fold.get('pass'):holds.add('ORIGINAL_ROLLING_FOLD_EVIDENCE_INVALID')
+        v=proof.get('pregame_feature_audit') or {}; mult=proof.get('multiple_testing_audit') or {}; dep=proof.get('source_independence_audit') or {}; price=proof.get('reference_repricing_audit') or {}
+        if not (v.get('status')=='PASS' and v.get('source_ref') and v.get('leakage_audit_ref') and v.get('all_features_available_before_game') is True):holds.add('PREGAME_FEATURE_VINTAGE_NOT_VERIFIED')
+        if not (mult.get('status')=='PASS' and mult.get('audit_ref') and (mult.get('historical_search_adjustment_ref') if mode=='HISTORICAL_FULL_RECORD' else mult.get('selection_without_holdout_outcomes') is True)):holds.add('ORIGINAL_SELECTION_BIAS_CONTROL_NOT_VERIFIED')
+        if not (dep.get('status')=='PASS' and dep.get('audit_ref') and isinstance(dep.get('dependency_groups'),list) and any(str(x).strip() for x in dep['dependency_groups'])):holds.add('ORIGINAL_DEPENDENCY_GROUPS_NOT_VERIFIED')
+        if not (price.get('status')=='PASS' and price.get('audit_ref')):holds.add('ORIGINAL_REFERENCE_PRICE_SCOPE_NOT_VERIFIED')
+    return {'status':'PASS_EXISTING_METHODOLOGY' if not holds else 'HOLD_EXISTING_METHODOLOGY',
+            'family':fam,'system_id':sid,'market':mkt,'sample_sha256':fingerprint,
+            'sample_games':len(rows),'statistical_screen':screen,'holds':sorted(holds),
+            'repeat_discovery_or_refit':False,'bet_authority':0}
+
 def _v55_qualification_evidence(family, system_id, source_receipts, attestations, by_season=None):
     """Attestations are independently captured proof, not retrospective labels.
 

@@ -8184,6 +8184,94 @@ def read_current_cfbd_fixture_slate(bq_client, *, now=None, horizon_days=14):
     if frame.empty:raise RuntimeError('NO_CURRENT_CANONICAL_CFBD_FIXTURES:'+json.dumps(audit,sort_keys=True))
     return frame,audit
 
+
+def _v55_r21_compact_qualification(history, shadow):
+    q=(history or {}).get('r4_qualification') or {}; direct=q.get('r18_direct_historical_qualification') or {}
+    meth=q.get('r21_existing_methodology') or {}
+    return {'backend_revision':q.get('backend_revision'), 'history_status':(history or {}).get('status'),
+        'verified_reference_systems':direct.get('verified_reference_systems',0),
+        'statistically_qualified_reference_systems':direct.get('statistically_qualified_reference_systems',0),
+        'exact_definition_linked_systems':direct.get('exact_definition_linked_systems',0),
+        'current_reference_screen_passes':direct.get('current_reference_screen_passes',0),
+        'historical_proof_ready':q.get('historical_proof_ready',0),
+        'qualified_current_edges':q.get('qualified_current_edges',0),
+        'verified_methodology_count':meth.get('verified_methodology_count',0),
+        'historical_hold_counts':q.get('hold_counts',{}),
+        'exact_current_capture_counts':(shadow.get('r20_final_seven_brain_reconciliation') or {}).get('exact_current_capture_counts',{}),
+        'scored_market_sides':shadow.get('scored_market_sides',0),
+        'scored_games':shadow.get('scored_games',0)}
+
+
+def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None):
+    """Explicit research publication; no wager or authority promotion.
+
+    The COMPLETE marker is written by the existing board publisher only after
+    a DATA readback. Keep full research in the normal audit, not in BigQuery's
+    small board metadata row. A missing legacy ROI registry is not a failure
+    for a verified current research board.
+    """
+    if s(os.getenv('NCAAF_V55_BET_AUTHORITY_MODE','OFF')).upper()!='OFF':
+        raise RuntimeError('R21_RESEARCH_BOARD_REQUIRES_AUTHORITY_OFF')
+    if not rows or not shadow.get('scored_market_sides') or (history or {}).get('status')!='PINNED_HISTORY_READ' or not isinstance((history or {}).get('r4_qualification'),dict):
+        raise RuntimeError('R21_RESEARCH_BOARD_INCOMPLETE_SCORE_OR_HISTORY')
+    if audit.get('v55_bet_authority') or audit.get('v55_authorized_bet_rows') or any(r.get('V55_Bet_Authority') for r in rows):
+        raise RuntimeError('R21_RESEARCH_PUBLICATION_AUTHORITY_NONZERO')
+    from ncaaf_v55_board import publish_dataframe
+    keep=('status','production_v1_probabilities_used','v55_bet_authority','v55_authorized_bet_rows','v55_strong_bet_rows',
+          'v55_candidate_rows','v55_validated_edge_certificates','v55_authority_policy_id','v55_authority_policy_status',
+          'v55_authority_probability_basis','v55_r4_qualified_edges_at_paired_quotes','v55_authority_evaluable',
+          'v55_conflict_veto_rows','v55_unified_live_research_by_brain','v55_unified_candidate_sides','engine')
+    compact={k:audit[k] for k in keep if k in audit}
+    compact.update({'r21_board_mode':'RESEARCH_BOARD_AUTHORITY_OFF','r21_qualification':_v55_r21_compact_qualification(history,shadow),
+        'priced_games':shadow.get('scored_games',0),'v55_automatic_wager_execution':False})
+    # Reject invalid nested authority rather than merely clearing its label.
+    bygame=defaultdict(list)
+    for c in (history or {}).get('r4_candidates',[]):
+        if not isinstance(c,dict):continue
+        bygame[s(c.get('game_id'))].append({k:c.get(k) for k in ('market','side','book','line','odds','quote_observed_at_utc','kickoff_utc','components','status','eligible','holds','r18_direct_reference_qualification')})
+    display_rows=[]
+    for r in rows:
+        if r.get('V55_Bet_Decision') in ('BET','STRONG BET'):raise RuntimeError('R21_RESEARCH_ROW_HAS_BET_ACTION')
+        for c in json.loads(r.get('V55_Unified_Candidates_JSON') or '[]'):
+            if c.get('bet_authority'):raise RuntimeError('R21_RESEARCH_CANDIDATE_AUTHORITY_NONZERO')
+        display={k:v for k,v in r.items() if k not in ('V55_ML_Full_History_Shadow_JSON','V55_Current_Pick_Historical_Grades_JSON','V55_R21_Historical_Candidates_JSON')}
+        display['V55_R21_Historical_Candidates_JSON']=json.dumps(bygame.get(s(r.get('Game_ID') or r.get('game_id')),[]),sort_keys=True,allow_nan=False,default=str)
+        display_rows.append(display)
+    frame=pd.DataFrame(display_rows)
+    return publish_dataframe(frame,compact,bq_client=client,publication_type='MARKET_REFRESH')
+
+
+def _v55_r21_publish_from_completed_score(inputs, quotes, events, history, shadow, *, now, client=None):
+    """Publish the same completed audit scoring result, never re-score/refit.
+
+    Read canonical upcoming CFBD fixtures independently of the feature payload.
+    Exact current quote and game kickoff still have to agree; no invented sides.
+    """
+    if s(os.getenv('NCAAF_V55_BET_AUTHORITY_MODE','OFF')).upper()!='OFF':
+        raise RuntimeError('R21_RESEARCH_BOARD_REQUIRES_AUTHORITY_OFF')
+    if client is None:
+        from google.cloud import bigquery
+        client=bigquery.Client(project='sharplogger')
+    at=clock(now); frame,_=read_current_cfbd_fixture_slate(client,now=at,horizon_days=14)
+    boards=frame.to_dict('records'); byid={s(r.get('Game_ID')):r for r in boards}
+    valid_quotes=[]
+    for q in quotes:
+        r=byid.get(s(q.get('game_id')))
+        if r is None:continue
+        k=clock(q.get('kickoff_utc')); original=clock(r.get('Game_Start_UTC'))
+        if k is None or k!=original or k<=at:continue
+        if quote_normal(q,at) is not None:valid_quotes.append(q)
+    valid_quotes,_=v55_validate_shadow_quote_pairs(valid_quotes)
+    if not valid_quotes:raise RuntimeError('R21_NO_CURRENT_QUOTES_MATCH_CANONICAL_FIXTURE')
+    priced_ids={s(q.get('game_id')) for q in valid_quotes}
+    if priced_ids!={s(q.get('game_id')) for q in quotes}:raise RuntimeError('R21_CANONICAL_FIXTURE_OR_QUOTE_DRIFT')
+    boards=[r for r in boards if clock(r.get('Game_Start_UTC')) and clock(r['Game_Start_UTC'])>at]
+    # Same R4 final decision engine, explicitly authority OFF.
+    rows,audit=evaluate(boards,events,None,now=at,extra_quotes=valid_quotes,
+        historical_candidates=(history or {}).get('r4_candidates',[]),allow_authority=False,r4_authority_ready=False)
+    for r in rows:r['V55_R21_Priced_Game']=s(r.get('Game_ID')) in priced_ids
+    return _v55_r21_publish_research_rows(rows,audit,history,shadow,client=client)
+
 def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,log_func=None):
     """Production scanner dispatch. ONE NCAAF authority/publisher.
 
@@ -8202,8 +8290,10 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     gcs=storage_client or storage.Client()
     bq=bq_client or bigquery.Client(project='sharplogger')
     mode=s(os.environ.get('NCAAF_V55_CUTOVER_MODE','SHADOW')).upper()
-    if mode not in ('SHADOW','LIVE'):
+    if mode not in ('SHADOW','LIVE','RESEARCH_BOARD'):
         raise RuntimeError('INVALID_NCAAF_TWO_ENGINE_CUTOVER_MODE')
+    if mode=='RESEARCH_BOARD' and s(os.getenv('NCAAF_V55_BET_AUTHORITY_MODE','OFF')).upper()!='OFF':
+        raise RuntimeError('R21_RESEARCH_BOARD_REQUIRES_AUTHORITY_OFF')
 
     # Construct the two-sided upcoming fixture slate directly from canonical CFBD
     # future rows. The separate historical seven-brain and ML artifacts remain
@@ -8662,6 +8752,8 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     # LIVE is an explicit cutover, never a fallback to the old NCAAF publisher.
     # Missing original signal capture cannot be published as a deceptively
     # complete candidate board. It is safe to show a source HOLD via logs.
+    if mode=='RESEARCH_BOARD':
+        return _v55_r21_publish_research_rows(output,audit,r4_history,shadow,client=bq)
     if source_hold:
         log('[NCAAF-V55-TWO-ENGINE-LIVE-HOLD] '+str(source_hold))
         return {'status':'HOLD_NO_PUBLICATION','hold':source_hold,'authority':0}
@@ -9839,8 +9931,10 @@ def _v55_r18_read_direct_proof_sources(gcs,source_receipts,proofs,*,issues):
         if name=='CURRENT_EXECUTABLE_MINER' or uri.endswith('/library.json') or uri.endswith('/current_manifest.json'):continue
         attempted.append(name)
         try:
-            b,k=uri[5:].split('/',1);raw=gcs.bucket(b).blob(k).download_as_bytes()
+            raw=_v55_r7_read_source(gcs,source_receipts,name)
             if hashlib.sha256(raw).hexdigest()!=expected:raise ValueError('ORIGINAL_SOURCE_HASH_MISMATCH')
+            if name==V55_R12_HISTORICAL_REGISTRY_NAME and expected==V55_R12_HISTORICAL_REGISTRY_SHA:
+                _,archived=_v55_r12_historical_registry(gcs,uri[5:].split('/',1)[0]);uri=archived['uri']
             obj=json.loads(raw);records=_v55_r18_direct_reviewed_records(obj)
             if records:sources[name]={'uri':uri,'sha256':expected,'records':len(records)}
             for key,record in records.items():
@@ -9870,7 +9964,7 @@ def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, rec
         raw,_=_v55_r12_historical_registry(gcs,bucket); prior=json.loads(raw)
         for n,r in ((prior.get('source_audit') or {}).get('source_receipts') or {}).items():source_receipts.setdefault(n,r)
     except Exception:pass
-    inspected={}; errors={}; recovered={}; conflicted=set()
+    inspected={}; errors={}; recovered={}; conflicted=set(); original_documents=[]
     # The R7 source read receipts can contain previously completed review JSON
     # not present in the old registry's source list. Read only pinned JSON,
     # not replays, model fitting, or a mutable filename without a digest.
@@ -9883,9 +9977,14 @@ def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, rec
                 raw=gzip.decompress(raw)
             data=json.loads(raw)
             if not isinstance(data,dict):continue
-            receipts[name]=dict(rec)
-            inspected[name]={'uri':rec['uri'],'sha256':rec['sha256'],'schema':data.get('schema'),'status':data.get('status')}
-            found=_v55_r18_direct_reviewed_records(data)
+            resolved=dict(rec)
+            if name==V55_R12_HISTORICAL_REGISTRY_NAME and rec.get('sha256')==V55_R12_HISTORICAL_REGISTRY_SHA:
+                _,resolved=_v55_r12_historical_registry(gcs,s(rec['uri'])[5:].split('/',1)[0])
+            receipts[name]=resolved
+            inspected[name]={'uri':resolved['uri'],'sha256':resolved['sha256'],'schema':data.get('schema'),'status':data.get('status')}
+            original_documents.append((name,data))
+            complete_fields=('pregame_feature_audit','multiple_testing_audit','source_independence_audit','live_recipe','reference_repricing_audit')
+            found={k:p for k,p in _v55_r18_direct_reviewed_records(data).items() if all(isinstance(p.get(f),dict) for f in complete_fields)}
             # Existing per-system review records may be stored in an original
             # audit rather than a separate approved release. Require explicit
             # per-record approval and all existing proof-contract checks.
@@ -9895,15 +9994,28 @@ def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, rec
                 elif isinstance(rows,list):pairs=[('|'.join((family(x.get('family')),s(x.get('system_id')),market(x.get('market','spreads')))),x) for x in rows if isinstance(x,dict)]
                 else:continue
                 for k,p in pairs:
-                    if isinstance(p,dict) and isinstance(k,str) and p.get('operator_approved') is True and p.get('uses_2026_outcomes') is False and p.get('historical_occurrence_sha256') and p.get('pinned_source_name'):
+                    if isinstance(p,dict) and isinstance(k,str) and p.get('operator_approved') is True and p.get('uses_2026_outcomes') is False and p.get('historical_occurrence_sha256') and p.get('pinned_source_name') and all(isinstance(p.get(f),dict) for f in complete_fields):
                         if k in found and found[k]!=p:conflicted.add(k)
                         else:found[k]=p
             for k,p in found.items():
+                if not all(isinstance(p.get(field),dict) for field in ('pregame_feature_audit','multiple_testing_audit','source_independence_audit','live_recipe','reference_repricing_audit')):continue
                 if k in conflicted:continue
                 old=recovered.get(k,proofs.get(k))
+                if old is not None and not all(isinstance(old.get(f),dict) for f in complete_fields):
+                    old=None
                 if old is not None and old!=p:conflicted.add(k);recovered.pop(k,None)
                 else:recovered[k]=p
         except Exception as exc:errors[name]=type(exc).__name__+':'+str(exc)[:180]
+    from ncaaf_v55_research import v55_assemble_existing_qualification_fragments
+    linked={(r['family'],r['system_id'],r['market']):r.get('expected_live_definition_sha256') for r in recovery.get('records',[])}
+    scope={'|'.join(o):(sha(_v55_r4_occurrence_rows(h)),linked.get(o)) for o,h in histories.items() if (verified or {}).get(o)==h}
+    assembled,assembly_audit=v55_assemble_existing_qualification_fragments(original_documents,scope)
+    conflicted.update(assembly_audit['conflicting_systems'])
+    for k,p in assembled.items():
+        if k not in conflicted and k not in recovered:
+            existing=proofs.get(k)
+            if not existing or not all(isinstance(existing.get(f),dict) for f in ('pregame_feature_audit','multiple_testing_audit','source_independence_audit','live_recipe','reference_repricing_audit')):
+                recovered[k]=p
     for k in conflicted:proofs.pop(k,None);recovered.pop(k,None)
     # Verify any referenced original source (including CSVs) against the pinned
     # bytes before permitting the existing proof validator to consume it.
@@ -9926,7 +10038,8 @@ def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, rec
             if expected and expected!=s(p.get('live_definition_sha256') or p.get('frozen_definition_sha256')):holds.add('EXACT_LIVE_DEFINITION_CONFLICT')
             if not holds:
                 accepted[k]=p
-            else:rejected[k]=sorted(holds)
+            else:
+                rejected[k]=sorted(holds);proofs.pop(k,None)
         else:
             holds=set()
             if not link.get('expected_live_definition_sha256'):holds.add('HISTORICAL_LIVE_PREDICATE_NOT_LINKED')
@@ -9944,6 +10057,7 @@ def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, rec
     proofs.update(accepted)
     return {'status':'ORIGINAL_RESEARCH_REVIEW_EXECUTED','source_documents_verified':inspected,'source_read_errors':errors,
             'explicit_review_records_recovered':len(recovered),'complete_direct_proofs':len(accepted),'rejected_review_records':rejected,
+            'r21_original_fragment_assembly':assembly_audit,
             'conflicting_records_withheld':sorted(conflicted),'systems':gates,'standalone_current_json_required':False,'bet_authority':0}
 
 
@@ -9974,7 +10088,10 @@ def _v55_r4_read_proofs(doc,gcs,bucket):
         try:
             current_raw=store.blob(root+'qualified_independent_brains_v55_current.json').download_as_bytes()
             current=json.loads(current_raw)
-            if current.get('operator_approved') is True and current.get('status')=='FROZEN_OOS_QUALIFIED':
+            current_pin=s(os.getenv('NCAAF_V55_CURRENT_QUALIFICATION_REGISTRY_SHA256'))
+            if current_pin and hashlib.sha256(current_raw).hexdigest()!=current_pin:
+                raise ValueError('CURRENT_QUALIFICATION_REGISTRY_PIN_MISMATCH')
+            if current_pin and current.get('operator_approved') is True and current.get('status')=='FROZEN_OOS_QUALIFIED':
                 for k,v in ((current.get('source_audit') or {}).get('source_receipts') or {}).items():
                     source_receipts.setdefault(k,v)
                 for r in current.get('systems') or []:
@@ -10054,7 +10171,10 @@ def _v55_r7_read_source(gcs,receipts,name):
     if not uri.startswith('gs://') or len(expected)!=64:
         raise ValueError('R7_UNPINNED_SOURCE:'+name)
     b,k=uri[5:].split('/',1)
-    raw=gcs.bucket(b).blob(k).download_as_bytes()
+    if name==V55_R12_HISTORICAL_REGISTRY_NAME and expected==V55_R12_HISTORICAL_REGISTRY_SHA:
+        raw,_=_v55_r12_historical_registry(gcs,b)
+    else:
+        raw=gcs.bucket(b).blob(k).download_as_bytes()
     if hashlib.sha256(raw).hexdigest()!=expected:
         raise ValueError('R7_SOURCE_CHECKSUM_MISMATCH:'+name)
     return raw
@@ -10338,6 +10458,10 @@ def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipt
         if p is None:continue
         if o not in verified:issues[key]=['R7_REFERENCE_INTEGRITY_NOT_VERIFIED'];continue
         sample,holds=_v55_r4_proof_validity(p,h,o[2],receipts)
+        if not holds:
+            from ncaaf_v55_research import v55_verify_existing_qualification_methodology
+            method=v55_verify_existing_qualification_methodology(o,sample,p,receipts)
+            holds.update(method['holds'])
         if not holds:
             _,screen=_v55_r4_history_screen(sample)
             if o[2]!='h2h' and not screen['pass']:holds.add(screen['reason'])
@@ -11135,8 +11259,20 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R20_POST_PRODUCER_RECONCILIATION_ORIGINAL_EVIDENCE_REVIEW'
+        qualification['backend_revision']='R21_ARCHIVED_EVIDENCE_SHARED_METHOD_RESEARCH_PUBLICATION'
         qualification['r20_original_evidence_review']=r20_review
+        from ncaaf_v55_research import v55_verify_existing_qualification_methodology
+        method_results=[]
+        for o,h in sorted(histories.items()):
+            if o not in (r7_verified or {}) or o[2]=='h2h' or not _v55_r4_history_screen(h)[1].get('pass'):continue
+            p=proofs.get('|'.join(o)); sample=h
+            if p is not None:
+                sample,err=_v55_r4_proof_history(h,p)
+                if err:sample=h
+            method_results.append(v55_verify_existing_qualification_methodology(o,sample,p,receipts))
+        qualification['r21_existing_methodology']={'status':'EXISTING_RESEARCH_METHOD_USED_IN_PRODUCTION_COMPILER',
+            'systems':method_results,'verified_methodology_count':sum(not r['holds'] for r in method_results),
+            'no_new_discovery_or_refit':True,'standalone_proof_index_required':False,'bet_authority':0}
         qualification['r18_direct_historical_qualification']=_v55_r18_direct_reference_qualification(
             histories,r7_verified,recovery,r4_candidates,signals,verified_quotes,at=at,
             reference_receipts={'r7':r7_audit.get('receipt'),'totals_overlay':overlay_audit.get('receipt'),
@@ -11745,6 +11881,15 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
                 storage_client=storage_client,now=datetime.now(timezone.utc) if capture_model_origins else now,active_manifest=manifest)
         except Exception as exc:
             saved_history={'status':'HOLD_SAVED_HISTORICAL_LIBRARY','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0}
+    research_publication={'status':'NOT_REQUESTED','bet_authority':0}
+    if not defer_history and os.getenv('NCAAF_V55_R21_PUBLISH_RESEARCH_BOARD','0')=='1':
+        try:
+            research_publication=_v55_r21_publish_from_completed_score(inputs,quotes,combined_events,saved_history,
+                {'scored_market_sides':len(records),'scored_games':len({r['game_id'] for r in records}),
+                 'r20_final_seven_brain_reconciliation':post_capture},now=datetime.now(timezone.utc))
+        except Exception as exc:
+            research_publication={'status':'HOLD_R21_RESEARCH_BOARD_PUBLICATION','error':type(exc).__name__+':'+str(exc)[:500],'bet_authority':0}
+        print('[NCAAF-V55-R21-RESEARCH-BOARD] '+json.dumps(research_publication,sort_keys=True,default=str))
     expert_first_rows=sum(bool(r['expert_first_without_core_value']) for r in records)
     paired_games={(r['game_id'],r['market'],r['book']) for r in records}
     return {'status':'SHADOW_SCORED' if records else 'HOLD_LIVE_SCORING_INPUTS',
@@ -11756,6 +11901,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
             'saved_historical_direction_research':saved_history,
             'r4_prospective_model_capture':model_capture_audit,
             'r20_final_seven_brain_reconciliation':post_capture,
+            'r21_research_board_publication':research_publication,
             '_r10_captured_model_events':captured,
             'model_directional_shadow_candidates':model_origins,
             'model_directional_shadow_counts':dict(Counter(c['source_family'] for c in model_origins)),
@@ -12864,6 +13010,89 @@ def integration_test_main(argv=None):
         require(not proofs and r['complete_direct_proofs']==0 and 'SELECTION_BIAS_CONTROL_NOT_VERIFIED_IN_ORIGINAL_RESEARCH' in r['systems'][0]['direct_review_holds'],'reference promoted')
         return 'Regraded sample and exact hash do not manufacture historical review'
     test('r20_original_evidence_review_no_fabrication',r20_original_review_no_fake_approval)
+    def r21_methodology_and_fragments():
+        from ncaaf_v55_research import v55_verify_existing_qualification_methodology, v55_assemble_existing_qualification_fragments
+        from unittest.mock import patch
+        o=('CORE','R17_FIXTURE_CORE','spreads'); h=histories[o]; key='|'.join(o); fp=sha(_v55_r4_occurrence_rows(h)); definition=event('CORE')['frozen_definition_sha256']
+        source_bytes=b'fixture original methodology source'; pin=hashlib.sha256(source_bytes).hexdigest()
+        receipts={'method':{'sha256':pin,'uri':'gs://fixture/method.csv'}}
+        base={'historical_occurrence_sha256':fp,'live_definition_sha256':definition,'frozen_definition_sha256':definition,'pinned_source_name':'method','pinned_source_sha256':pin,'operator_approved':True,'uses_2026_outcomes':False,'market':'spreads','validation_type':'HISTORICAL_FULL_RECORD'}
+        a=dict(base,historical_validation_audit={'status':'PASS','audit_ref':'fixture://audit','discovery_controls_ref':'fixture://discovery','source_sha256':pin,'selection_bias_reviewed':True},pregame_feature_audit={'status':'PASS','source_ref':'fixture://features','leakage_audit_ref':'fixture://leakage','all_features_available_before_game':True})
+        z=dict(base,multiple_testing_audit={'status':'PASS','audit_ref':'fixture://multiple','historical_search_adjustment_ref':'fixture://adjustment'},source_independence_audit={'status':'PASS','audit_ref':'fixture://dependency','dependency_groups':['FIXTURE_CORE']},live_recipe={'role':'directional','market':'spreads','feature_parity_ref':'fixture://parity'},reference_repricing_audit={'status':'PASS','audit_ref':'fixture://price','scope':'EXACT_SIDE_LINE','reference_lines_eligible_for_repricing':True,'sides':['HOME']})
+        docs=[('a',{'records':{key:a}}),('z',{'records':{key:z}})]
+        assembled,report=v55_assemble_existing_qualification_fragments(docs,{key:(fp,definition)})
+        require(report['assembled_records']==1,'split methodology not recovered')
+        require(not v55_verify_existing_qualification_methodology(o,h,assembled[key],receipts)['holds'],'existing exact method rejected')
+        require(v55_verify_existing_qualification_methodology(o,h,None,receipts)['holds'],'missing evidence passed')
+        require(v55_verify_existing_qualification_methodology(o,h,dict(assembled[key],uses_2026_outcomes=True),receipts)['holds'],'2026 evidence accepted')
+        require(not v55_assemble_existing_qualification_fragments(docs[:1],{key:(fp,definition)})[0],'partial review promoted')
+        require(not v55_assemble_existing_qualification_fragments(docs+[('conflict',{'records':{key:dict(z,source_independence_audit={'status':'FAIL'})}})],{key:(fp,definition)})[0],'conflicting review accepted')
+        require(not v55_assemble_existing_qualification_fragments(docs,{key:(sha('other'),definition)})[0],'wrong historical sample accepted')
+        with patch.dict(os.environ,{'NCAAF_V55_R7_REVIEWED_PROOF_URI':'','NCAAF_V55_R7_REVIEWED_PROOF_SHA256':'','NCAAF_V55_R7_PUBLISH_REVIEWED_PROOFS':'0'}):
+            accepted,audit=_v55_r7_compile_reviewed_proofs(assembled,{o:h},{o:h},None,'fixture',receipts,digest=sha('history'),library_digest=sha('library'))
+        require(key in accepted and audit['accepted_proof_records']==1,'shared production compiler rejected complete fixture')
+        return 'Complete existing review fragments feed the production compiler; missing, conflicting, contaminated and mismatched evidence held. Synthetic proof only.'
+    test('r21_shared_existing_methodology_and_fragments',r21_methodology_and_fragments)
+    def r21_archive_source_resolution():
+        import base64,gzip
+        raw=gzip.decompress(base64.b85decode(_V55_R12_REGISTRY_SEED)); calls=[]
+        class Blob:
+            def __init__(self,key):self.key=key
+            def download_as_bytes(self):
+                calls.append(self.key)
+                return raw if self.key==V55_R12_HISTORICAL_REGISTRY_KEY else b'changed mutable bytes'
+        class Bucket:
+            def blob(self,key):return Blob(key)
+        class GCS:
+            def bucket(self,name):return Bucket()
+        receipts={V55_R12_HISTORICAL_REGISTRY_NAME:{'uri':'gs://fixture/research/ncaaf/v55/'+V55_R12_HISTORICAL_REGISTRY_NAME,'sha256':V55_R12_HISTORICAL_REGISTRY_SHA}}
+        from unittest.mock import patch
+        with patch.dict(os.environ,{'NCAAF_V55_R12_PINNED_REGISTRY_URI':''}):
+            require(_v55_r7_read_source(GCS(),receipts,V55_R12_HISTORICAL_REGISTRY_NAME)==raw,'original archive not read')
+            require(calls==[V55_R12_HISTORICAL_REGISTRY_KEY],'mutable original registry accessed')
+            try:_v55_r7_read_source(GCS(),{V55_R12_HISTORICAL_REGISTRY_NAME:dict(receipts[V55_R12_HISTORICAL_REGISTRY_NAME],sha256=sha('wrong'))},V55_R12_HISTORICAL_REGISTRY_NAME)
+            except ValueError:pass
+            else:raise AssertionError('hash mismatch accepted')
+        require(hashlib.sha256(raw).hexdigest()==V55_R12_HISTORICAL_REGISTRY_SHA,'archive bytes drifted')
+        return 'Existing embedded original archive is read at its checksum-addressed URI; a changed mutable registry is not trusted.'
+    test('r21_archive_pin_resolution',r21_archive_source_resolution)
+    def r21_research_publication_and_board():
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        import google.cloud as cloud
+        import ncaaf_v55_board as boardmod
+        import ncaaf_v55_backend as backendmod
+        class FakeBQ:
+            def __init__(self):self.rows=[];self.calls=[]
+            def insert_rows_json(self,table,rows,row_ids=None):
+                self.calls.append(rows[0]['record_kind']); self.rows.extend(dict(x) for x in rows);return []
+            def query(self,q,job_config=None):
+                self.calls.append('READ'); chosen=self.rows if "record_kind='DATA'" not in q else [x for x in self.rows if x['record_kind']=='DATA']
+                # read_published_latest uses COMPLETE subquery, so the newest full pair is returned.
+                return SimpleNamespace(result=lambda:[SimpleNamespace(**x) for x in chosen])
+        fake_module=SimpleNamespace(QueryJobConfig=lambda **kw:kw,ScalarQueryParameter=lambda *a:a)
+        fake=FakeBQ(); fixture=pd.DataFrame([{'Game_ID':'R17-ISOLATED-FIXTURE','Game_Start_UTC':kick,'Home_Team':'Home','Away_Team':'Away','Matchup':'Away @ Home'}])
+        e=event('CORE'); h={'status':'PINNED_HISTORY_READ','r4_qualification':{'backend_revision':'R21_TEST','historical_proof_ready':0},'r4_candidates':candidates([e])[1]}
+        shadow={'scored_market_sides':2,'scored_games':1,'r20_final_seven_brain_reconciliation':{'exact_current_capture_counts':{'CORE':1}}}
+        with patch.dict(os.environ,{'NCAAF_V55_BET_AUTHORITY_MODE':'OFF'}),patch.object(cloud,'bigquery',fake_module,create=True),patch.object(boardmod,'_ensure_table',lambda client:None),patch.object(boardmod,'_utcnow',lambda:at),patch.object(sys.modules[__name__],'read_current_cfbd_fixture_slate',lambda client,**kwargs:(fixture,{})):
+            result=_v55_r21_publish_from_completed_score([],quotes,[e],h,shadow,now=at,client=fake)
+            require(result['status']=='PASS' and result['authorized_bets']==0 and fake.calls==['DATA','READ','COMPLETE'],'publication sequencing or authority leak')
+            frame,meta=boardmod.read_published_latest(bq_client=fake)
+            require(meta['r21_board_mode']=='RESEARCH_BOARD_AUTHORITY_OFF' and meta['publication_status']=='PASS','snapshot readback failed')
+            slate,view=boardmod.r21_dashboard_rows(frame,meta,now=at)
+            require(len(slate)==1 and len(view)==1 and view[0]['Status']=='RESEARCH ONLY','research candidate display failed')
+            stale_slate,stale_view=boardmod.r21_dashboard_rows(frame,meta,now=at+timedelta(hours=4))
+            require(not stale_view and stale_slate[0]['Action']=='STALE','expired publication visible')
+            # Publication reader also masks stale nested research payloads.
+            with patch.object(boardmod,'_utcnow',lambda:at+timedelta(hours=4)):
+                stale_frame,stale_meta=boardmod.read_published_latest(bq_client=fake)
+                require(stale_meta['publication_status']=='STALE_MARKET' and stale_frame.iloc[0]['V55_Unified_Candidates_JSON']=='[]','stale nested quote data retained')
+            with patch.dict(os.environ,{'NCAAF_V55_BET_AUTHORITY_MODE':'ON'}):
+                try:_v55_r21_publish_from_completed_score([],quotes,[e],h,shadow,now=at,client=fake)
+                except RuntimeError:pass
+                else:raise AssertionError('authority ON allowed in research publisher')
+        return 'Mock BigQuery DATA/readback/COMPLETE, actual board reader, research-only rendering and stale masking; no live writes.'
+    test('r21_research_publication_and_board_readback',r21_research_publication_and_board)
     coverage={f:{'producer':'NOT_EXERCISED','handoff_fixture':next(c['status'] for c in checks if c['test']=='handoff_'+f)} for f in sorted(BRAINS)}
     if args.audit:
         def archived():
@@ -12882,7 +13111,7 @@ def integration_test_main(argv=None):
             return {'audit_created_at':doc.get('created_at_utc'),'audit_revision':q.get('backend_revision'),'traced_picks':len(trace['picks']),'not_a_producer_replay':True}
         test('archived_original_capture_handoff',archived)
     failures=sum(c['status']=='FAIL' for c in checks)
-    report=dict(schema='R17_ISOLATED_INTEGRATION_TEST_V1',status='FAIL' if failures else 'PASS_HANDOFF_TESTS_ONLY',checks=checks,by_family=coverage,full_integration='NOT_EXERCISED',bet_authority=0,live_writes=0,limitations=['No producer end-to-end execution, live data connectivity, reviewed proof positive path or board publication tested.','Synthetic fixtures cannot certify real signals or qualification.'])
+    report=dict(schema='R17_ISOLATED_INTEGRATION_TEST_V1',status='FAIL' if failures else 'PASS_HANDOFF_TESTS_ONLY',checks=checks,by_family=coverage,full_integration='NOT_EXERCISED',bet_authority=0,live_writes=0,limitations=['No live producer end-to-end execution or actual cloud connectivity; positive proof and board publication tests use isolated fixtures.','Synthetic fixtures cannot certify real signals or qualification.'])
     output=json.dumps(report,indent=2,sort_keys=True)
     if args.out:
         if '://' in args.out:raise ValueError('LOCAL_OUTPUT_ONLY')
@@ -12892,6 +13121,12 @@ def integration_test_main(argv=None):
 
 
 if __name__=='__main__':
+    if len(sys.argv)>1 and sys.argv[1]=='refresh-research-board':
+        os.environ['NCAAF_V55_CUTOVER_MODE']='RESEARCH_BOARD'
+        os.environ['NCAAF_V55_BET_AUTHORITY_MODE']='OFF'
+        result=run_backend_refresh()
+        print(json.dumps(result,sort_keys=True,default=str))
+        raise SystemExit(0 if result.get('status')=='PASS' else 1)
     if len(sys.argv)>1 and sys.argv[1]=='integration-test':
         raise SystemExit(integration_test_main(sys.argv[2:]))
     if len(sys.argv)>1 and sys.argv[1]=='recover-cfbd-sources':

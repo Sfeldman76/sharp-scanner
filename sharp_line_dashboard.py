@@ -49342,12 +49342,23 @@ def _render_ncaaf_fast_prediction_ui(df_moves_raw, label, *, selected_picks=None
     print(f"[NCAAF-PROD-V2-FAST-UI] games={len(view)} spread_predictions={int(view['Spr Prob'].notna().sum())} h2h_predictions={int(view['H2H Prob'].notna().sum())} total_predictions={int(view['Tot Prob'].notna().sum())} candidates={candidate_n} bets={bet_n} strong_bets={strong_n} h2h_model_only={h2h_n} production_games={prod_n} miner_qualified={_miner_qualified} miner_evaluable={_miner_evaluable} miner_triggers={_miner_triggers} production_contract={live_info.get('production_contract','MISSING')} policy=NCAAF_PRODUCTION_BETTING_V2_1_STRONG_VALIDATED_MINER_ONLY generic_autofs=RETIRED multi_head_runtime=RETIRED rich_market_render=FALSE probability_blend=NONE spread_model=FROZEN_SEPARATE h2h_model=FROZEN_SEPARATE totals_model=FROZEN_SEPARATE")
 
 
+# R21: cache only verified backend publications, never synthesize a pick.
+@st.cache_data(ttl=60,show_spinner=False)
+def _r21_read_published_board_cached():
+    from ncaaf_v55_board import read_published_latest
+    return read_published_latest()
+
 # V55_BACKEND_AT_ACTUAL_NCAAF_ENTRY_V3 — UI only; backend authority unchanged.
 _ncaaf_legacy_fast_render_before_v55_v3 = _render_ncaaf_fast_prediction_ui
 def _render_ncaaf_fast_prediction_ui(*_v55_args, **_v55_kwargs):
     """Actual existing NCAAF route now reads the verified V5.5 publication."""
-    from ncaaf_v55_dashboard_route_v3 import render_published_v55_board
-    return render_published_v55_board(st)
+    from ncaaf_v55_board import read_published_latest, render_r21_published_board
+    try:
+        frame,meta=_r21_read_published_board_cached()
+    except Exception as exc:
+        st.warning('Verified NCAAF board unavailable: '+type(exc).__name__+': '+str(exc)[:240])
+        return
+    return render_r21_published_board(st,frame,meta)
 # END V55_BACKEND_AT_ACTUAL_NCAAF_ENTRY_V3
 
 def render_scanner_tab(label, sport_key, container, force_reload=False):
@@ -51628,7 +51639,7 @@ if not HEADLESS:
     )
     if str(sport).upper().strip() == "NCAAF" and market_choice == "ncaaf_production_weekly":
         st.sidebar.caption(
-            "WHEN: once each week after prior games settle / the new slate is ready. Reuses the frozen Production V1 CORE models, settles immutable prospective locks, refreshes the current slate and live qualified system triggers, and applies the current CORE-first Bet Authority. It does NOT refit CORE, rerun research, republish the production contract, or promote anything. Market moves continue to refresh through the background scanner after this run."
+            "Weekly maintenance is separate from the unified V5.5 seven-brain board. Current board publication is performed by the backend; research candidates remain separate from qualified and authorized edges. A stale board requires a new verified backend publication, not a UI-side prediction or authority override."
         )
     elif str(sport).upper().strip() == "NCAAF" and market_choice == "ncaaf_research_heavy":
         st.sidebar.caption(
