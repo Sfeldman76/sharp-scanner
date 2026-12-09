@@ -1353,7 +1353,8 @@ def normalize_v55_producer_events(raw_events, board_rows, qualified_registry, *,
             holds['FROZEN_RULE_ID_NOT_VERIFIED']+=1;continue
         research_only=rule.get('historical_screen_only') is True
         reference=reference_quote and research_only and (
-            (fam,sid) in V55_EXPERT_REFERENCE_RULES or rule.get('saved_directional_catalog') is True)
+            (fam,sid) in V55_EXPERT_REFERENCE_RULES or rule.get('saved_directional_catalog') is True
+            or (rule.get('r20_exact_builtin_research_rule') is True and fam=='BIG_AL' and sid in ('BigAl_CF1_Week2Home42Win','BigAl_CF2_LateSeasonRevengeDog','BigAl_CF3_Fade19PlusFavoriteUpsetLoss')))
         if reference_quote and not reference:
             holds['RULE_NOT_ELIGIBLE_FOR_RESEARCH_REFERENCE']+=1;continue
         pathi_key=fam=='PATHI' and (
@@ -1456,6 +1457,8 @@ def normalize_v55_producer_events(raw_events, board_rows, qualified_registry, *,
             out[-1].update(bet_authority=0,research_reference_quote=True)
             if rule.get('saved_directional_catalog') is True:
                 out[-1]['saved_directional_catalog']=True
+            if rule.get('r20_exact_builtin_research_rule') is True:
+                out[-1]['r20_exact_builtin_research_rule']=True
         if pathi_key:
             out[-1]['trigger_opening_spread']=opener
     return out,{'status':'PROSPECTIVE_RULE_FIRINGS_PREPARED' if out else 'NO_VERIFIED_PROSPECTIVE_RULE_FIRINGS',
@@ -6931,6 +6934,10 @@ def _v55_saved_expert_recipes(storage_client,bucket,utils):
     # the saved cache cannot be read for this invocation.
     for identity in V55_EXPERT_REFERENCE_RULES:
         rules.setdefault(identity,False)
+    # All three implemented exact Big Al flags must be evaluated independently.
+    # Missing current-cache occurrences do not make a real CFBD evaluation impossible.
+    for sid in allowed['BIG_AL']:
+        rules.setdefault(('BIG_AL',sid),False)
     recipes={}
     for (fam,sid),saved in sorted(rules.items()):
         recipe={'family':fam,'id':sid,'signal':sid,'signal_type':'FLAG','direction':'PLAY_ON',
@@ -6939,6 +6946,8 @@ def _v55_saved_expert_recipes(storage_client,bucket,utils):
         # Keep the two existing research rule hashes stable.
         if saved and (fam,sid) not in V55_EXPERT_REFERENCE_RULES:
             recipe['saved_directional_catalog']=True
+        if fam=='BIG_AL' and sid in allowed['BIG_AL'] and (fam,sid) not in V55_EXPERT_REFERENCE_RULES and not saved:
+            recipe['r20_exact_builtin_research_rule']=True
         recipes[(fam,sid)]=dict(recipe,report_sha256=sha(recipe))
     audit.update(research_rule_ids=[fam+'|'+sid for fam,sid in recipes],held_rules=holds,
                  bet_authority=0)
@@ -7225,6 +7234,44 @@ def run_v55_prospective_producer_pass(board, book_quotes, feature_rows, *,
     return unique,audit
 
 
+def _v55_r20_reference_capture_valid(ev):
+    """Accept persisted PT/MR *research* captures, not executable proof."""
+    if (ev.get('r18_unqualified_reference') is not True or ev.get('research_only') is not True
+            or ev.get('research_reference_quote') is not True or ev.get('bet_authority') != 0
+            or ev.get('qualification_level') != 'HISTORICAL_SCREEN_ONLY'
+            or ev.get('original_event_created_prospectively') is not True
+            or ev.get('prospective_evaluation_after_quote') is not True
+            or len(s(ev.get('frozen_definition_sha256'))) != 64):return False
+    source=s(ev.get('source_capture_ref')); fam=family(ev.get('source_family')); mk=market(ev.get('market'))
+    side=s(ev.get('side')).upper(); sys=s(ev.get('system_id')); line=num(ev.get('line'))
+    observed=clock(ev.get('signal_observed_at_utc')); quoted=clock(ev.get('quote_observed_at_utc'))
+    if not observed or not quoted or not timedelta(0)<=observed-quoted<=V55_EXECUTION_QUOTE_MAX_AGE:return False
+    if fam=='PREDICTION_TRACKER' and ev.get('producer')==V55_R18_PT_PRODUCER:
+        if mk not in ('spreads','h2h') or side not in ('HOME','AWAY') or not source.startswith('gs://') or '/prediction_tracker/' not in source or not source.rsplit('#',1)[-1].isdigit():return False
+        vals=ev.get('forecast_components') or {}; expected={'PI_RATE_BIAS','KEEPER','ESPN_FPI','MASSEY','SAGARIN_PREDICTOR'}
+        if not isinstance(vals,dict) or set(vals)!=expected:return False
+        available=[num(v) for v in vals.values() if num(v) is not None]; n=len(available)
+        if n<3 or num(ev.get('available_component_count'))!=n:return False
+        if sys!=('PT_CURRENT_FIVE_EQUAL_WEIGHT_DIRECTION_V1' if n==5 else 'PT_STABLE5_MIN3_AVAILABLE_SHADOW_DIRECTION_V1'):return False
+        try:
+            from ncaaf_v55_research import PT_STABLE_FIVE_SHADOW_SOURCES
+            definition=sha((V55_R18_PT_PRODUCER,sys,sorted(PT_STABLE_FIVE_SHADOW_SOURCES.items()),mk,'CURRENT_QUOTE_POINT_DIRECTION'))
+        except Exception:return False
+        if ev['frozen_definition_sha256']!=definition:return False
+        forecast=sum(available)/n; actual=num(ev.get('forecast_home_margin')); edge=num(ev.get('forecast_point_edge'))
+        if actual is None or edge is None or abs(forecast-actual)>1e-5 or (mk=='spreads' and line is None):return False
+        implied=(forecast if side=='HOME' else -forecast)+(line if mk=='spreads' else 0.)
+        return implied>1e-7 and abs(implied-edge)<1e-5 and len(s(ev.get('pt_forecast_row_sha256')))==64
+    if fam=='MARKET_RICH' and ev.get('producer')==V55_R18_MARKET_PRODUCER:
+        if mk not in ('spreads','totals') or side not in (('HOME','AWAY') if mk=='spreads' else ('OVER','UNDER')):return False
+        h=s(ev.get('model_artifact_sha256')); ref=num(ev.get('reference_line')); prob=num(ev.get('reference_probability'))
+        return bool(sys=='MARKET_RICH_REFERENCE_'+mk.upper() and len(h)==64 and source.startswith('gs://') and source.endswith('#'+h)
+            and ev.get('feature_vintage_certified') is False and ref is not None and line is not None
+            and abs((-line if mk=='spreads' and side=='AWAY' else line)-ref)<1e-7 and prob is not None and .5<prob<=1
+            and isinstance(ev.get('model_input_values'),dict) and bool(ev['model_input_values']) and isinstance(ev.get('missing_features'),list))
+    return False
+
+
 def read_recent_v55_prospective_captures(storage_client, bucket, *, now=None,
                                          hours=24, max_objects=300,
                                          include_reference_quotes=False):
@@ -7269,12 +7316,14 @@ def read_recent_v55_prospective_captures(storage_client, bucket, *, now=None,
                     or (ev.get('producer')==V55_HISTORICAL_EXPERT_PRODUCER_TAG
                         and ev.get('research_reference_quote') is True
                         and ((fam,s(ev.get('system_id'))) in V55_EXPERT_REFERENCE_RULES
+                             or (ev.get('r20_exact_builtin_research_rule') is True and fam=='BIG_AL' and s(ev.get('system_id')) in ('BigAl_CF1_Week2Home42Win','BigAl_CF2_LateSeasonRevengeDog','BigAl_CF3_Fade19PlusFavoriteUpsetLoss'))
                              or (ev.get('saved_directional_catalog') is True
                                  and ((fam=='BIG_AL' and s(ev.get('system_id')).startswith(
                                      ('BigAl_CF1_','BigAl_CF2_','BigAl_CF3_')))
                                       or (fam=='PATHI' and s(ev.get('system_id')) in
                                           V55_PATHI_MOVEMENT_RECIPE_IDS))))
                         and (fam!='PATHI' or num(ev.get('trigger_opening_spread')) is not None))))
+            reference_quote=reference_quote or (include_reference_quotes and _v55_r20_reference_capture_valid(ev))
             if (fam not in BRAINS or not ident or capture!=uri+'#'+ident
                 or not quote_ref or not truth(ev.get('direction_verified'))
                 or not signal_time or not quote_time or not kickoff
@@ -8443,7 +8492,9 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
                     spec=joblib.load(io.BytesIO(blob))
                     if list(spec.get('features',[]))!=list(ref.get('features',[])):
                         raise ValueError('ML_ARTIFACT_FEATURE_SCHEMA_MISMATCH:'+name)
-                    if spec.get('bet_authority')!=0 or spec.get('forward_eligible') is not False:
+                    if name.startswith('MARKET_RICH_'):
+                        spec=_v55_r20_market_artifact_contract(spec,ref,md,name)
+                    elif spec.get('bet_authority')!=0 or spec.get('forward_eligible') is not False:
                         raise ValueError('ML_SHADOW_ONLY_ARTIFACT_REQUIRED:'+name)
                     specs[name]=spec
                 except Exception as exc:
@@ -8486,6 +8537,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
             r4_history=v55_saved_history_live_research(signals,shadow.get('model_directional_shadow_candidates',[]),verified_quotes=verified_pairs,storage_client=gcs,
                                                      boards=board_rows,now=datetime.now(timezone.utc),active_manifest=active_manifest)
         except Exception as exc:r4_history={'status':'HOLD_SAVED_HISTORICAL_LIBRARY','error':type(exc).__name__+':'+str(exc)[:180]}
+    shadow['saved_historical_direction_research']=r4_history
     r4_active=r4_history.get('status')=='PINNED_HISTORY_READ' and isinstance(r4_history.get('r4_qualification'),dict)
     if r4_active:
         final_rows,final_audit=evaluate(board_rows,signals,registry,extra_quotes=extra_quotes+qrows,
@@ -9804,6 +9856,97 @@ def _v55_r18_read_direct_proof_sources(gcs,source_receipts,proofs,*,issues):
             'conflicting_records_withheld':sorted(blocked),'required_current_json':False}
 
 
+def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, recovery, proofs, receipts, *, bucket):
+    """Read original pinned research evidence directly, not a mandatory alias.
+
+    R7 regrading/identity is not evidence of selection controls or feature vintage.
+    Explicit complete prior reviews can be recovered from any already-pinned
+    research JSON; never synthesize approval or trust an unbound PASS label.
+    Return specific gate results for all verified statistical candidates.
+    """
+    source_receipts=dict(doc.get('source_sha256') or {})
+    source_receipts.update((bundle or {}).get('source_receipts') or {})
+    try:
+        raw,_=_v55_r12_historical_registry(gcs,bucket); prior=json.loads(raw)
+        for n,r in ((prior.get('source_audit') or {}).get('source_receipts') or {}).items():source_receipts.setdefault(n,r)
+    except Exception:pass
+    inspected={}; errors={}; recovered={}; conflicted=set()
+    # The R7 source read receipts can contain previously completed review JSON
+    # not present in the old registry's source list. Read only pinned JSON,
+    # not replays, model fitting, or a mutable filename without a digest.
+    for name,rec in sorted(source_receipts.items()):
+        if not isinstance(rec,dict) or not s(rec.get('uri')).endswith(('.json','.json.gz')):continue
+        try:
+            raw=_v55_r7_read_source(gcs,source_receipts,name)
+            if rec['uri'].endswith('.gz'):
+                import gzip
+                raw=gzip.decompress(raw)
+            data=json.loads(raw)
+            if not isinstance(data,dict):continue
+            receipts[name]=dict(rec)
+            inspected[name]={'uri':rec['uri'],'sha256':rec['sha256'],'schema':data.get('schema'),'status':data.get('status')}
+            found=_v55_r18_direct_reviewed_records(data)
+            # Existing per-system review records may be stored in an original
+            # audit rather than a separate approved release. Require explicit
+            # per-record approval and all existing proof-contract checks.
+            for field in ('records','systems','qualification_records','reviewed_systems'):
+                rows=data.get(field)
+                if isinstance(rows,dict):pairs=rows.items()
+                elif isinstance(rows,list):pairs=[('|'.join((family(x.get('family')),s(x.get('system_id')),market(x.get('market','spreads')))),x) for x in rows if isinstance(x,dict)]
+                else:continue
+                for k,p in pairs:
+                    if isinstance(p,dict) and isinstance(k,str) and p.get('operator_approved') is True and p.get('uses_2026_outcomes') is False and p.get('historical_occurrence_sha256') and p.get('pinned_source_name'):
+                        if k in found and found[k]!=p:conflicted.add(k)
+                        else:found[k]=p
+            for k,p in found.items():
+                if k in conflicted:continue
+                old=recovered.get(k,proofs.get(k))
+                if old is not None and old!=p:conflicted.add(k);recovered.pop(k,None)
+                else:recovered[k]=p
+        except Exception as exc:errors[name]=type(exc).__name__+':'+str(exc)[:180]
+    for k in conflicted:proofs.pop(k,None);recovered.pop(k,None)
+    # Verify any referenced original source (including CSVs) against the pinned
+    # bytes before permitting the existing proof validator to consume it.
+    for name in sorted({s(p.get('pinned_source_name')) for p in recovered.values()}):
+        if name in receipts:continue
+        try:
+            _v55_r7_read_source(gcs,source_receipts,name);receipts[name]=dict(source_receipts[name])
+        except Exception as exc:errors['review_source:'+name]=type(exc).__name__+':'+str(exc)[:180]
+    links={(r['family'],r['system_id'],r['market']):r for r in recovery.get('records',[])}
+    accepted={}; rejected={}; gates=[]
+    for o,h in sorted(histories.items()):
+        k='|'.join(o); link=links.get(o,{})
+        if o not in (verified or {}) or verified[o]!=h:continue
+        _,screen=_v55_r4_history_screen(h)
+        if not screen.get('pass') or o[2]=='h2h':continue
+        p=recovered.get(k,proofs.get(k)); r=((bundle or {}).get('records') or {}).get(k,{})
+        if p is not None:
+            subset,holds=_v55_r4_proof_validity(p,h,o[2],receipts)
+            expected=s(link.get('expected_live_definition_sha256'))
+            if expected and expected!=s(p.get('live_definition_sha256') or p.get('frozen_definition_sha256')):holds.add('EXACT_LIVE_DEFINITION_CONFLICT')
+            if not holds:
+                accepted[k]=p
+            else:rejected[k]=sorted(holds)
+        else:
+            holds=set()
+            if not link.get('expected_live_definition_sha256'):holds.add('HISTORICAL_LIVE_PREDICATE_NOT_LINKED')
+            fv=r.get('saved_prior_selection_evidence') or {}
+            if fv.get('feature_vintage_certified') is not True:holds.add('PREGAME_FEATURE_VINTAGE_NOT_VERIFIED_IN_ORIGINAL_RESEARCH')
+            if r.get('selection_bias_certified') is not True:holds.add('SELECTION_BIAS_CONTROL_NOT_VERIFIED_IN_ORIGINAL_RESEARCH')
+            if r.get('source_independence_certified') is not True:holds.add('DEPENDENCY_REVIEW_NOT_VERIFIED_IN_ORIGINAL_RESEARCH')
+            if r.get('reference_not_original_executable_price') is not False:holds.add('ORIGINAL_REFERENCE_PRICE_SCOPE_NOT_REVIEWED')
+            holds.add('NO_COMPLETE_APPROVED_ORIGINAL_REVIEW_RECORD')
+        gates.append({'family':o[0],'system_id':o[1],'market':o[2],'sample_sha256':sha(_v55_r4_occurrence_rows(h)),
+                      'definition_sha256':link.get('expected_live_definition_sha256'),'direct_review_holds':sorted(holds),
+                      'verified_historical_grades':True,'statistical_screen_pass':True,'complete_proof_contract':not holds})
+    # Existing R7 compiler validates all reviews again, including price scope,
+    # ML odds and combination dependencies. Never publish current.json here.
+    proofs.update(accepted)
+    return {'status':'ORIGINAL_RESEARCH_REVIEW_EXECUTED','source_documents_verified':inspected,'source_read_errors':errors,
+            'explicit_review_records_recovered':len(recovered),'complete_direct_proofs':len(accepted),'rejected_review_records':rejected,
+            'conflicting_records_withheld':sorted(conflicted),'systems':gates,'standalone_current_json_required':False,'bet_authority':0}
+
+
 def _v55_r4_read_proofs(doc,gcs,bucket):
     """Read existing proof; never write current.json or infer approval."""
     root='research/ncaaf/v55/';store=gcs.bucket(bucket);issues={};proofs={};receipts={};proof_sha=None
@@ -10972,7 +11115,9 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
         signals,excluded_model_captures=_v55_r12_reconcile_model_captures(signals,recipe_audit)
         if recipe_overlay:histories.update(recipe_overlay)
         results,truncated,unmatched=_v55_r16_exact_history_combinations(histories,signals,verified_quotes,at=at)
+        r20_review={'status':'HOLD_R7_VERIFIED_REFERENCE_REQUIRED','bet_authority':0}
         if r7_bundle is not None and r7_verified is not None:
+            r20_review=_v55_r20_original_evidence_review(gcs,doc,r7_bundle,histories,r7_verified,recovery,proofs,receipts,bucket=bucket)
             proofs,r7_review=_v55_r7_compile_reviewed_proofs(proofs,histories,r7_verified,gcs,bucket,receipts,
                 digest=digest,library_digest=current_digest,r9_prices=r9_prices)
         # Reviewed exact-definition proofs can link any family, but only when the proof
@@ -10990,7 +11135,8 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R19_SHARED_PRODUCERS_DIRECT_EVIDENCE'
+        qualification['backend_revision']='R20_POST_PRODUCER_RECONCILIATION_ORIGINAL_EVIDENCE_REVIEW'
+        qualification['r20_original_evidence_review']=r20_review
         qualification['r18_direct_historical_qualification']=_v55_r18_direct_reference_qualification(
             histories,r7_verified,recovery,r4_candidates,signals,verified_quotes,at=at,
             reference_receipts={'r7':r7_audit.get('receipt'),'totals_overlay':overlay_audit.get('receipt'),
@@ -11015,6 +11161,13 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
         if os.getenv('NCAAF_V55_R8_COMPONENT_QUALIFICATION','0')=='1':
             if r7_bundle is None or r7_verified is None:raise ValueError('R8_PINNED_R7_REQUIRED')
             qualification['r8_component_evidence']=_v55_r8_persist_component_evidence(r7_bundle,{o:h for o,h in histories.items() if '|'.join(o) in r7_bundle['records']},{o:h for o,h in r7_verified.items() if '|'.join(o) in r7_bundle['records']},r7_audit['receipt'],gcs,bucket)
+        qualification['r20_historical_recipe_inventory']={
+            'prediction_tracker':{'saved_systems':[{'system_id':o[1],'market':o[2],'statistical_screen':_v55_r4_history_screen(h)[1]} for o,h in histories.items() if o[0]=='PREDICTION_TRACKER'],
+                'live_systems':sorted({s(e.get('system_id')) for e in observed_signals if family(e.get('source_family'))=='PREDICTION_TRACKER'}),
+                'historical_average_not_current_five_recipe':True,'aliasing_permitted':False},
+            'expert':{'historical_directional_and_context_records':[{'family':o[0],'system_id':o[1],'market':o[2],'statistical_screen':_v55_r4_history_screen(h)[1],
+                'role':'DIRECTIONAL_FLAG' if (o[0]=='BIG_AL' and o[1] in ('BigAl_CF1_Week2Home42Win','BigAl_CF2_LateSeasonRevengeDog','BigAl_CF3_Fade19PlusFavoriteUpsetLoss')) or (o[0]=='PATHI' and o[1] in V55_PATHI_MOVEMENT_RECIPE_IDS) else 'CONTEXT_NOT_INDEPENDENT_VOTE'} for o,h in histories.items() if o[0] in ('BIG_AL','PATHI')],
+                'exact_predicate_certification_requires_original_recipe':True},'bet_authority':0}
         qualification['r7_reference_qualification']=r7_audit
         qualification['r7_reviewed_proof_release']=r7_review
         qualification['r10_production_qualification']={'status':'REVIEWED_PROOFS_AVAILABLE' if proofs else 'HOLD_NO_SUPPORTED_REVIEWED_PROOFS',
@@ -11058,6 +11211,25 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             'truncated':truncated,'by_family':dict(Counter(k[0] for k in histories)),
             'unmatched_proposals':dict(unmatched),
             'limitations':doc['limitations'],'results':results,'bet_authority':0}
+
+
+def _v55_r20_market_artifact_contract(spec, ref, manifest, name):
+    """Check actual V3 historical classifier publisher schema; no authority inference."""
+    if not isinstance(spec,dict) or not isinstance(ref,dict):raise ValueError('MARKET_ARTIFACT_NOT_MAPPING')
+    if manifest.get('registry_policy')!='ML_SHADOW_ONLY_NO_BET_AUTHORITY' or manifest.get('bet_authority')!=0 or ref.get('forward_eligible') is not False:
+        raise ValueError('MARKET_MANIFEST_SHADOW_POLICY_MISMATCH')
+    if ('bet_authority' in spec and spec['bet_authority']!=0) or ('forward_eligible' in spec and spec['forward_eligible'] is not False):
+        raise ValueError('MARKET_ARTIFACT_EXPLICIT_AUTHORITY_CONFLICT')
+    target=name.removeprefix('MARKET_RICH_'); expected={'spreads':'HOME_COVER','h2h':'HOME_WIN','totals':'OVER'}.get(target)
+    cols=spec.get('features'); model=spec.get('model')
+    if not expected or spec.get('prediction_target')!=expected:raise ValueError('MARKET_ARTIFACT_TARGET_MISMATCH')
+    if spec.get('source')!='HISTORICAL_SCORES_WITH_FEATURES_STAGE1_V52':raise ValueError('MARKET_ARTIFACT_SOURCE_MISMATCH')
+    if not isinstance(cols,list) or not cols or len(set(cols))!=len(cols) or cols!=ref.get('features'):
+        raise ValueError('MARKET_ARTIFACT_FEATURE_SCHEMA_MISMATCH')
+    if not callable(getattr(model,'predict_proba',None)) or set(getattr(model,'classes_',()))!={0,1}:
+        raise ValueError('MARKET_ARTIFACT_CLASSIFIER_CONTRACT_MISMATCH')
+    if getattr(model,'n_features_in_',len(cols))!=len(cols):raise ValueError('MARKET_ARTIFACT_ESTIMATOR_FEATURE_COUNT_MISMATCH')
+    return dict(spec,bet_authority=0,forward_eligible=False)
 
 
 def _v55_r18_market_classifier(spec, features, target, side):
@@ -11168,9 +11340,8 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
                 b,k=uri[5:].split('/',1); raw=storage_client.bucket(b).blob(k).download_as_bytes()
                 if hashlib.sha256(raw).hexdigest()!=expected:raise ValueError('MARKET_ARTIFACT_HASH_MISMATCH')
                 spec=joblib.load(io.BytesIO(raw))
-                if list(spec.get('features',[]))!=list(ref.get('features',[])) or spec.get('bet_authority')!=0 or spec.get('forward_eligible') is not False:
-                    raise ValueError('MARKET_ARTIFACT_SCHEMA_OR_AUTHORITY_MISMATCH')
-                models[name]=spec;shared_artifact_audit[name]={'status':'PASS_HASH_SCHEMA_SHADOW','sha256':expected,'uri':uri}
+                spec=_v55_r20_market_artifact_contract(spec,ref,manifest,name)
+                models[name]=spec;shared_artifact_audit[name]={'status':'PASS_HASH_SCHEMA_SHADOW','sha256':expected,'uri':uri,'feature_vintage_certified':False,'production_authority':0}
             except Exception as exc:
                 models.pop(name,None);shared_artifact_audit[name]={'status':'HOLD','error':type(exc).__name__+':'+str(exc)[:180]}
     if capture_model_origins and storage_client is not None and not defer_history:
@@ -11544,10 +11715,32 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
     model_capture_audit['by_family']=dict(Counter(e.get('source_family') for e in captured))
     model_capture_audit['contract_counts']={k:v for k,v in holds.items() if k.startswith(('R5_MODEL_CAPTURE_','R13_MODEL_CAPTURE_'))}
     model_capture_audit['by_family_evaluation']={f:dict(c) for f,c in model_family_audit.items()}
+    # The legacy train_job audit counts its inputs before this function. Return
+    # authoritative post-producer counts, and annotate exact quote-level board
+    # records, without feeding unqualified reference events to trained models.
+    reconcile_at=datetime.now(timezone.utc) if capture_model_origins else now
+    combined_events,post_capture=v55_reconcile_seven_brain_captures(list(signals)+captured,now=reconcile_at)
+    exact_quotes={(_v55_r4_quote_key(q),clock(q.get('kickoff_utc'))):q for q in quotes}
+    exact_by_key=defaultdict(set); exact_counts=Counter()
+    for e in combined_events:
+        key=(_v55_r4_quote_key(e),clock(e.get('kickoff_utc')))
+        if key not in exact_quotes:continue
+        fam=family(e.get('source_family'))
+        if e.get('producer')==V55_RECOVERED_MARKET_PRODUCER:continue
+        if e.get('r18_unqualified_reference') is True and not _v55_r20_reference_capture_valid(e):continue
+        exact_by_key[key].add(fam);exact_counts[fam]+=1
+    for record in records:
+        key=(_v55_r4_quote_key(record,proposal=True),clock(record.get('kickoff_utc')))
+        record['r20_exact_current_capture_families']=sorted(exact_by_key.get(key,set()))
+        record['brain_signal_families']=sorted(set(record.get('brain_signal_families',[]))|exact_by_key.get(key,set()))
+    post_capture['exact_current_capture_counts']=dict(exact_counts)
+    post_capture['exact_current_quote_sides_by_family']={f:sum(f in fs for fs in exact_by_key.values()) for f in sorted(BRAINS)}
+    post_capture['reference_capture_is_not_qualification']=True
+    post_capture['legacy_outer_counts_may_precede_producers']=True
+    post_capture['all_combinations']=seven_brain_live_combination_audit([e for e in combined_events if (_v55_r4_quote_key(e),clock(e.get('kickoff_utc'))) in exact_quotes])
     saved_history={'status':'DEFERRED_TO_FINAL_RECONCILED_BOARD','bet_authority':0}
     if not defer_history:
         try:
-            combined_events,_=v55_reconcile_seven_brain_captures(list(signals)+captured,now=datetime.now(timezone.utc) if capture_model_origins else now)
             saved_history=v55_saved_history_live_research(combined_events,model_origins,verified_quotes=quotes,boards=inputs,
                 storage_client=storage_client,now=datetime.now(timezone.utc) if capture_model_origins else now,active_manifest=manifest)
         except Exception as exc:
@@ -11562,6 +11755,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
             'holds':dict(holds),'records':records,'bet_authority':0,
             'saved_historical_direction_research':saved_history,
             'r4_prospective_model_capture':model_capture_audit,
+            'r20_final_seven_brain_reconciliation':post_capture,
             '_r10_captured_model_events':captured,
             'model_directional_shadow_candidates':model_origins,
             'model_directional_shadow_counts':dict(Counter(c['source_family'] for c in model_origins)),
@@ -12634,6 +12828,42 @@ def integration_test_main(argv=None):
         require(not proofs and 'direct_proof_conflict:'+key in issues,'conflicting review accepted')
         return 'Pinned original reviewed record recovered; unapproved, contaminated, hash-drifted and conflicting records rejected'
     test('r18_direct_original_reviewed_source',direct_reviewed_source_test)
+    def r20_classifier_publisher_contract():
+        class FixtureClassifier:
+            classes_=[0,1];n_features_in_=1
+            def predict_proba(self,x):return [[.25,.75]]
+        spec={'model':FixtureClassifier(),'features':['MARKET_SPREAD_LATEST'],'source':'HISTORICAL_SCORES_WITH_FEATURES_STAGE1_V52','prediction_target':'HOME_COVER'}
+        ref={'features':spec['features'],'forward_eligible':False}; manifest={'registry_policy':'ML_SHADOW_ONLY_NO_BET_AUTHORITY','bet_authority':0}
+        loaded=_v55_r20_market_artifact_contract(spec,ref,manifest,'MARKET_RICH_spreads')
+        require(loaded['bet_authority']==0 and loaded['forward_eligible'] is False,'legacy publisher contract rejected')
+        for bad in (dict(spec,bet_authority=1),dict(spec,forward_eligible=True),dict(spec,prediction_target='OVER'),dict(spec,features=['WRONG'])):
+            try:_v55_r20_market_artifact_contract(bad,ref,manifest,'MARKET_RICH_spreads')
+            except ValueError:continue
+            raise AssertionError('conflicting artifact accepted')
+        return 'Original publisher payload without optional flags accepted; explicit conflicts rejected'
+    test('r20_market_publisher_schema',r20_classifier_publisher_contract)
+    def r20_reference_reader_contract():
+        from ncaaf_v55_research import PT_STABLE_FIVE_SHADOW_SOURCES as components
+        row={v:4. for v in components.values()};row.update(pt_header_contract='CURRENT_FIVE_VERIFIED',meta_system_count=5,meta_margin_home=4.)
+        matches={'R17-ISOLATED-FIXTURE':(row,'gs://fixture/prediction_tracker/raw/ncaapredictions.csv#123',None)}
+        es,_=_v55_r18_pt_events(matches,quotes,components,at=at)
+        require(len(es)==1 and _v55_r20_reference_capture_valid(es[0]),'original PT reader rejects valid reference')
+        require(not _v55_r20_reference_capture_valid(dict(es[0],forecast_home_margin=99)),'tampered PT accepted')
+        require(not _v55_r20_reference_capture_valid(dict(es[0],bet_authority=1)),'authority leak')
+        e=es[0];e['signal_capture_ref']='gs://fixture/research/ncaaf/v55/live/prospective_events/20260101/test.jsonl#'+e['capture_id']
+        # Reconciliation itself accepts exactly one persisted identity.
+        require(len(v55_reconcile_seven_brain_captures([e,e],now=at)[0])==1,'reference duplicate counted')
+        return 'Exact original PT reference capture read contract and dedup; tampering rejected'
+    test('r20_reference_capture_contract',r20_reference_reader_contract)
+    def r20_original_review_no_fake_approval():
+        o=('CORE','R17_FIXTURE_CORE','spreads'); h=histories[o]
+        class GCS:
+            def bucket(self,name):raise RuntimeError('fixture no cloud')
+        links={'records':[{'family':o[0],'system_id':o[1],'market':o[2],'expected_live_definition_sha256':event('CORE')['frozen_definition_sha256']}]}
+        proofs={}; r=_v55_r20_original_evidence_review(GCS(),{}, {'records':{'|'.join(o):{'grade_integrity_verified':True,'selection_bias_certified':False,'source_independence_certified':False}}},{o:h},{o:h},links,proofs,{},bucket='fixture')
+        require(not proofs and r['complete_direct_proofs']==0 and 'SELECTION_BIAS_CONTROL_NOT_VERIFIED_IN_ORIGINAL_RESEARCH' in r['systems'][0]['direct_review_holds'],'reference promoted')
+        return 'Regraded sample and exact hash do not manufacture historical review'
+    test('r20_original_evidence_review_no_fabrication',r20_original_review_no_fake_approval)
     coverage={f:{'producer':'NOT_EXERCISED','handoff_fixture':next(c['status'] for c in checks if c['test']=='handoff_'+f)} for f in sorted(BRAINS)}
     if args.audit:
         def archived():
