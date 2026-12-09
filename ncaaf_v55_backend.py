@@ -9710,6 +9710,66 @@ def _v55_r5_recover_history_links(doc, histories, library, digest, signals):
             'historical_review_not_inferred':True}
 
 
+def _v55_r18_direct_reviewed_records(obj):
+    """Extract explicit existing reviewed records; never convert grades to approval.
+
+    Accept only a reviewed release or qualified registry, not descriptive records,
+    reference bundles, manifests or candidate diagnostics. Record-level approval
+    can be inherited solely from an explicitly approved enclosing release.
+    """
+    if not isinstance(obj,dict) or obj.get('operator_approved') is not True or obj.get('uses_2026_outcomes') is not False:
+        return {}
+    if obj.get('schema')=='NCAAF_V55_REVIEWED_HISTORICAL_PROOF_RELEASE_R7':
+        rows=obj.get('records') or {}
+        if not isinstance(rows,dict):return {}
+        pairs=rows.items()
+    elif obj.get('status')=='FROZEN_OOS_QUALIFIED':
+        pairs=[('|'.join((family(r.get('family')),s(r.get('system_id')),market(r.get('market','spreads')))),r)
+               for r in obj.get('systems',[]) if isinstance(r,dict)]
+    else:return {}
+    out={}
+    for key,r in pairs:
+        if not isinstance(key,str) or not isinstance(r,dict) or r.get('operator_approved',True) is not True:continue
+        if len(s(r.get('historical_occurrence_sha256')))!=64 or not r.get('pinned_source_name'):continue
+        # Subsequent existing proof validator checks exact sample, source pin,
+        # leakage, multiplicity, dependence, recipe and price scope.
+        out[key]=dict(r,operator_approved=True)
+    return out
+
+
+def _v55_r18_read_direct_proof_sources(gcs,source_receipts,proofs,*,issues):
+    """Read already pinned original JSON sources, not a new discovery/replay.
+
+    No required current.json. Conflicting records are withheld rather than
+    resolving by arbitrary source priority. Existing proof objects are unchanged.
+    """
+    found={};blocked=set();sources={};attempted=[]
+    for name,rec in sorted(source_receipts.items()):
+        if not isinstance(rec,dict):continue
+        uri=s(rec.get('uri'));expected=s(rec.get('sha256'))
+        if not uri.startswith('gs://') or len(expected)!=64 or not uri.endswith('.json'):continue
+        # Only already pinned JSON evidence/registry sources. Skip large generic
+        # manifests and executable libraries: they cannot be reviewed releases.
+        if name=='CURRENT_EXECUTABLE_MINER' or uri.endswith('/library.json') or uri.endswith('/current_manifest.json'):continue
+        attempted.append(name)
+        try:
+            b,k=uri[5:].split('/',1);raw=gcs.bucket(b).blob(k).download_as_bytes()
+            if hashlib.sha256(raw).hexdigest()!=expected:raise ValueError('ORIGINAL_SOURCE_HASH_MISMATCH')
+            obj=json.loads(raw);records=_v55_r18_direct_reviewed_records(obj)
+            if records:sources[name]={'uri':uri,'sha256':expected,'records':len(records)}
+            for key,record in records.items():
+                if key in blocked:continue
+                old=found.get(key,proofs.get(key))
+                if old is not None and old!=record:
+                    blocked.add(key);found.pop(key,None);proofs.pop(key,None)
+                    issues['direct_proof_conflict:'+key]='CONFLICTING_PINNED_REVIEWED_RECORDS'
+                else:found[key]=record
+        except Exception as exc:issues['direct_original_source:'+name]=type(exc).__name__+':'+str(exc)[:150]
+    proofs.update(found)
+    return {'attempted_sources':attempted,'reviewed_source_receipts':sources,'direct_reviewed_records':len(found),
+            'conflicting_records_withheld':sorted(blocked),'required_current_json':False}
+
+
 def _v55_r4_read_proofs(doc,gcs,bucket):
     """Read existing proof; never write current.json or infer approval."""
     root='research/ncaaf/v55/';store=gcs.bucket(bucket);issues={};proofs={};receipts={};proof_sha=None
@@ -9723,7 +9783,10 @@ def _v55_r4_read_proofs(doc,gcs,bucket):
         records=obj.get('records') if isinstance(obj.get('records'),dict) else obj
         approved=obj.get('operator_approved') is True
         proofs={k:dict(v,operator_approved=v.get('operator_approved',approved)) for k,v in records.items() if isinstance(v,dict)}
-    except Exception as exc:issues['qualification_evidence']=type(exc).__name__+':'+str(exc)[:180]
+    except Exception as exc:
+        # A missing optional index is not a qualification failure. An explicit
+        # pin mismatch/read failure is still reported and cannot supply records.
+        issues['optional_qualification_index']=type(exc).__name__+':'+str(exc)[:180]
     source_receipts=dict(doc.get('source_sha256') or {})
     try:
         prior_raw,prior_receipt=_v55_r12_historical_registry(gcs,bucket)
@@ -9750,6 +9813,7 @@ def _v55_r4_read_proofs(doc,gcs,bucket):
                     k='|'.join((family(r.get('family')),s(r.get('system_id')),market(r.get('market','spreads'))))
                     proofs.setdefault(k,dict(r,operator_approved=True))
     except Exception as exc:issues['prior_registry']=type(exc).__name__+':'+str(exc)[:180]
+    direct_audit=_v55_r18_read_direct_proof_sources(gcs,source_receipts,proofs,issues=issues)
     # Only fetch sources actually requested by a proof. Missing proof causes no
     # replay, training, historical query, or bulk data download.
     requested={s(r.get('pinned_source_name')) for r in proofs.values()}
@@ -9770,7 +9834,7 @@ def _v55_r4_read_proofs(doc,gcs,bucket):
             if hashlib.sha256(raw).hexdigest()==rec.get('sha256'):receipts[name]={**rec,'uri':uri}
             else:issues['receipt:'+name]='HASH_MISMATCH'
         except Exception as exc:issues['receipt:'+name]=type(exc).__name__+':'+str(exc)[:120]
-    return proofs,receipts,{'proof_sha256':proof_sha,'proof_records':len(proofs),'verified_source_receipts':len(receipts),'verified_receipt_names':sorted(receipts),'source_issues':issues}
+    return proofs,receipts,{'proof_sha256':proof_sha,'proof_records':len(proofs),'verified_source_receipts':len(receipts),'verified_receipt_names':sorted(receipts),'source_issues':issues,'r18_original_reviewed_sources':direct_audit,'standalone_proof_index_required':False}
 
 
 def _v55_r6_reference_diagnostic(history, q):
@@ -10488,6 +10552,78 @@ def _v55_r11_verify_ml_proof_prices(proof, prices):
     return None
 
 
+def _v55_r18_direct_reference_qualification(histories, verified, recovery, candidates, signals, quotes, *, at, reference_receipts):
+    """Qualify the already verified reference samples directly, independently of
+    the optional proof index. This is not a production certificate.
+
+    R7 verifies exact occurrence membership, CFBD grades and release hashes;
+    R12 verifies the two totals supplements. The caller passes only samples
+    verified by those readers. An exact live-definition link is required to
+    connect a historical system to a current original capture. The unchanged
+    production proof/price/dependence checks remain the authority boundary.
+    """
+    links={(r['family'],r['system_id'],r['market']):r for r in (recovery or {}).get('records',[])}
+    qmap={_v55_r4_quote_key(q):q for raw in quotes if (q:=quote_normal(raw,at)) is not None}
+    systems={};by_family={f:Counter() for f in sorted(BRAINS)}
+    for o,h in sorted(histories.items()):
+        v=(verified or {}).get(o);digest=sha(_v55_r4_occurrence_rows(h));link=links.get(o,{})
+        verified_sample=bool(h and v is not None and v==h and reference_receipts.get('r7'))
+        if o[2]=='totals' and link.get('source_occurrence_counts',{}).get('R11_VERIFIED_OOF_REFERENCE_OVERLAY'):
+            verified_sample=verified_sample and bool(reference_receipts.get('totals_overlay'))
+        definition=s(link.get('expected_live_definition_sha256'))
+        identity=bool(verified_sample and len(definition)==64 and link.get('historical_occurrence_sha256')==digest and
+            link.get('identity_status') in ('CURRENT_LIBRARY_IDENTITY_MATCH','R11_MODEL_RECIPE_REFERENCE_SAMPLE_MATCH','REVIEWED_EXACT_HISTORICAL_LIVE_DEFINITION'))
+        _,screen=_v55_r4_history_screen(h)
+        status=('HOLD_REFERENCE_SAMPLE_NOT_VERIFIED' if not verified_sample else
+                'VERIFIED_MONEYLINE_DIRECTION_HISTORY' if o[2]=='h2h' else
+                'REFERENCE_STATISTICALLY_QUALIFIED' if screen['pass'] else 'REFERENCE_STATISTICAL_SCREEN_FAILED')
+        row={'family':o[0],'system_id':o[1],'market':o[2],'status':status,'historical_occurrence_sha256':digest,
+             'historical_games':len(h),'grade_integrity_verified':verified_sample,'live_definition_linked':identity,
+             'expected_live_definition_sha256':definition if identity else None,'statistical_screen':screen,
+             'research_only':True,'bet_authority':0}
+        systems[o]=row;by_family[o[0]][status]+=1
+        if identity:by_family[o[0]]['exact_definition_links']+=1
+    current=defaultdict(list)
+    for e in signals:
+        if not isinstance(e,dict):continue
+        key=_v55_r4_quote_key(e);o=(family(e.get('source_family')),s(e.get('system_id')),key[1]);r=systems.get(o,{})
+        if key in qmap and r.get('live_definition_linked') and not _v55_r4_event_hold(e,o,qmap[key],{'live_definition_sha256':r['expected_live_definition_sha256']},at):
+            current[key,o].append(e)
+    counts=Counter();qualified=[]
+    for c in candidates:
+        key=_v55_r4_quote_key(c);components=tuple(tuple(o) for o in c.get('components',[]));reasons=[]
+        if not components or key not in qmap:reasons.append('NO_EXACT_CURRENT_QUOTE')
+        for o in components:
+            r=systems.get(o,{})
+            if not r.get('grade_integrity_verified'):reasons.append('UNVERIFIED_REFERENCE_SAMPLE')
+            if not r.get('live_definition_linked'):reasons.append('HISTORICAL_LIVE_DEFINITION_NOT_LINKED')
+            if not current.get((key,o)):reasons.append('NO_EXACT_ORIGINAL_LINKED_CAPTURE')
+        # Preserve actual event/definition conflicts and dependencies. Research
+        # combinations do not become independent just because samples overlap.
+        for hold in c.get('holds',[]):
+            if hold in ('DEPENDENT_OR_UNATTESTED_COMBINATION_SOURCES','IDENTICAL_HISTORICAL_COMPONENT_SAMPLES',
+                        'IDENTICAL_REVIEWED_COMPONENT_SAMPLES','CONFLICTING_LIVE_COMPONENT_DEFINITION',
+                        'HISTORICAL_COMBINATION_ENUMERATION_INCOMPLETE'):
+                reasons.append(hold)
+        diagnostic=c.get('r6_reference_diagnostic') or {}
+        if not s(diagnostic.get('status')).startswith('PASS_'):reasons.append('CURRENT_REFERENCE_PRICE_SCREEN_NOT_PASSED')
+        status='DIRECT_REFERENCE_CURRENT_SCREEN_PASS' if not reasons else 'DIRECT_REFERENCE_CURRENT_HOLD'
+        c['r18_direct_reference_qualification']={'status':status,'holds':sorted(set(reasons)),
+            'historical_reference_sample_sha256':diagnostic.get('sample_sha256'),'research_only':True,'bet_authority':0}
+        counts[status]+=1
+        if not reasons:
+            qualified.append({'game_id':c['game_id'],'market':c['market'],'side':c['side'],'book':c['book'],'line':c['line'],
+                              'odds':c['odds'],'components':components,'sample_sha256':diagnostic.get('sample_sha256'),
+                              'research_only':True,'bet_authority':0})
+    return {'status':'DIRECT_PINNED_HISTORICAL_REFERENCE_QUALIFICATION_EVALUATED','standalone_proof_index_required':False,
+            'reference_receipts':reference_receipts,'systems':list(systems.values()),'by_family':{f:dict(c) for f,c in by_family.items()},
+            'verified_reference_systems':sum(r['grade_integrity_verified'] for r in systems.values()),
+            'statistically_qualified_reference_systems':sum(r['status']=='REFERENCE_STATISTICALLY_QUALIFIED' for r in systems.values()),
+            'exact_definition_linked_systems':sum(r['live_definition_linked'] for r in systems.values()),
+            'current_reference_status_counts':dict(counts),'current_reference_screen_passes':qualified,
+            'production_certification_inferred':False,'research_only':True,'bet_authority':0}
+
+
 def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, quotes, results, miner_rules, *, at, truncated=False, recovered_links=None, r7_verified=None, r9_prices=None, observed_signals=()):
     """Build actual decision candidates directly from reviewed history and live
     signals. No prior ROI candidate or legacy ROI certificate is a prerequisite.
@@ -10728,14 +10864,16 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
         doc=json.loads(gzip.decompress(raw))
     if doc.get('schema')!=V55_HISTORICAL_LIBRARY_SCHEMA or doc.get('bet_authority')!=0 or doc.get('research_only') is not True:
         raise ValueError('INVALID_HISTORY_SCHEMA')
-    library,_,_,current_digest,r9_evaluator=_v55_published_miner_library(gcs,bucket)
+    library,_,library_uri,current_digest,r9_evaluator=_v55_published_miner_library(gcs,bucket)
     if doc.get('miner_library_sha256') and doc['miner_library_sha256']!=current_digest:raise ValueError('R2_FROZEN_LIBRARY_DRIFT')
     allowed={(r['rule_id'],r['market']) for r in library}
     histories=defaultdict(dict)
     for fam,sid,m,y,gid,side,line,outcome,src in doc['ledger']:
         if not 2013<=y<=2025:raise ValueError('HISTORY_SEASON_OUTSIDE_SCOPE')
         if fam=='SYSTEM_MINER' and (sid,m) not in allowed:continue
-        histories[(fam,sid,m)][(y,gid)]=(side,line,outcome)
+        h=histories[(fam,sid,m)];k=(y,gid)
+        if k in h:raise ValueError('DUPLICATE_PINNED_HISTORICAL_OCCURRENCE')
+        h[k]=(side,line,outcome)
     results=[];truncated=False;unmatched={}
     if doc.get('revision')!='R2':
         results,truncated,unmatched=_v55_r16_exact_history_combinations(histories,signals,verified_quotes,at=now or datetime.now(timezone.utc))
@@ -10743,6 +10881,9 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
     if doc.get('revision')=='R2':
         at=now or datetime.now(timezone.utc)
         proofs,receipts,proof_audit=_v55_r4_read_proofs(doc,gcs,bucket)
+        # The library reader already checked the exact bytes and atom evaluator.
+        # Reuse this actual receipt for identity linkage; no guessed receipt.
+        receipts['CURRENT_EXECUTABLE_MINER']={'uri':library_uri,'sha256':current_digest}
         recovery=_v55_r5_recover_history_links(doc,histories,library,current_digest,signals)
         try:
             r7_bundle,r7_verified,r7_audit=_v55_r7_build_or_read(doc,histories,library,digest,current_digest,gcs,bucket,receipts)
@@ -10813,7 +10954,12 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R18_FINAL_RECONCILED_INDEPENDENT_PRODUCERS'
+        qualification['backend_revision']='R18_DIRECT_PINNED_HISTORICAL_QUALIFICATION'
+        qualification['r18_direct_historical_qualification']=_v55_r18_direct_reference_qualification(
+            histories,r7_verified,recovery,r4_candidates,signals,verified_quotes,at=at,
+            reference_receipts={'r7':r7_audit.get('receipt'),'totals_overlay':overlay_audit.get('receipt'),
+                'r9_market':r9_audit.get('receipt'),'model_recipe':recipe_audit.get('oof_receipt'),
+                'miner_library':receipts['CURRENT_EXECUTABLE_MINER']})
         qualification['r16_unified_handoff']=_v55_r16_handoff_report(_v55_r14_capture_reference_grades(histories,signals,verified_quotes,at=at,recipe_audit=recipe_audit),r4_candidates)
         qualification['r12_totals_integrity']=overlay_audit
         qualification['r12_excluded_model_captures']=excluded_model_captures
@@ -12378,6 +12524,47 @@ def integration_test_main(argv=None):
         require(a['full_production_certification']=='NOT_ASSERTED_BY_THIS_AUDIT','certification leak')
         return 'All seven exact captures alone do not certify any family'
     test('r18_seven_brain_readiness_no_false_certification',readiness_test)
+    def direct_reference_test():
+        o=('CORE','R17_FIXTURE_CORE','spreads');h=histories[o];e=event('CORE')
+        r,d,_,_=candidates([e]);before=[(x['eligible'],x['status'],x['bet_authority']) for x in d]
+        links={'records':[{'family':o[0],'system_id':o[1],'market':o[2],
+              'historical_occurrence_sha256':sha(_v55_r4_occurrence_rows(h)),
+              'identity_status':'R11_MODEL_RECIPE_REFERENCE_SAMPLE_MATCH','expected_live_definition_sha256':e['frozen_definition_sha256']}]}
+        receipts={'r7':{'uri':'fixture://verified','sha256':sha('fixture')}}
+        a=_v55_r18_direct_reference_qualification({o:h},{o:h},links,d,[e],quotes,at=at,reference_receipts=receipts)
+        require(a['statistically_qualified_reference_systems']==1 and a['exact_definition_linked_systems']==1,'direct verified sample not qualified')
+        require(not a['standalone_proof_index_required'],'optional index required')
+        require(before==[(x['eligible'],x['status'],x['bet_authority']) for x in d],'authority changed')
+        b=_v55_r18_direct_reference_qualification({o:h},{},links,d,[e],quotes,at=at,reference_receipts=receipts)
+        require(b['verified_reference_systems']==0 and b['exact_definition_linked_systems']==0,'unverified sample promoted')
+        bad=dict(links['records'][0],historical_occurrence_sha256=sha('wrong'))
+        b=_v55_r18_direct_reference_qualification({o:h},{o:h},{'records':[bad]},d,[e],quotes,at=at,reference_receipts=receipts)
+        require(b['exact_definition_linked_systems']==0,'sample hash mismatch linked')
+        return 'Verified reference qualification independent of current.json; missing or mismatched evidence withheld; production authority unchanged'
+    test('r18_direct_reference_qualification',direct_reference_test)
+    def direct_reviewed_source_test():
+        proof={'historical_occurrence_sha256':sha('sample'),'pinned_source_name':'source','operator_approved':True}
+        key='CORE|SYSTEM|spreads'; envelope={'schema':'NCAAF_V55_REVIEWED_HISTORICAL_PROOF_RELEASE_R7','operator_approved':True,'uses_2026_outcomes':False,'records':{key:proof}}
+        require(_v55_r18_direct_reviewed_records(envelope)=={key:proof},'explicit reviewed source not recovered')
+        require(not _v55_r18_direct_reviewed_records(dict(envelope,operator_approved=False)),'reference promoted')
+        require(not _v55_r18_direct_reviewed_records(dict(envelope,uses_2026_outcomes=True)),'2026 contamination')
+        raw=json.dumps(envelope).encode()
+        class Blob:
+            def download_as_bytes(self):return raw
+        class Bucket:
+            def blob(self,key):return Blob()
+        class GCS:
+            def bucket(self,name):return Bucket()
+        proofs={};issues={};rec={'uri':'gs://fixture/original.json','sha256':hashlib.sha256(raw).hexdigest()}
+        report=_v55_r18_read_direct_proof_sources(GCS(),{'source':rec},proofs,issues=issues)
+        require(proofs=={key:proof} and report['direct_reviewed_records']==1,'pinned source read failed')
+        proofs={};issues={};_v55_r18_read_direct_proof_sources(GCS(),{'source':dict(rec,sha256=sha('bad'))},proofs,issues=issues)
+        require(not proofs and issues,'bad source hash accepted')
+        proofs={key:dict(proof,pinned_source_name='different')};issues={}
+        _v55_r18_read_direct_proof_sources(GCS(),{'source':rec},proofs,issues=issues)
+        require(not proofs and 'direct_proof_conflict:'+key in issues,'conflicting review accepted')
+        return 'Pinned original reviewed record recovered; unapproved, contaminated, hash-drifted and conflicting records rejected'
+    test('r18_direct_original_reviewed_source',direct_reviewed_source_test)
     coverage={f:{'producer':'NOT_EXERCISED','handoff_fixture':next(c['status'] for c in checks if c['test']=='handoff_'+f)} for f in sorted(BRAINS)}
     if args.audit:
         def archived():
