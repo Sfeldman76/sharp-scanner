@@ -1311,7 +1311,7 @@ def v55_validate_rolling_folds(folds, by_season, frozen_definition_sha256):
 
 
 
-def v55_assemble_existing_qualification_fragments(documents, history_keys):
+def v55_assemble_existing_qualification_fragments(documents, history_keys, *, allow_direct_price=False):
     """Join reviewed proof fields already stored across pinned original research.
 
     The caller has checked source bytes against saved receipts. Each piece must
@@ -1362,7 +1362,8 @@ def v55_assemble_existing_qualification_fragments(documents, history_keys):
         if key in conflicts:continue
         # This assembler is useful only when evidence is complete enough for
         # the existing proof validator; it does not manufacture any audit flag.
-        common=('pregame_feature_audit','multiple_testing_audit','source_independence_audit','live_recipe','reference_repricing_audit')
+        common=('pregame_feature_audit','multiple_testing_audit','source_independence_audit','live_recipe')
+        if not allow_direct_price:common+=('reference_repricing_audit',)
         if not all(isinstance(rec.get(f),dict) for f in common):continue
         if rec['validation_type']=='HISTORICAL_FULL_RECORD' and not isinstance(rec.get('historical_validation_audit'),dict):continue
         if rec['validation_type']=='INDEPENDENT_ROLLING_FOLDS' and not isinstance(rec.get('rolling_folds'),list):continue
@@ -2351,7 +2352,8 @@ ML_HIST_MARKET_FIELDS = ('MARKET_SPREAD_OPEN','MARKET_SPREAD_LATEST',
                          'MARKET_SNAPSHOT_COUNT')
 
 def ml_historical_market_rows(*,client,canonical_manifest,canonical_sides,
-                              canonical_audit,project='sharplogger',dataset='sharp_data'):
+                              canonical_audit,project='sharplogger',dataset='sharp_data',
+                              capture_reference_evidence=False):
     """Verified historical 2013-25 snapshots from scores_with_features ONLY.
 
     Match through the EXISTING V5.2 canonical crosswalk, accept only an
@@ -2396,7 +2398,7 @@ def ml_historical_market_rows(*,client,canonical_manifest,canonical_sides,
         return [],{'status':'HOLD_HISTORICAL_MARKET_SOURCE_QUERY',
                    'source':fq,'error':type(exc).__name__+':'+str(exc)}
     identity=_verified_snapshot_identity_index(canonical_manifest,canonical_sides,canonical_audit)
-    holds=Counter(); grouped=defaultdict(list)
+    holds=Counter(); grouped=defaultdict(list); strict_events=defaultdict(list)
     for r in rows:
         kt=clock(r.get(kickoff));st=clock(r.get(snapshot))
         if kt is None or st is None or st>=kt:
@@ -2445,6 +2447,8 @@ def ml_historical_market_rows(*,client,canonical_manifest,canonical_sides,
         v=_ml_number(r.get(value));o=_ml_number(r.get(opener)) if opener else float('nan')
         if not math.isfinite(v):holds['INVALID_PRICE_VALUE']+=1;continue
         grouped[(season,gid)].append((st,mk,side,v,o,str(r.get(book) or '') if book else ''))
+        if capture_reference_evidence and mk in ('spreads','totals') and book and str(r.get(book) or '').strip() and home and away and kt.date().isoformat()==str(g.get('game_date') or '')[:10]:
+            strict_events[(season,gid)].append((st,kt,mk,side,v,str(r[book]).strip()))
     result=[]
     for (season,gid),events in grouped.items():
         features={f:float('nan') for f in ML_HIST_MARKET_FIELDS}
@@ -2483,12 +2487,56 @@ def ml_historical_market_rows(*,client,canonical_manifest,canonical_sides,
                        'home_ml_quote':ml[-1][3] if ml else None,
                        'home_ml_quote_book':ml[-1][5] if ml else None,
                        'original_quote_capture_certified':False})
+    if capture_reference_evidence:
+        # Independent exact-line recovery, using the actual timestamped source
+        # rows and paired same-book values. This is a reference, not a price.
+        for row in result:
+            k=(row['season'],row['game_id']); strict=strict_events.get(k,())
+            evidence=v55_r23_paired_reference_evidence(strict,row)
+            # All market rows used by the original reference must be present
+            # in the strict timestamp/identity/book lane (not just equal means).
+            row['r23_exact_reference_evidence']={m:v for m,v in evidence.items()
+                if sum(e[2]==m for e in strict)==sum(e[1]==m for e in grouped[k])}
     return sorted(result,key=lambda x:(x['season'],x['game_id'])),{
         'status':'HISTORICAL_MARKET_SNAPSHOTS_JOINED' if result else 'HOLD_NO_HISTORICAL_MARKET_SNAPSHOTS_MATCHED',
         'source':fq,'snapshot_time_field':snapshot,'kickoff_field':kickoff,
         'scanned_prekick_rows':len(rows),'matched_games':len(result),'holds':dict(holds),
         'feature_vintage_certified':False,
         'source_policy':'PREKICK_TIMESTAMP_REQUIRED__STAGE1_V52_IDENTITIES__NO_FORWARD_MOVES'}
+
+
+
+def v55_r23_paired_reference_evidence(events, reference):
+    """All named books in the original consensus must have paired last lines.
+
+    No odds, missing sides, conflicting same-time quotes or unmatched kickoff
+    are synthesized. The existing reference value must reproduce exactly.
+    """
+    result={}
+    for m,side,opp,field in (('spreads','home','away','spread_home_line'),('totals','over','under','total_over_line')):
+        target=num(reference.get(field))
+        if target is None:continue
+        selected=[e for e in events if e[2]==m];books=sorted({e[5] for e in selected if e[3]==side})
+        if not books:continue
+        proof=[];valid=True
+        for book in books:
+            paired=[]
+            for direction in (side,opp):
+                candidates=[e for e in selected if e[3]==direction and e[5]==book]
+                if not candidates:valid=False;break
+                latest=max(e[0] for e in candidates);last={(e[1],e[4]) for e in candidates if e[0]==latest}
+                if len(last)!=1:valid=False;break
+                kickoff,line=next(iter(last))
+                if not latest<kickoff:valid=False;break
+                paired.append((latest,kickoff,line))
+            if not valid:break
+            a,b=paired
+            if a[1]!=b[1] or (abs(a[2]+b[2])>1e-7 if m=='spreads' else abs(a[2]-b[2])>1e-7):valid=False;break
+            if (m=='spreads' and abs(a[2])>100) or (m=='totals' and not 1<=a[2]<=150):valid=False;break
+            proof.append([book,a[0].isoformat(),b[0].isoformat(),a[1].isoformat(),a[2],b[2]])
+        if valid and proof and abs(sum(r[4] for r in proof)/len(proof)-target)<=1e-9:
+            result[m]={'line':target,'paired_books':proof,'source':'scores_with_features','reference_not_executable_historical_price':True}
+    return result
 
 
 def _ml_number(value):
@@ -5293,6 +5341,37 @@ def v55_fit_independent_score_stack(rows, base_core, base_stat, *, min_train=240
 
 def _v55_r11_recipe_digest(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False,default=str).encode()).hexdigest()
+
+
+
+def v55_r23_verify_core_stat_fold_matrices(historical_rows, manifest):
+    """Read-only exact reconstruction of R11's CORE/STAT training matrices.
+
+    Compares the original train ID and matrix hashes and test membership. It
+    cannot certify vintage merely because a current archive matches a hash.
+    No estimator is constructed or fitted; no new test folds are selected.
+    """
+    import numpy as np
+    if any(not 2013<=int(r['season'])<=2025 for r in historical_rows):raise ValueError('R23_NONHISTORICAL_MATRIX')
+    rows,coverage=_v55_fh_prepare_rows(historical_rows,[],{})
+    years=np.asarray([r['season'] for r in rows],int)
+    if any(y<2013 or y>2025 for y in years):raise ValueError('R23_NONHISTORICAL_MATRIX')
+    if len({(r['season'],r['game_id']) for r in rows})!=len(rows):raise ValueError('R23_DUPLICATE_MATRIX_GAME')
+    results={}; models=(manifest.get('full_history_score_research') or {}).get('models') or {}
+    for fam in ('CORE','STAT'):
+        for target in ('margin','total'):
+            name=f'FULL_{fam}_{target}'; meta=models.get(name) or {}; recipe=meta.get('recipe') or {};cols=recipe.get('features') or []
+            if not cols or any(not c.startswith('CFBD_DIFF_') or not c.endswith('_Prior') for c in cols) or _v55_r11_recipe_digest(recipe)!=meta.get('recipe_sha256'):
+                results[name]={'status':'HOLD_ORIGINAL_RECIPE_NOT_VERIFIED'};continue
+            X=np.asarray([[_v55_fh_finite(r['features'].get(c)) for c in cols] for r in rows],float)
+            y=np.asarray([r[target] for r in rows],float);folds=[]
+            for f in meta.get('folds') or []:
+                sy=int(f['season']);tr=np.where(years<sy)[0];te=np.where(years==sy)[0]
+                ids=_v55_r11_recipe_digest([[int(years[i]),str(rows[i]['game_id'])] for i in tr]);tids=_v55_r11_recipe_digest([[int(years[i]),str(rows[i]['game_id'])] for i in te]);mh=hashlib.sha256(X[tr].astype('<f8').tobytes()+y[tr].astype('<f8').tobytes()).hexdigest()
+                checks={'train_ids':ids==f.get('train_ids_sha256'),'train_matrix':mh==f.get('train_matrix_sha256'),'test_ids':tids==f.get('test_ids_sha256'),'train_count':len(tr)==f.get('train_games'),'test_count':len(te)==f.get('test_games'),'earlier_train_seasons':bool(len(tr)) and int(max(years[tr]))==f.get('train_end_season') and max(years[tr])<sy}
+                folds.append({'season':sy,'checks':checks,'pass':all(checks.values()),'train_matrix_sha256':mh})
+            results[name]={'status':'PASS_EXACT_ORIGINAL_FOLD_MATRICES' if folds and all(f['pass'] for f in folds) else 'HOLD_ORIGINAL_FOLD_MATRIX_DRIFT','folds':folds,'folds_matching':sum(f['pass'] for f in folds),'fold_count':len(folds)}
+    return {'status':'R23_EXACT_FOLD_MATRIX_READBACK','models':results,'canonical_games':len(rows),'feature_vintage_inferred':False,'training_or_refit_performed':False,'bet_authority':0}
 
 
 def _v55_r11_score_recipe(name, cols, target, estimator, min_train, min_test):

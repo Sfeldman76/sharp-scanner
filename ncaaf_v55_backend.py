@@ -9507,6 +9507,188 @@ def _v55_r4_intersection(samples):
     return {g:v for g,v in samples[0].items() if all(h.get(g)==v for h in samples[1:])}
 
 
+def _v55_r23_original_reference_evidence(gcs,bucket,doc,bundle,receipt):
+    """Read and persist original prekick reference evidence, no model work.
+
+    Optional first-run warehouse source read. A subsequent refresh can reuse
+    the checksum-pinned content-addressed result, without requerying history.
+    The pointer is create-only and scoped to the pinned R2/R7 generations.
+    """
+    import gzip
+    import ncaaf_v55_research as research
+    if not receipt or len(s(receipt.get('sha256')))!=64:return {},{'status':'HOLD_R23_REFERENCE_PIN_REQUIRED'}
+    scope={'history_sha256':bundle['history_sha256'],'r7_sha256':receipt['sha256'],'schema':'V55_R23_ORIGINAL_PREGAME_REFERENCE_V1'}
+    root=V55_R7_ROOT+'r23_original_reference/';pointer=root+'by_scope/'+sha(scope)+'.json'
+    store=gcs.bucket(bucket)
+    try:
+        raw=store.blob(pointer).download_as_bytes();ptr=json.loads(raw)
+    except Exception:
+        ptr=None
+    def read_payload(p):
+        if p.get('scope')!=scope:raise ValueError('R23_SOURCE_SCOPE_MISMATCH')
+        checksum=s(p.get('sha256'));uri=s(p.get('uri'))
+        if len(checksum)!=64 or uri!='gs://'+bucket+'/'+root+checksum+'.json.gz':raise ValueError('R23_SOURCE_PIN_MISMATCH')
+        data=store.blob(root+checksum+'.json.gz').download_as_bytes()
+        if hashlib.sha256(data).hexdigest()!=checksum:raise ValueError('R23_SOURCE_CHECKSUM_MISMATCH')
+        out=json.loads(gzip.decompress(data))
+        if out.get('scope')!=scope or out.get('uses_2026_outcomes') is not False or out.get('bet_authority')!=0:raise ValueError('R23_SOURCE_PAYLOAD_SCOPE_MISMATCH')
+        refs={}
+        for r in out['records']:
+            y,g,m,line,proof=r;k=(int(y),s(g),m)
+            if not 2013<=k[0]<=2025 or m not in ('spreads','totals') or k in refs or proof.get('line')!=line or proof.get('source')!='scores_with_features' or not proof.get('paired_books'):raise ValueError('R23_SOURCE_REFERENCE_INVALID')
+            # Recompute pair arithmetic and prekick chronology from persisted
+            # evidence; do not rely only on a PASS flag in the cache.
+            books=set();vals=[];kickoffs=set()
+            for book,home_at,away_at,kickoff,a,b in proof['paired_books']:
+                h=clock(home_at);v=clock(away_at);kick=clock(kickoff);a=num(a);b=num(b)
+                if not s(book) or book in books or not(h and v and kick and h<kick and v<kick and kick.year==k[0]) or a is None or b is None or abs(a+b if m=='spreads' else a-b)>1e-7:raise ValueError('R23_SOURCE_PAIR_INVALID')
+                books.add(book);vals.append(a);kickoffs.add(kick)
+            if not vals or len(kickoffs)!=1 or num(line) is None or abs(sum(vals)/len(vals)-line)>1e-9:raise ValueError('R23_SOURCE_REFERENCE_MEAN_MISMATCH')
+            refs[k]=line
+        return refs,{'status':'PASS_R23_ORIGINAL_REFERENCE_READBACK','receipt':{'uri':uri,'sha256':checksum},'source_audit':out['source_audit'],'game_market_references':len(refs)}
+    if ptr is not None:
+        try:return read_payload(ptr)
+        except Exception as exc:return {},{'status':'HOLD_R23_REFERENCE_CACHE_INVALID','error':type(exc).__name__+':'+str(exc)[:200]}
+    if os.getenv('NCAAF_V55_R23_VERIFY_ORIGINAL_INPUTS','0')!='1':return {},{'status':'R23_ORIGINAL_REFERENCE_READ_NOT_REQUESTED'}
+    try:
+        from google.cloud import bigquery
+        pins=doc.get('source_sha256') or {};canonical=tuple(_v55_r7_read_source(gcs,pins,n) for n in V55_R7_CANONICAL)
+        rows,audit=research.ml_historical_market_rows(client=bigquery.Client(project='sharplogger'),canonical_manifest=canonical[0],canonical_sides=canonical[1],canonical_audit=canonical[2],capture_reference_evidence=True)
+        records=[]
+        for row in rows:
+            for m,proof in sorted((row.get('r23_exact_reference_evidence') or {}).items()):
+                records.append([int(row['season']),s(row['game_id']),m,proof['line'],proof])
+        if not records:return {},{'status':'HOLD_R23_NO_PAIRED_PREKICK_REFERENCE','source_audit':audit}
+        payload={'scope':scope,'source_audit':audit,'records':records,'uses_2026_outcomes':False,'bet_authority':0}
+        data=gzip.compress(json.dumps(payload,sort_keys=True,separators=(',',':'),allow_nan=False).encode(),mtime=0);checksum=hashlib.sha256(data).hexdigest()
+        rec=_v55_r7_write_immutable(gcs,bucket,root+checksum+'.json.gz',data,'application/gzip')
+        ptr={**rec,'scope':scope};_v55_r7_write_immutable(gcs,bucket,pointer,json.dumps(ptr,sort_keys=True,separators=(',',':')).encode(),'application/json')
+        return read_payload(ptr)
+    except Exception as exc:return {},{'status':'HOLD_R23_ORIGINAL_REFERENCE_READ','error':type(exc).__name__+':'+str(exc)[:240]}
+
+
+def _v55_r23_verified_reference_rows(origin, history, bundle, original_refs=None):
+    """Return exact rows with independently checked prekick reference lines.
+
+    R7 was checksum-verified and its occurrence hashes checked by the caller.
+    An untimed archive, canonical opener alone, and R12 totals overlay alone
+    are not evidence of prekick reference timing. Never filter by outcome.
+    """
+    record=(bundle.get('records') or {}).get('|'.join(origin),{})
+    if (origin[2] not in ('spreads','totals') or not record.get('grade_integrity_verified')
+            or record.get('uses_2026_outcomes') is not False
+            or record.get('historical_occurrence_sha256')!=sha(_v55_r4_occurrence_rows(history))
+            or record.get('record_sha256')!=sha({k:v for k,v in record.items() if k!='record_sha256'})):
+        return {},{}
+    rows={}; seen=set(); basis=Counter()
+    for r in record.get('reference_row_checks') or []:
+        if not isinstance(r,list) or len(r)!=7:return {},{}
+        y,g,side,line,outcome,kind,flags=r; k=(y,g); v=(side,line,outcome)
+        if k in seen or history.get(k)!=v:return {},{}
+        seen.add(k); basis[kind]+=1
+        if (origin[2]=='spreads' and kind=='SAVED_VERIFIED_PREGAME_SNAPSHOT'
+                and 'SAVED_PREKICK_REFERENCE_MATCH' in flags):rows[k]=v
+        # Match the actual recovered prekick market reference, never the final
+        # score or a favorable alternate reference. Any original grade-line
+        # basis can be independently corroborated by the exact observed line.
+        original=(original_refs or {}).get((y,g,origin[2]));expected=line if side in ('HOME','OVER','UNDER') else -line if line is not None else None
+        if original is not None and expected is not None and abs(original-expected)<=1e-9:rows[k]=v
+    if seen!=set(history):return {},{}
+    return rows,dict(basis)
+
+
+def _v55_r23_direct_reference_scope(proof, origin, history, verified, bundle, receipt, receipts, *, original_refs=None, original_receipt=None):
+    """Complete the exact-price gate from original regraded reference rows.
+
+    All non-price methodology gates must independently pass the unchanged
+    production validator. Do not invent approvals, historical odds, timing,
+    or a pooled scope. Never override an existing price review (including HOLD).
+    """
+    if not isinstance(proof,dict) or proof.get('reference_repricing_audit') is not None:return proof,False
+    if not receipt or len(s(receipt.get('sha256')))!=64 or not s(receipt.get('uri')):return proof,False
+    if verified.get(origin)!=history:return proof,False
+    sample,holds=_v55_r4_proof_validity(proof,history,origin[2],receipts)
+    if holds or not sample:return proof,False
+    if original_refs and not (original_receipt and len(s(original_receipt.get('sha256')))==64 and s(original_receipt.get('uri'))):return proof,False
+    rows,_=_v55_r23_verified_reference_rows(origin,history,bundle,original_refs)
+    rows={k:v for k,v in rows.items() if sample.get(k)==v}
+    if not rows:return proof,False
+    # A stratum with incomplete reference verification is not silently pruned.
+    # Retain a side/line only when ALL rows in the reviewed sample match.
+    strata=defaultdict(set); checked=defaultdict(set)
+    for k,v in sample.items():strata[v[:2]].add(k)
+    for k,v in rows.items():checked[v[:2]].add(k)
+    good={sl for sl,keys in strata.items() if keys==checked.get(sl)}
+    rows={k:v for k,v in rows.items() if v[:2] in good}
+    if not rows:return proof,False
+    out=dict(proof)
+    out['reference_repricing_audit']={'status':'PASS','scope':'R23_DIRECT_VERIFIED_EXACT_SIDE_LINE',
+        'audit_ref':receipt['uri']+'#'+ '|'.join(origin), 'reference_lines_eligible_for_repricing':True,
+        'sides':sorted({v[0] for v in rows.values()}),'reference_receipt_sha256':receipt['sha256'],
+        'reference_record_sha256':bundle['records']['|'.join(origin)]['record_sha256'],
+        'original_reference_receipt':original_receipt,
+        'reviewed_sample_sha256':sha(_v55_r4_occurrence_rows(sample)),
+        'verified_reference_occurrences':_v55_r4_occurrence_rows(rows),
+        'verified_reference_occurrence_sha256':sha(_v55_r4_occurrence_rows(rows)),
+        'historical_odds_inferred':False,'realized_historical_roi_claimed':False}
+    return out,True
+
+
+def _v55_r23_direct_qualification(histories,verified,bundle,receipt,recovery,recipe_audit,proofs,receipts, *, original_refs=None, original_audit=None):
+    """Compute remaining qualification gates on the retained original sample.
+
+    The actual proof compiler consumes completed exact-line scopes. Descriptive
+    multiplicity across retained hypotheses is not a discovery-universe proof.
+    No new training, discovery, future outcomes, or automatic review approval.
+    """
+    from scipy.stats import binomtest
+    links={(r['family'],r['system_id'],r['market']):r for r in recovery.get('records',[])}
+    tests=[];reports=[];completed=[]
+    for o,h in sorted(histories.items()):
+        if o[2] not in ('spreads','totals'):continue
+        _,sc=_v55_r4_history_screen(h); w,l=sc['wins'],sc['losses']
+        tests.append((float(binomtest(w,w+l,.5,alternative='greater').pvalue) if w+l else 1.,o))
+    adjusted={};running=0.
+    for i,(pv,o) in enumerate(sorted(tests)):
+        running=max(running,min(1.,pv*(len(tests)-i)));adjusted[o]=(pv,running)
+    for o,h in sorted(histories.items()):
+        if o[2] not in ('spreads','totals') or verified.get(o)!=h:continue
+        _,sc=_v55_r4_history_screen(h)
+        if not sc['pass']:continue
+        key='|'.join(o);link=links.get(o,{})
+        rows,basis=_v55_r23_verified_reference_rows(o,h,bundle,original_refs)
+        stratum_total=Counter(v[:2] for v in h.values()); stratum_verified=Counter(v[:2] for v in rows.values())
+        complete_strata=[{'side':sl[0],'line':sl[1],'games':n} for sl,n in sorted(stratum_total.items()) if n==stratum_verified.get(sl)]
+        p=proofs.get(key)
+        p2,changed=_v55_r23_direct_reference_scope(p,o,h,verified,bundle,receipt,receipts,original_refs=original_refs,original_receipt=(original_audit or {}).get('receipt'))
+        if changed:proofs[key]=p2;completed.append(key)
+        p=p2; _,holds=_v55_r4_proof_validity(p,h,o[2],receipts)
+        r=(bundle.get('records') or {}).get(key,{})
+        model=(recipe_audit.get('links') or {}).get(key,{})
+        provenance=r.get('saved_prior_selection_evidence') or {}
+        # R11 checks actual fold membership/forecast hashes and earlier-season
+        # training. This does not establish that historical inputs were pregame.
+        chronology={'model_oof_recipe_and_fold_membership_verified':model.get('status')=='RECIPE_AND_REFERENCE_SAMPLE_LINKED',
+                    'saved_prior_selection_matches':provenance.get('matched_occurrences',0),
+                    'historical_feature_vintage_certified':False}
+        missing=[]
+        if not link.get('expected_live_definition_sha256'):missing.append('EXACT_HISTORICAL_LIVE_PREDICATE_REQUIRED')
+        if not p or 'PREGAME_FEATURE_VINTAGE_NOT_ATTESTED' in holds:missing.append('HISTORICAL_FEATURE_INPUT_LINEAGE_REQUIRED')
+        if not p or holds & {'MULTIPLE_TESTING_REVIEW_NOT_ATTESTED','EXISTING_FULL_HISTORY_VALIDATION_EVIDENCE_NOT_LINKED','INDEPENDENT_CHRONOLOGICAL_FOLDS_NOT_ATTESTED','INDEPENDENT_RULE_FREEZE_NOT_ATTESTED'}:missing.append('ORIGINAL_SEARCH_SCOPE_AND_SELECTION_CONTROL_REQUIRED')
+        if not p or 'SOURCE_INDEPENDENCE_NOT_ATTESTED' in holds:missing.append('ORIGINAL_SOURCE_DEPENDENCY_REVIEW_REQUIRED')
+        if not p or not (p.get('reference_repricing_audit') or {}).get('status')=='PASS':missing.append('EXACT_PREKICK_PRICE_SCOPE_OR_EXISTING_REVIEW_REQUIRED')
+        reports.append({'family':o[0],'system_id':o[1],'market':o[2],'sample_sha256':sha(_v55_r4_occurrence_rows(h)),
+            'statistical_screen':sc,'exact_definition_sha256':link.get('expected_live_definition_sha256'),
+            'reference_basis_counts':basis,'direct_verified_prekick_reference_rows':len(rows),'fully_verified_reference_strata':complete_strata,
+            'chronology':chronology,'retained_universe_raw_p':adjusted[o][0], 'retained_universe_holm_p':adjusted[o][1],
+            'missing_evidence':missing,'remaining_proof_holds':sorted(holds), 'direct_price_scope_completed':changed})
+    return {'status':'R23_DIRECT_REFERENCE_PRICE_AND_METHOD_GATE_COMPILER','systems':reports,
+        'retained_universe_hypotheses':len(tests),'retained_universe_not_original_search_scope':True,'binomial_independence_assumption_not_certified':True,
+        'direct_price_scopes_completed':completed,'proofs_created_from_unreviewed_statistics':0,
+        'original_reference_source_recovery':original_audit or {},
+        'uses_2026_outcomes':False,'new_discovery_or_refit':False,'bet_authority':0}
+
+
 def _v55_r4_price_sample(history, proof, q):
     """No synthetic historical prices. Use a reviewed line/price contract.
 
@@ -9539,6 +9721,20 @@ def _v55_r4_price_sample(history, proof, q):
             except (ValueError,TypeError,KeyError):return {},'MONEYLINE_HISTORICAL_PRICE_JOIN_INVALID'
         return {k:v for k,v in sampled.items() if v[0]==side},None
     if scope.get('reference_lines_eligible_for_repricing') is not True:return {},'REFERENCE_LINE_POLICY_NOT_ATTESTED'
+    if scope.get('scope')=='R23_DIRECT_VERIFIED_EXACT_SIDE_LINE':
+        if scope.get('reviewed_sample_sha256')!=sha(_v55_r4_occurrence_rows(history)):
+            return {},'R23_REVIEWED_SAMPLE_HASH_DRIFT'
+        verified={}
+        try:
+            for y,g,hs,hl,result in scope['verified_reference_occurrences']:
+                k=(int(y),s(g));v=(hs,num(hl),result)
+                if k in verified or history.get(k)!=v:raise ValueError('reference row mismatch')
+                verified[k]=v
+            if sha(_v55_r4_occurrence_rows(verified))!=scope.get('verified_reference_occurrence_sha256'):raise ValueError('reference hash mismatch')
+        except (KeyError,TypeError,ValueError):return {},'R23_REFERENCE_SCOPE_INTEGRITY_FAILURE'
+        exact={k:v for k,v in history.items() if v[0]==side and v[1]==line}
+        if not exact or any(verified.get(k)!=v for k,v in exact.items()):return {},'R23_EXACT_REFERENCE_STRATUM_NOT_VERIFIED'
+        return exact,None
     if scope.get('scope')=='EXACT_SIDE_LINE':
         return {k:v for k,v in history.items() if v[0]==side and v[1]==line},None
     if scope.get('scope')=='AUDITED_POOLED_REFERENCE_LINES':
@@ -9813,9 +10009,16 @@ def _v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery,verif
             link.update(identity_status='R11_MODEL_RECIPE_REFERENCE_SAMPLE_MATCH',expected_live_definition_sha256=definition,
                         historical_recipe_sha256=model['recipe_sha256'],model_artifact_sha256=model['model_artifact_sha256'])
     recovery['identity_counts']=dict(Counter(r['identity_status'] for r in recovery['records']))
+    matrix_audit={'status':'R23_ORIGINAL_MATRIX_READ_NOT_REQUESTED','training_or_refit_performed':False}
+    if os.getenv('NCAAF_V55_R23_VERIFY_ORIGINAL_INPUTS','0')=='1':
+        try:
+            from google.cloud import bigquery
+            matrix,source=research.ml_cfbd_prior_training_rows(client=bigquery.Client(project='sharplogger'),canonical_manifest=canonical[0],canonical_sides=canonical[1],canonical_audit=canonical[2])
+            matrix_audit=research.v55_r23_verify_core_stat_fold_matrices(matrix,manifest);matrix_audit['source_audit']=source
+        except Exception as exc:matrix_audit={'status':'HOLD_R23_ORIGINAL_MATRIX_READ','error':type(exc).__name__+':'+str(exc)[:200],'training_or_refit_performed':False}
     return {'status':'R11_RECIPE_EXPORT_VERIFIED','manifest_uri':uri,'manifest_sha256':manifest_digest,'manifest_digest_kind':('CANONICAL_JSON' if active_manifest is not None and manifest_recovery['status']!='R14_ISOLATED_RECIPE_MANIFEST_EXACT_ARTIFACT_MATCH' else 'TRANSPORT_BYTES'),'r14_manifest_recovery':manifest_recovery,
             'oof_receipt':{'uri':audit['uri'],'sha256':rec['sha256']},'models':models,'links':summary,'issues':issues,
-            'original_pregame_vintage_certified':False,'bet_authority':0},overlays,links
+            'original_pregame_vintage_certified':False,'r23_original_matrix_readback':matrix_audit,'bet_authority':0},overlays,links
 
 
 def _v55_r12_overlay_records(overlays, recipe_audit, base_verified):
@@ -9987,7 +10190,7 @@ def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, rec
             receipts[name]=resolved
             inspected[name]={'uri':resolved['uri'],'sha256':resolved['sha256'],'schema':data.get('schema'),'status':data.get('status')}
             original_documents.append((name,data))
-            complete_fields=('pregame_feature_audit','multiple_testing_audit','source_independence_audit','live_recipe','reference_repricing_audit')
+            complete_fields=('pregame_feature_audit','multiple_testing_audit','source_independence_audit','live_recipe')
             found={k:p for k,p in _v55_r18_direct_reviewed_records(data).items() if all(isinstance(p.get(f),dict) for f in complete_fields)}
             # Existing per-system review records may be stored in an original
             # audit rather than a separate approved release. Require explicit
@@ -10002,7 +10205,7 @@ def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, rec
                         if k in found and found[k]!=p:conflicted.add(k)
                         else:found[k]=p
             for k,p in found.items():
-                if not all(isinstance(p.get(field),dict) for field in ('pregame_feature_audit','multiple_testing_audit','source_independence_audit','live_recipe','reference_repricing_audit')):continue
+                if not all(isinstance(p.get(field),dict) for field in ('pregame_feature_audit','multiple_testing_audit','source_independence_audit','live_recipe')):continue
                 if k in conflicted:continue
                 old=recovered.get(k,proofs.get(k))
                 if old is not None and not all(isinstance(old.get(f),dict) for f in complete_fields):
@@ -10013,12 +10216,12 @@ def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, rec
     from ncaaf_v55_research import v55_assemble_existing_qualification_fragments
     linked={(r['family'],r['system_id'],r['market']):r.get('expected_live_definition_sha256') for r in recovery.get('records',[])}
     scope={'|'.join(o):(sha(_v55_r4_occurrence_rows(h)),linked.get(o)) for o,h in histories.items() if (verified or {}).get(o)==h}
-    assembled,assembly_audit=v55_assemble_existing_qualification_fragments(original_documents,scope)
+    assembled,assembly_audit=v55_assemble_existing_qualification_fragments(original_documents,scope,allow_direct_price=True)
     conflicted.update(assembly_audit['conflicting_systems'])
     for k,p in assembled.items():
         if k not in conflicted and k not in recovered:
             existing=proofs.get(k)
-            if not existing or not all(isinstance(existing.get(f),dict) for f in ('pregame_feature_audit','multiple_testing_audit','source_independence_audit','live_recipe','reference_repricing_audit')):
+            if not existing or not all(isinstance(existing.get(f),dict) for f in ('pregame_feature_audit','multiple_testing_audit','source_independence_audit','live_recipe')):
                 recovered[k]=p
     for k in conflicted:proofs.pop(k,None);recovered.pop(k,None)
     # Verify any referenced original source (including CSVs) against the pinned
@@ -10432,7 +10635,7 @@ def _v55_r7_build_or_read(doc,histories,library,digest,library_digest,gcs,bucket
     return bundle,verified,summary
 
 
-def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipts,*,digest,library_digest,r9_prices=None):
+def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipts,*,digest,library_digest,r9_prices=None,r23_scopes=None):
     """Publish actual reviewed proofs, never substitute reference records.
 
     Optional external reviewed bundle is explicitly pinned. Existing approved
@@ -10462,6 +10665,8 @@ def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipt
         if p is None:continue
         if o not in verified:issues[key]=['R7_REFERENCE_INTEGRITY_NOT_VERIFIED'];continue
         sample,holds=_v55_r4_proof_validity(p,h,o[2],receipts)
+        if (p.get('reference_repricing_audit') or {}).get('scope')=='R23_DIRECT_VERIFIED_EXACT_SIDE_LINE':
+            if not r23_scopes or r23_scopes.get(key)!=sha(p):holds.add('R23_DIRECT_SCOPE_NOT_RECOMPUTED_THIS_RUN')
         if not holds:
             from ncaaf_v55_research import v55_verify_existing_qualification_methodology
             method=v55_verify_existing_qualification_methodology(o,sample,p,receipts)
@@ -10491,6 +10696,8 @@ def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipt
         joint=_v55_r4_intersection([samples[o] for o in components]);m=components[0][2]
         if any(o[2]!=m for o in components):issues[key]=['COMBINATION_MARKET_MISMATCH'];continue
         _,holds=_v55_r4_proof_validity(p,joint,m,receipts,combo=True)
+        if (p.get('reference_repricing_audit') or {}).get('scope')=='R23_DIRECT_VERIFIED_EXACT_SIDE_LINE':
+            holds.add('R23_DIRECT_SCOPE_NOT_SUPPORTED_FOR_COMBINATION_PROOF')
         if not holds and m=='h2h':
             ph=_v55_r11_verify_ml_proof_prices(p,r9_prices)
             if ph:holds.add(ph)
@@ -10499,7 +10706,7 @@ def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipt
     audit={'status':'R7_NO_COMPLETE_REVIEWED_PROOFS' if not accepted else 'R7_REVIEWED_PROOFS_VALIDATED',
            'reviewed_input_records':len(candidate),'accepted_proof_records':len(accepted),'rejected_proof_records':issues,
            'current_json_written':False,'bet_authority':0}
-    if accepted and os.getenv('NCAAF_V55_R7_PUBLISH_REVIEWED_PROOFS','0')=='1':
+    if accepted and os.getenv('NCAAF_V55_R7_PUBLISH_REVIEWED_PROOFS','0')=='1' and not r23_scopes:
         # Never silently publish a partial replacement of a reviewed release.
         if issues or len(accepted)!=len(candidate):
             audit['status']='R7_REVIEWED_PROOF_RELEASE_INCOMPLETE_NOT_PUBLISHED'
@@ -11243,11 +11450,15 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
         signals,excluded_model_captures=_v55_r12_reconcile_model_captures(signals,recipe_audit)
         if recipe_overlay:histories.update(recipe_overlay)
         results,truncated,unmatched=_v55_r16_exact_history_combinations(histories,signals,verified_quotes,at=at)
+        r23_direct={'status':'HOLD_R7_VERIFIED_REFERENCE_REQUIRED','bet_authority':0}
         r20_review={'status':'HOLD_R7_VERIFIED_REFERENCE_REQUIRED','bet_authority':0}
         if r7_bundle is not None and r7_verified is not None:
             r20_review=_v55_r20_original_evidence_review(gcs,doc,r7_bundle,histories,r7_verified,recovery,proofs,receipts,bucket=bucket)
+            r23_refs,r23_source=_v55_r23_original_reference_evidence(gcs,bucket,doc,r7_bundle,r7_audit.get('receipt'))
+            r23_direct=_v55_r23_direct_qualification(histories,r7_verified,r7_bundle,r7_audit.get('receipt'),recovery,recipe_audit,proofs,receipts,original_refs=r23_refs,original_audit=r23_source)
+            r23_scopes={k:sha(proofs[k]) for k in r23_direct['direct_price_scopes_completed']}
             proofs,r7_review=_v55_r7_compile_reviewed_proofs(proofs,histories,r7_verified,gcs,bucket,receipts,
-                digest=digest,library_digest=current_digest,r9_prices=r9_prices)
+                digest=digest,library_digest=current_digest,r9_prices=r9_prices,r23_scopes=r23_scopes)
         # Reviewed exact-definition proofs can link any family, but only when the proof
         # has passed the existing source, sample, vintage and selection review checks.
         for link in recovery.get('records',[]):
@@ -11263,7 +11474,8 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R22_DIRECT_HISTORY_CHECKS_RESEARCH_DISPLAY_REFRESH'
+        qualification['backend_revision']='R23_DIRECT_REFERENCE_PRICE_AND_METHOD_GATE_COMPILER'
+        qualification['r23_direct_qualification']=r23_direct
         from ncaaf_v55_research import v55_r22_direct_history_checks
         qualification['r22_direct_history_checks']=v55_r22_direct_history_checks(histories,r7_verified or {},recovery['records'])
         qualification['r20_original_evidence_review']=r20_review
@@ -13039,6 +13251,75 @@ def integration_test_main(argv=None):
         require(key in accepted and audit['accepted_proof_records']==1,'shared production compiler rejected complete fixture')
         return 'Complete existing review fragments feed the production compiler; missing, conflicting, contaminated and mismatched evidence held. Synthetic proof only.'
     test('r21_shared_existing_methodology_and_fragments',r21_methodology_and_fragments)
+    def r23_direct_reference_gate():
+        from unittest.mock import patch
+        from ncaaf_v55_research import v55_assemble_existing_qualification_fragments
+        o=('CORE','R17_FIXTURE_CORE','spreads'); key='|'.join(o);h=histories[o];e=event('CORE');fp=sha(_v55_r4_occurrence_rows(h));definition=e['frozen_definition_sha256']
+        pin=sha('method');receipts={'method':{'sha256':pin,'uri':'gs://fixture/method.json'}}
+        proof={'historical_occurrence_sha256':fp,'live_definition_sha256':definition,'frozen_definition_sha256':definition,'pinned_source_name':'method','pinned_source_sha256':pin,'operator_approved':True,'uses_2026_outcomes':False,'market':'spreads','validation_type':'HISTORICAL_FULL_RECORD',
+            'historical_validation_audit':{'status':'PASS','audit_ref':'fixture://audit','discovery_controls_ref':'fixture://scope','source_sha256':pin,'selection_bias_reviewed':True},
+            'pregame_feature_audit':{'status':'PASS','source_ref':'fixture://features','leakage_audit_ref':'fixture://leakage','all_features_available_before_game':True},
+            'multiple_testing_audit':{'status':'PASS','audit_ref':'fixture://multiple','historical_search_adjustment_ref':'fixture://adjustment'},
+            'source_independence_audit':{'status':'PASS','audit_ref':'fixture://dependency','dependency_groups':['FIXTURE_CORE']},
+            'live_recipe':{'role':'directional','market':'spreads','feature_parity_ref':'fixture://parity'}}
+        def bundle_for(rows):
+            record={'grade_integrity_verified':True,'uses_2026_outcomes':False,'historical_occurrence_sha256':fp,'reference_row_checks':rows}
+            record['record_sha256']=sha(record);return {'records':{key:record}}
+        rows=[r+['SAVED_VERIFIED_PREGAME_SNAPSHOT',['SAVED_PREKICK_REFERENCE_MATCH']] for r in _v55_r4_occurrence_rows(h)]
+        bundle=bundle_for(rows);receipt={'uri':'gs://fixture/reference.json.gz','sha256':sha('reference')}
+        links={'records':[{'family':o[0],'system_id':o[1],'market':o[2],'expected_live_definition_sha256':definition}]}
+        docs=[('method',{'records':{key:proof}})]
+        require(not v55_assemble_existing_qualification_fragments(docs,{key:(fp,definition)})[0],'legacy partial gate changed')
+        assembled,_=v55_assemble_existing_qualification_fragments(docs,{key:(fp,definition)},allow_direct_price=True)
+        require(key in assembled,'original non-price methodology not recovered')
+        report=_v55_r23_direct_qualification({o:h},{o:h},bundle,receipt,links,{},assembled,receipts)
+        require(report['direct_price_scopes_completed']==[key],'direct price completion missing')
+        scope=assembled[key]['reference_repricing_audit'];q=quote_normal(quotes[0],at)
+        require(_v55_r4_price_sample(h,assembled[key],q)==(h,None),'exact side line not handed off')
+        require(_v55_r4_price_sample(h,assembled[key],dict(q,line=4.5))[1] is not None,'unverified line accepted')
+        bad=dict(proof,pregame_feature_audit={'status':'FAIL'})
+        require(not _v55_r23_direct_reference_scope(bad,o,h,{o:h},bundle,receipt,receipts)[1],'missing vintage bypassed')
+        require(not _v55_r23_direct_reference_scope(dict(proof,operator_approved=False),o,h,{o:h},bundle,receipt,receipts)[1],'unreviewed statistics promoted')
+        require(not _v55_r23_direct_reference_scope(dict(proof,uses_2026_outcomes=True),o,h,{o:h},bundle,receipt,receipts)[1],'2026 outcomes accepted')
+        require(not _v55_r23_direct_reference_scope(dict(proof,reference_repricing_audit={'status':'FAIL'}),o,h,{o:h},bundle,receipt,receipts)[1],'explicit hold overwritten')
+        altered=[list(r) for r in rows];altered[0]=altered[0][:5]+['CANONICAL_PAIRED_OPEN_REFERENCE',['CANONICAL_PAIRED_OPEN_REFERENCE_MATCH']]
+        require(not _v55_r23_direct_reference_scope(proof,o,h,{o:h},bundle_for(altered),receipt,receipts)[1],'incomplete stratum cherry-picked')
+        require(not _v55_r23_direct_reference_scope(proof,o,h,{},bundle,receipt,receipts)[1],'unverified grade promoted')
+        tampered=dict(scope,verified_reference_occurrences=scope['verified_reference_occurrences'][1:]);require(_v55_r4_price_sample(h,dict(assembled[key],reference_repricing_audit=tampered),q)[1] is not None,'tampered scope accepted')
+        with patch.dict(os.environ,{'NCAAF_V55_R7_REVIEWED_PROOF_URI':'','NCAAF_V55_R7_REVIEWED_PROOF_SHA256':'','NCAAF_V55_R7_PUBLISH_REVIEWED_PROOFS':'0'}):
+            kw=dict(digest=sha('history'),library_digest=sha('library'))
+            accepted,_=_v55_r7_compile_reviewed_proofs(assembled,{o:h},{o:h},None,'fixture',receipts,**kw)
+            require(not accepted,'unrecomputed scope accepted')
+            accepted,_=_v55_r7_compile_reviewed_proofs(assembled,{o:h},{o:h},None,'fixture',receipts,r23_scopes={key:sha(assembled[key])},**kw)
+        require(key in accepted,'computed scope failed production compiler')
+        results,truncated,_=_v55_r16_exact_history_combinations({o:h},[e],quotes,at=at)
+        decisions,_=_v55_r4_build_candidates({o:h},accepted,receipts,[e],[],quotes,results,{},at=at,truncated=truncated,r7_verified={o:h})
+        require(len(decisions)==1 and decisions[0]['eligible'] and decisions[0]['bet_authority']==0,'computed scope failed candidate eligibility handoff')
+        return 'Synthetic existing non-price review + verified exact prekick rows -> compiler -> eligible candidate; missing vintage, unapproved, contaminated, incomplete strata, explicit holds, tampering and unrecomputed scope rejected.'
+    test('r23_direct_reference_gate',r23_direct_reference_gate)
+    def r23_original_source_checks():
+        import numpy as np
+        from ncaaf_v55_research import v55_r23_paired_reference_evidence, v55_r23_verify_core_stat_fold_matrices
+        base=datetime(2025,10,1,20,tzinfo=timezone.utc);obs=base-timedelta(hours=1)
+        events=[(obs,base,'spreads','home',3.5,'a'),(obs,base,'spreads','away',-3.5,'a'),(obs,base,'totals','over',48.5,'a'),(obs,base,'totals','under',48.5,'a')]
+        ref={'spread_home_line':3.5,'total_over_line':48.5}
+        both=v55_r23_paired_reference_evidence(events,ref);require(set(both)=={'spreads','totals'},'paired historical source not recovered')
+        require('spreads' not in v55_r23_paired_reference_evidence(events[1:],ref),'unpaired historical line accepted')
+        require('spreads' not in v55_r23_paired_reference_evidence(events+[(obs,base,'spreads','away',-4.5,'a')],ref),'conflicting historical line accepted')
+        require('spreads' not in v55_r23_paired_reference_evidence(events,dict(ref,spread_home_line=4.5)),'wrong reference line accepted')
+        require('spreads' not in v55_r23_paired_reference_evidence([(base,base,*events[0][2:]),*events[1:]],ref),'postkick line accepted')
+        o=('SYSTEM_MINER','R23_FIXTURE','totals');h={(2025,'g'):('UNDER',48.5,'LOSS')};key='|'.join(o)
+        r={'grade_integrity_verified':True,'uses_2026_outcomes':False,'historical_occurrence_sha256':sha(_v55_r4_occurrence_rows(h)), 'reference_row_checks':[[2025,'g','UNDER',48.5,'LOSS','HISTORICAL_PREGAME_SNAPSHOT',['PINNED_R2_REFERENCE_ONLY']]]};r['record_sha256']=sha(r);bundle={'records':{key:r}}
+        require(_v55_r23_verified_reference_rows(o,h,bundle,{(2025,'g','totals'):48.5})[0]==h,'original total line not independently recovered')
+        require(not _v55_r23_verified_reference_rows(o,h,bundle,{(2025,'g','totals'):49.5})[0],'alternate historical grade reference accepted')
+        cols=['CFBD_DIFF_CFBD_Games_Prior'];raw=[{'season':2013,'game_id':'g1','core_features':{cols[0]:2.},'home_score':24.,'away_score':10.},{'season':2014,'game_id':'g2','core_features':{cols[0]:3.},'home_score':14.,'away_score':21.}]
+        recipe={'features':cols};fold={'season':2014,'train_games':1,'test_games':1,'train_end_season':2013,'train_ids_sha256':sha([[2013,'g1']]),'test_ids_sha256':sha([[2014,'g2']]),'train_matrix_sha256':hashlib.sha256(np.array([[2.]],dtype='<f8').tobytes()+np.array([14.],dtype='<f8').tobytes()).hexdigest()}
+        manifest={'full_history_score_research':{'models':{'FULL_CORE_margin':{'recipe':recipe,'recipe_sha256':sha(recipe),'folds':[fold]}}}}
+        check=v55_r23_verify_core_stat_fold_matrices(raw,manifest);require(check['models']['FULL_CORE_margin']['status']=='PASS_EXACT_ORIGINAL_FOLD_MATRICES' and not check['feature_vintage_inferred'],'original training matrix check failed')
+        raw[0]['core_features'][cols[0]]=4.
+        require(v55_r23_verify_core_stat_fold_matrices(raw,manifest)['models']['FULL_CORE_margin']['status']=='HOLD_ORIGINAL_FOLD_MATRIX_DRIFT','changed training matrix accepted')
+        return 'Synthetic paired spread/total timestamp checks, conflicting or unmatched source rejection, exact total-line recovery, original fold matrix hash and drift checks; no fitting or cloud writes.'
+    test('r23_original_source_checks',r23_original_source_checks)
     def r21_archive_source_resolution():
         import base64,gzip
         raw=gzip.decompress(base64.b85decode(_V55_R12_REGISTRY_SEED)); calls=[]
