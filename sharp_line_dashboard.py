@@ -49352,13 +49352,13 @@ def _r21_read_published_board_cached():
 _ncaaf_legacy_fast_render_before_v55_v3 = _render_ncaaf_fast_prediction_ui
 def _render_ncaaf_fast_prediction_ui(*_v55_args, **_v55_kwargs):
     """Actual existing NCAAF route now reads the verified V5.5 publication."""
-    from ncaaf_v55_board import read_published_latest, render_r21_published_board
+    from ncaaf_v55_board import read_published_latest, render_r22_published_board
     try:
         frame,meta=_r21_read_published_board_cached()
     except Exception as exc:
         st.warning('Verified NCAAF board unavailable: '+type(exc).__name__+': '+str(exc)[:240])
         return
-    return render_r21_published_board(st,frame,meta)
+    return render_r22_published_board(st,frame,meta)
 # END V55_BACKEND_AT_ACTUAL_NCAAF_ENTRY_V3
 
 def render_scanner_tab(label, sport_key, container, force_reload=False):

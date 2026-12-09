@@ -829,6 +829,15 @@ def main():
     sport = os.environ.get("SPORT", "NBA")
     market = os.environ.get("MARKET", "All")
     bucket = os.environ.get("MODEL_BUCKET", "sharp-models")
+    # R22: scheduled callers explicitly select the non-refitting V5.5 route.
+    refresh_requested = str(sport).strip().upper()=="NCAAF" and str(market).strip().lower()=="ncaaf_v55_market_refresh"
+    if refresh_requested:
+        market="ncaaf_v55_live_audit"
+        os.environ["MARKET"]=market
+        for key in ("NCAAF_V55_LIVE_AUDIT_PRODUCER_ENABLED","NCAAF_V55_R5_CAPTURE_MODEL_ORIGINS","NCAAF_V55_PT_DISPERSION_RESEARCH","NCAAF_V55_R10_REUSE_R9_MARKET","NCAAF_V55_R21_PUBLISH_RESEARCH_BOARD"):
+            os.environ[key]="1"
+        os.environ["NCAAF_V55_SAVED_HISTORY_REBUILD_R2"]="0"
+        os.environ["NCAAF_V55_BET_AUTHORITY_MODE"]="OFF"
 
     progress_uri = os.environ.get("PROGRESS_URI")
     if not progress_uri:
@@ -894,6 +903,10 @@ def main():
             "scored_games": result.get("scoring", {}).get("scored_games", 0),
             "scored_market_sides": result.get("scoring", {}).get("scored_market_sides", 0),
             "bet_authority": 0}, sort_keys=True))
+        if refresh_requested:
+            publication=result.get("scoring",{}).get("r21_research_board_publication",{})
+            if publication.get("status")!="PASS" or not publication.get("snapshot_id"):
+                raise RuntimeError("NCAAF_V55_REFRESH_PUBLICATION_HOLD__SEE_gs://"+bucket+"/"+result_key)
         if not str(result.get("status", "")).startswith("PASS"):
             raise RuntimeError("NCAAF_V55_LIVE_AUDIT_HOLD__SEE_" + "gs://" + bucket + "/" + result_key)
         return

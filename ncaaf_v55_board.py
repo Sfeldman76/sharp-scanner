@@ -317,7 +317,7 @@ def read_published_latest(*, bq_client=None, max_market_age_minutes=180):
         frame["V55_Bet_Authority"]=0
         # Nested quote-bearing JSON was not included in the old stale mask.
         for col in ('V55_Unified_Candidates_JSON','V55_R21_Historical_Candidates_JSON',
-                    'V55_Current_Pick_Historical_Grades_JSON','V55_ML_Full_History_Shadow_JSON'):
+                    'V55_Current_Pick_Historical_Grades_JSON','V55_ML_Full_History_Shadow_JSON','V55_R22_Forecasts_JSON'):
             if col in frame.columns:frame[col]='[]'
         # Expired publications cannot retain seemingly active qualified votes.
         for col in ("Confirm_Count","Oppose_Count"):
@@ -3647,3 +3647,59 @@ def render_r21_published_board(st, frame, meta):
     if q:
         with st.expander('Historical qualification and seven-brain reconciliation'):
             st.json(q,expanded=False)
+
+
+def r22_research_detail_rows(frame, meta, *, now=None):
+    """Separate research forecast and historical diagnostic exports; never bets."""
+    from ncaaf_v55_backend import V55_EXECUTION_QUOTE_MAX_AGE
+    at=now or _utcnow()
+    def dt(value):
+        try:
+            t=datetime.fromisoformat(str(value).replace('Z','+00:00'))
+            return t.astimezone(timezone.utc) if t.tzinfo else None
+        except (TypeError,ValueError):return None
+    pub=dt(meta.get('published_at_utc'))
+    if meta.get('publication_status')!='PASS' or pub is None or not -5<=(at-pub).total_seconds()/60<=180:return [],[]
+    def load(value):
+        try:
+            v=json.loads(value or '[]');return v if isinstance(v,list) else []
+        except (TypeError,ValueError):return []
+    forecasts=[];history=[]
+    for row in frame.to_dict('records'):
+        kick=dt(row.get('Game_Start_UTC'))
+        if not kick or kick<=at:continue
+        matchup=row.get('Matchup')
+        for f in load(row.get('V55_R22_Forecasts_JSON')):
+            quote=dt(f.get('quote_observed_at_utc')); oldest=dt(f.get('oldest_pair_quote_observed_at_utc'))
+            if not (oldest and quote and oldest<=quote<=at and at-oldest<=V55_EXECUTION_QUOTE_MAX_AGE):continue
+            for brain,model in (f.get('models') or {}).items():
+                forecasts.append({'Matchup':matchup,'Market':f.get('market'),'Side':f.get('side'),'Book':f.get('book'),
+                    'Line':f.get('quoted_line'),'Odds':f.get('quoted_odds'),'Brain':brain,
+                    'Projected home margin / total':model.get('predicted_home_margin_or_total'),
+                    'Research probability':model.get('shadow_probability'),'Research expected return':model.get('shadow_ev_per_unit'),
+                    'Captured brains':', '.join(f.get('brain_signal_families') or []),'Status':'RESEARCH ONLY'})
+        for h in load(row.get('V55_R21_Historical_Candidates_JSON')):
+            q=dt(h.get('quote_observed_at_utc'))
+            if not q or not q<=at or at-q>V55_EXECUTION_QUOTE_MAX_AGE:continue
+            diag=h.get('r6_reference_diagnostic') or {}; screen=diag.get('screen') or h.get('historical_price_screen') or {}
+            ref=h.get('r18_direct_reference_qualification') or {}
+            history.append({'Matchup':matchup,'Market':h.get('market'),'Side':h.get('side'),'Book':h.get('book'),
+                'Line':h.get('line'),'Odds':h.get('odds'),'Systems':'; '.join('|'.join(map(str,c)) for c in h.get('components') or []),
+                'Wins':screen.get('wins'),'Losses':screen.get('losses'),'Pushes':screen.get('pushes'),
+                'Posterior':screen.get('posterior_prob'),'Reference status':ref.get('status'),
+                'Qualification':'QUALIFIED — NOT AUTHORIZED' if h.get('eligible') else 'RESEARCH ONLY',
+                'Holds':'; '.join(h.get('holds') or [])})
+    return forecasts,history
+
+
+def render_r22_published_board(st, frame, meta):
+    import pandas as pd
+    render_r21_published_board(st,frame,meta)
+    forecasts,history=r22_research_detail_rows(frame,meta)
+    for label,rows,key in [('Current model forecasts — research',forecasts,'forecast'),('Historical system evidence — research',history,'history')]:
+        with st.expander(label,expanded=True):
+            if rows:
+                df=pd.DataFrame(rows)
+                st.dataframe(df,use_container_width=True,hide_index=True)
+                st.download_button('Download '+label,df.to_csv(index=False),file_name='ncaaf_r22_'+key+'.csv',mime='text/csv',key='r22_'+key)
+            else:st.caption('No current verified-price records available in this publication.')

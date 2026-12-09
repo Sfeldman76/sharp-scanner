@@ -8228,7 +8228,10 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None):
     bygame=defaultdict(list)
     for c in (history or {}).get('r4_candidates',[]):
         if not isinstance(c,dict):continue
-        bygame[s(c.get('game_id'))].append({k:c.get(k) for k in ('market','side','book','line','odds','quote_observed_at_utc','kickoff_utc','components','status','eligible','holds','r18_direct_reference_qualification')})
+        bygame[s(c.get('game_id'))].append({k:c.get(k) for k in ('market','side','book','line','odds','quote_observed_at_utc','kickoff_utc','components','status','eligible','holds','historical_price_screen','expected_current_return','r6_reference_diagnostic','r18_direct_reference_qualification')})
+    forecasts=defaultdict(list)
+    for f in shadow.get('records',[]):
+        forecasts[s(f.get('game_id'))].append({k:f.get(k) for k in ('market','side','book','quoted_line','quoted_odds','quote_observed_at_utc','oldest_pair_quote_observed_at_utc','models','brain_signal_families')})
     display_rows=[]
     for r in rows:
         if r.get('V55_Bet_Decision') in ('BET','STRONG BET'):raise RuntimeError('R21_RESEARCH_ROW_HAS_BET_ACTION')
@@ -8236,6 +8239,7 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None):
             if c.get('bet_authority'):raise RuntimeError('R21_RESEARCH_CANDIDATE_AUTHORITY_NONZERO')
         display={k:v for k,v in r.items() if k not in ('V55_ML_Full_History_Shadow_JSON','V55_Current_Pick_Historical_Grades_JSON','V55_R21_Historical_Candidates_JSON')}
         display['V55_R21_Historical_Candidates_JSON']=json.dumps(bygame.get(s(r.get('Game_ID') or r.get('game_id')),[]),sort_keys=True,allow_nan=False,default=str)
+        display['V55_R22_Forecasts_JSON']=json.dumps(forecasts.get(s(r.get('Game_ID') or r.get('game_id')),[]),sort_keys=True,allow_nan=False,default=str)
         display_rows.append(display)
     frame=pd.DataFrame(display_rows)
     return publish_dataframe(frame,compact,bq_client=client,publication_type='MARKET_REFRESH')
@@ -11259,7 +11263,9 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R21_ARCHIVED_EVIDENCE_SHARED_METHOD_RESEARCH_PUBLICATION'
+        qualification['backend_revision']='R22_DIRECT_HISTORY_CHECKS_RESEARCH_DISPLAY_REFRESH'
+        from ncaaf_v55_research import v55_r22_direct_history_checks
+        qualification['r22_direct_history_checks']=v55_r22_direct_history_checks(histories,r7_verified or {},recovery['records'])
         qualification['r20_original_evidence_review']=r20_review
         from ncaaf_v55_research import v55_verify_existing_qualification_methodology
         method_results=[]
@@ -11886,7 +11892,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
         try:
             research_publication=_v55_r21_publish_from_completed_score(inputs,quotes,combined_events,saved_history,
                 {'scored_market_sides':len(records),'scored_games':len({r['game_id'] for r in records}),
-                 'r20_final_seven_brain_reconciliation':post_capture},now=datetime.now(timezone.utc))
+                 'r20_final_seven_brain_reconciliation':post_capture,'records':records},now=datetime.now(timezone.utc))
         except Exception as exc:
             research_publication={'status':'HOLD_R21_RESEARCH_BOARD_PUBLICATION','error':type(exc).__name__+':'+str(exc)[:500],'bet_authority':0}
         print('[NCAAF-V55-R21-RESEARCH-BOARD] '+json.dumps(research_publication,sort_keys=True,default=str))

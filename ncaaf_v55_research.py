@@ -1420,6 +1420,44 @@ def v55_verify_existing_qualification_methodology(origin, history, proof, receip
             'sample_games':len(rows),'statistical_screen':screen,'holds':sorted(holds),
             'repeat_discovery_or_refit':False,'bet_authority':0}
 
+def v55_r22_direct_history_checks(histories, verified, links):
+    """Recompute historical sample and overlap checks, not approval attestations.
+
+    Only exact verified samples are compared. Shared game overlap is measured
+    regardless of direction; agreement is measured separately. Neither low
+    overlap nor a passing grade proves feature vintage or selection control.
+    """
+    from itertools import combinations
+    linked={(r['family'],r['system_id'],r['market']):r for r in links}
+    selected={}; reports=[]
+    for origin,h in sorted(histories.items()):
+        if origin not in verified or h!=verified[origin] or origin[2]=='h2h':continue
+        rec=v55_verify_existing_qualification_methodology(origin,h,None,{})
+        if not rec['statistical_screen'].get('pass'):continue
+        link=linked.get(origin,{})
+        selected[origin]=h
+        reports.append({'family':origin[0],'system_id':origin[1],'market':origin[2],
+            'sample_sha256':rec['sample_sha256'],'sample_games':len(h),
+            'statistical_screen':rec['statistical_screen'],
+            'exact_definition_sha256':link.get('expected_live_definition_sha256'),
+            'grade_sample_verified':True,'selection_bias_verified':False,
+            'feature_vintage_verified':False,'price_scope_verified':False})
+    pairs=[]
+    for (a,h),(b,k) in combinations(selected.items(),2):
+        if a[2]!=b[2]:continue
+        shared=h.keys() & k.keys()
+        same=sum(h[g][0]==k[g][0] for g in shared)
+        pairs.append({'left':list(a),'right':list(b),'shared_games':len(shared),
+            'overlap_smaller_sample':len(shared)/min(len(h),len(k)),
+            'direction_agreement':same/len(shared) if shared else None,
+            'identical_occurrences':sum(h[g]==k[g] for g in shared),
+            'independence_certified':False})
+    return {'status':'DIRECT_VERIFIED_SAMPLE_AND_DEPENDENCE_MEASUREMENT',
+        'systems':reports,'pair_count':len(pairs),'pairs':pairs,
+        'missing_source_requirements':['ORIGINAL_FEATURE_VINTAGE','ORIGINAL_DISCOVERY_UNIVERSE_AND_SELECTION_CONTROLS','REFERENCE_PRICE_SCOPE'],
+        'production_approval_created':False,'bet_authority':0}
+
+
 def _v55_qualification_evidence(family, system_id, source_receipts, attestations, by_season=None):
     """Attestations are independently captured proof, not retrospective labels.
 
