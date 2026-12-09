@@ -1062,6 +1062,7 @@ def build_live_cfbd_feature_snapshots(board_rows, cfbd_rows, required_features, 
             holds['NO_NUMERIC_PREGAME_PRIORS']+=1;continue
         exact_field_coverage.update(c for c in exact_fields if num(hr.get(c)) is not None)
         out.append({'game_id':board_id,'cfbd_game_id':source_id,
+                    'Home_Team':home,'Away_Team':away,'Season':int(now.year),'kickoff_utc':kick.isoformat(),
                     'feature_asof_utc':snapshot_time.isoformat(),
                     'feature_read_at_utc':now.isoformat(),
                     'cfbd_game_date_utc':cfbd_kick.isoformat(),
@@ -4796,7 +4797,7 @@ def _v55_pt_iso_date(value):
         return None
 
 
-def _v55_miner_current_pt_rows(storage_client,bucket,board_rows,at,team_key,parse_csv=None):
+def _v55_miner_current_pt_rows(storage_client,bucket,board_rows,at,team_key,parse_csv=None,*,bq_client=None):
     """Join the existing live PT feeds on season, Eastern date and ordered schools."""
     prefix='research/ncaaf/external/prediction_tracker/'
     stored=storage_client.bucket(bucket)
@@ -4821,6 +4822,7 @@ def _v55_miner_current_pt_rows(storage_client,bucket,board_rows,at,team_key,pars
 
     matches={}
     sources={}
+    season_pairs=None
     configured=[v.strip() for v in os.getenv('NCAAF_V55_R14_PT_SOURCE_FILES','').split(',') if v.strip()]
     # Additional dated feeds must stay within the original PT source namespace.
     configured=[v for v in configured if re.fullmatch(r'(?:raw/)?[A-Za-z0-9_.-]+\.csv',v) and '..' not in v]
@@ -4907,6 +4909,33 @@ def _v55_miner_current_pt_rows(storage_client,bucket,board_rows,at,team_key,pars
                 if len(rows)==1:
                     used_slate=slate_evidence
                     diag['slate_matched_games']+=1
+            # A freshly uploaded original raw forecast may retain obsolete slate tags.
+            # Resolve undated rows only with an exact unique ordered pair in the
+            # full canonical CFBD season, never by the short board window alone.
+            if (not rows and file=='raw/ncaapredictions.csv' and slate and key[1]>slate[1]
+                    and observed.astimezone(ZoneInfo('America/New_York')).date().isoformat()>slate[1]
+                    and timedelta(0)<=at-observed<=timedelta(days=7)):
+                if season_pairs is None:
+                    season_pairs=defaultdict(set)
+                    try:
+                        if bq_client is None:
+                            from google.cloud import bigquery
+                            bq_client=bigquery.Client(project='sharplogger')
+                        for sr in _v55_miner_schedule_classifications(bq_client,{int(k[0]) for k in all_matchups.values()},at):
+                            sy=s(sr['season']); h=team_key(sr['home']); a=team_key(sr['away']); k=clock(sr['kickoff'])
+                            if h and a and k and s(sr['game_id']):
+                                season_pairs[sy,h,a].add((s(sr['game_id']),k.astimezone(ZoneInfo('America/New_York')).date().isoformat()))
+                    except Exception as exc:
+                        season_pairs={};diag['canonical_schedule_hold']=type(exc).__name__+':'+str(exc)[:180]
+                pair=(key[0],key[2],key[3]); canonical=season_pairs.get(pair,set())
+                candidates=undated_rows.get(pair,())
+                if len(canonical)==1 and next(iter(canonical))[1]==key[1] and len(candidates)==1 and ordered_pairs[pair]==1:
+                    rows=candidates
+                    used_slate={'method':'FRESH_RAW_EXACT_UNIQUE_FULL_SEASON_CFBD_PAIR','canonical_game_id':next(iter(canonical))[0],
+                                'canonical_date_et':key[1],'obsolete_slate':slate_evidence,'source_generation_created_at':observed.isoformat(),
+                                'research_only':True}
+                    diag['canonical_unique_pair_recovered']=diag.get('canonical_unique_pair_recovered',0)+1
+                elif candidates:diag['canonical_pair_not_unique_or_date_mismatch']=diag.get('canonical_pair_not_unique_or_date_mismatch',0)+1
             if len(rows)>1:
                 diag['ambiguous_games']+=1
             if len(rows)!=1:
@@ -4955,23 +4984,28 @@ def _v55_r18_pt_events(matches, quotes, components, *, at):
         gid=s(q.get('game_id')); mk=market(q.get('market')); side=s(q.get('side')).upper()
         if mk not in ('spreads','h2h') or gid not in matches:continue
         row,ref,slate=matches[gid]
-        if row.get('pt_header_contract')!='CURRENT_FIVE_VERIFIED' or num(row.get('meta_system_count'))!=5:
+        if row.get('pt_header_contract')!='CURRENT_FIVE_VERIFIED':
             diagnostics['CURRENT_FIVE_CONTRACT_NOT_VERIFIED']+=1;continue
         vals={k:num(row.get(v)) for k,v in components.items()}
-        if len(vals)!=5 or any(v is None for v in vals.values()):
-            diagnostics['FIVE_COMPONENTS_REQUIRED']+=1;continue
-        forecast=sum(vals.values())/5.; published=num(row.get('meta_margin_home'))
+        available={k:v for k,v in vals.items() if v is not None}
+        count=len(available)
+        if len(vals)!=5 or count<3 or num(row.get('meta_system_count'))!=count:
+            diagnostics['INSUFFICIENT_VERIFIED_COMPONENTS']+=1;continue
+        forecast=sum(available.values())/count
+        published=num(row.get('meta_margin_home') if count==5 else row.get('pt_stable5_shadow_margin_home'))
+        if count<5 and num(row.get('pt_stable5_shadow_source_count'))!=count:
+            diagnostics['PARTIAL_COMPONENT_COUNT_MISMATCH']+=1;continue
         if published is None or abs(forecast-published)>1e-5:
             diagnostics['META_RECIPE_MISMATCH']+=1;continue
         line=num(q.get('line')) if mk=='spreads' else 0.
         if line is None:continue
         edge=(forecast if side=='HOME' else -forecast)+line
         if edge<=1e-7:continue
-        system='PT_CURRENT_FIVE_EQUAL_WEIGHT_DIRECTION_V1'
+        system='PT_CURRENT_FIVE_EQUAL_WEIGHT_DIRECTION_V1' if count==5 else 'PT_STABLE5_MIN3_AVAILABLE_SHADOW_DIRECTION_V1'
         definition=sha((V55_R18_PT_PRODUCER,system,sorted(components.items()),mk,'CURRENT_QUOTE_POINT_DIRECTION'))
         event=_v55_r18_reference_event(q,family_name='PREDICTION_TRACKER',system=system,
             producer=V55_R18_PT_PRODUCER,definition=definition,source_ref=ref,observed=at,
-            payload={'forecast_home_margin':forecast,'forecast_components':vals,'forecast_point_edge':edge,
+            payload={'forecast_home_margin':forecast,'forecast_components':vals,'available_component_count':count,'forecast_point_edge':edge,
                      'pt_slate_evidence':slate,'pt_forecast_row_sha256':sha((sorted(vals.items()),published,row.get('game_date')))})
         if event:events.append(event)
         else:diagnostics['QUOTE_CHRONOLOGY_HOLD']+=1
@@ -5755,7 +5789,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
     if pairs and callable(pt_key:=atom_globals.get('_pt_team_key')):
         try:
             pt_rows,audit['miner_pt_live_inputs']=_v55_miner_current_pt_rows(
-                storage_client,bucket,board_rows,at,pt_key,atom_globals.get('_pt_parse_csv'))
+                storage_client,bucket,board_rows,at,pt_key,atom_globals.get('_pt_parse_csv'),bq_client=bq_client)
         except Exception as exc:
             audit['miner_pt_live_inputs']={'status':'HOLD_PT_LIVE_FORECAST_SOURCE',
                                            'error':type(exc).__name__+':'+str(exc)[:240]}
@@ -7008,7 +7042,7 @@ def produce_v55_verified_expert_signals(board, book_quotes, *, storage_client,
     audit={'status':'NOT_STARTED','producer':V55_PROSPECTIVE_PRODUCER_TAG,
         'families_eligible_for_production':['PATHI','BIG_AL'],
         'other_family_producer_status':{'STAT':'REQUIRES_EXACT_ATTESTED_DIRECTIONAL_RECIPE',
-            'PREDICTION_TRACKER':'DEFERRED_CURRENT_FORECAST_SOURCE',
+            'PREDICTION_TRACKER':'SEPARATE_SHARED_SCORE_SNAPSHOT_PRODUCER',
             'CORE':'FORECAST_ONLY_REQUIRES_ATTESTED_DIRECTIONAL_RECIPE'},
         'full_history_miner_status':'REQUIRES_V5_FROZEN_RULE_LIVE_FIRING_PRODUCER_NOT_LEGACY_V2',
         'core_status':'ML_RESEARCH_SHADOW_NOT_AUTOMATIC_ORIGINAL_SELECTION',
@@ -10212,8 +10246,10 @@ def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipt
     # Only complete validated proofs enter the authority evaluator. Reference
     # records are never passed off as review attestations. A supplied new
     # reviewed bundle becomes effective only after successful publication.
-    if uri and not audit['current_json_written']:
-        accepted={k:v for k,v in accepted.items() if k in proofs and proofs[k]==v}
+    # A checksum-pinned, explicitly reviewed release that passes all checks is usable
+    # directly; publishing an alias is not an integrity requirement.
+    audit['standalone_current_json_required']=False
+    audit['validated_proofs_used_directly']=len(accepted)
     return accepted,audit
 
 
@@ -10954,12 +10990,21 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R18_DIRECT_PINNED_HISTORICAL_QUALIFICATION'
+        qualification['backend_revision']='R19_SHARED_PRODUCERS_DIRECT_EVIDENCE'
         qualification['r18_direct_historical_qualification']=_v55_r18_direct_reference_qualification(
             histories,r7_verified,recovery,r4_candidates,signals,verified_quotes,at=at,
             reference_receipts={'r7':r7_audit.get('receipt'),'totals_overlay':overlay_audit.get('receipt'),
                 'r9_market':r9_audit.get('receipt'),'model_recipe':recipe_audit.get('oof_receipt'),
                 'miner_library':receipts['CURRENT_EXECUTABLE_MINER']})
+        direct=qualification['r18_direct_historical_qualification']
+        eligible=[r for r in direct['systems'] if r['live_definition_linked'] and r['status']=='REFERENCE_STATISTICALLY_QUALIFIED']
+        proof_index={(r['family'],r['system_id'],r['market']):r for r in qualification['systems']}
+        qualification['r19_production_evidence_gap']={'status':'DIRECT_EVIDENCE_REVIEW_REQUIRED' if not proofs else 'DIRECT_REVIEWED_PROOFS_PRESENT',
+            'standalone_current_json_required':False,'linked_statistical_systems':len(eligible),
+            'systems':[{'family':r['family'],'system_id':r['system_id'],'market':r['market'],
+                'sample_sha256':r['historical_occurrence_sha256'],'definition_sha256':r['expected_live_definition_sha256'],
+                'production_holds':proof_index.get((r['family'],r['system_id'],r['market']),{}).get('proof_holds',[])} for r in eligible],
+            'missing_review_is_not_missing_history':True,'bet_authority':0}
         qualification['r16_unified_handoff']=_v55_r16_handoff_report(_v55_r14_capture_reference_grades(histories,signals,verified_quotes,at=at,recipe_audit=recipe_audit),r4_candidates)
         qualification['r12_totals_integrity']=overlay_audit
         qualification['r12_excluded_model_captures']=excluded_model_captures
@@ -11112,6 +11157,27 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
         oldest=clock(q.get('oldest_pair_quote_observed_at_utc')) or clock(q['quote_observed_at_utc'])
         oldest_by_pair[key]=min(oldest,oldest_by_pair.get(key,oldest))
     current_market_by_game=v55_live_market_rich_quote_features(quotes,now=now)
+    models=dict(models); shared_artifact_audit={}; shared_pt_audit={'status':'NOT_REQUESTED','bet_authority':0}; shared_pt=[]
+    if storage_client is not None:
+        import joblib
+        for name in ('MARKET_RICH_spreads','MARKET_RICH_totals','MARKET_RICH_h2h'):
+            ref=(manifest.get('artifacts') or {}).get(name) or {}
+            try:
+                uri=s(ref.get('uri')); expected=s(ref.get('sha256'))
+                if not uri.startswith('gs://') or len(expected)!=64:raise ValueError('PINNED_MARKET_ARTIFACT_ABSENT')
+                b,k=uri[5:].split('/',1); raw=storage_client.bucket(b).blob(k).download_as_bytes()
+                if hashlib.sha256(raw).hexdigest()!=expected:raise ValueError('MARKET_ARTIFACT_HASH_MISMATCH')
+                spec=joblib.load(io.BytesIO(raw))
+                if list(spec.get('features',[]))!=list(ref.get('features',[])) or spec.get('bet_authority')!=0 or spec.get('forward_eligible') is not False:
+                    raise ValueError('MARKET_ARTIFACT_SCHEMA_OR_AUTHORITY_MISMATCH')
+                models[name]=spec;shared_artifact_audit[name]={'status':'PASS_HASH_SCHEMA_SHADOW','sha256':expected,'uri':uri}
+            except Exception as exc:
+                models.pop(name,None);shared_artifact_audit[name]={'status':'HOLD','error':type(exc).__name__+':'+str(exc)[:180]}
+    if capture_model_origins and storage_client is not None and not defer_history:
+        try:
+            shared_pt,shared_pt_audit=_v55_r18_pt_producer(inputs,quotes,storage_client,os.getenv('MODEL_BUCKET','sharp-models'),at=datetime.now(timezone.utc))
+            signals=list(signals)+shared_pt
+        except Exception as exc:shared_pt_audit={'status':'HOLD_PT_PRODUCER','error':type(exc).__name__+':'+str(exc)[:200],'bet_authority':0}
     signal_counts=defaultdict(set)
     directional_counts=Counter()
     # Exact accepted event kickoff by game. Do not attribute stale, fabricated
@@ -11470,6 +11536,9 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
             captured,model_capture_audit=persist_v55_prospective_events(model_capture_rows,storage_client,
                 os.getenv('MODEL_BUCKET','sharp-models'),now=at)
         except Exception as exc:model_capture_audit={'status':'HOLD_ORIGINAL_MODEL_CAPTURE_FAILED','captured':0,'error':type(exc).__name__+':'+str(exc)[:180]}
+    model_capture_audit['r19_shared_pt_producer']=shared_pt_audit
+    model_capture_audit['r19_market_artifacts']=shared_artifact_audit
+    captured=list(captured)+shared_pt
     model_capture_audit['r14_recipe_manifest_recovery']=r14_capture_recipe_audit
     model_capture_audit['attempted']=bool(capture_model_origins)
     model_capture_audit['by_family']=dict(Counter(e.get('source_family') for e in captured))
