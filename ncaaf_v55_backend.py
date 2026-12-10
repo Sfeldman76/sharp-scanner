@@ -11812,11 +11812,11 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R26_CFBD_SOURCE_RECONSTRUCTION_AND_FROZEN_REFERENCE_RECOVERY'
+        qualification['backend_revision']='R26A_CANONICAL_SOURCE_PIN_HANDOFF'
         if os.getenv('NCAAF_V55_R26_RECOVER_HISTORY','0')=='1':
             try:
                 if r7_verified is None or r7_bundle is None:raise ValueError('R26_PINNED_R7_REQUIRED')
-                recovered_source=_v55_r26_historical_recovery(gcs,bucket,receipts,recipe_audit,library,r9_evaluator,current_digest,digest,histories,r7_verified,r4_candidates)
+                recovered_source=_v55_r26_historical_recovery(gcs,bucket,doc.get('source_sha256') or {},recipe_audit,library,r9_evaluator,current_digest,digest,histories,r7_verified,r4_candidates)
                 qualification['r26_historical_source_recovery']=recovered_source
                 recipe_audit['r26_cfbd_prior_chronology']=recovered_source['source']['chronology']
             except Exception as exc:
