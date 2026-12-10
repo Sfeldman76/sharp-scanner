@@ -9922,6 +9922,54 @@ def _v55_r14_capture_reference_grades(histories,signals,quotes,*,at,recipe_audit
     return {'status':'R14_ORIGINAL_CAPTURE_REFERENCE_HANDOFF','by_family':{f:dict(c) for f,c in counts.items()},'rejected':dict(rejected),'picks':rows,'history_is_reference_not_approved_proof':True,'bet_authority':0}
 
 
+def _v55_r24_matrix_cache(gcs,bucket,manifest,canonical_pins,build):
+    """Immutable matrix verification receipt, scoped to exact recipes and CFBD pins.
+
+    A cache hit proves historical matrix identity only, not pregame availability.
+    Explicit original-input verification forces a fresh read; ordinary refresh reuses
+    the immutable receipt. No training, publication of authority, or inferred vintage.
+    """
+    names=[f'FULL_{fam}_{target}' for fam in ('CORE','STAT') for target in ('margin','total')]
+    models=(manifest.get('full_history_score_research') or {}).get('models') or {}
+    scope={'schema':'V55_R24_MATRIX_CACHE_V1','canonical':canonical_pins,
+           'models':{n:sha(models.get(n) or {}) for n in names}}
+    root=V55_R7_ROOT+'r24_matrix_verification/'; path=root+sha(scope)+'.json'
+    def validate(out):
+        if out.get('feature_vintage_inferred') is not False or out.get('training_or_refit_performed') is not False or out.get('bet_authority')!=0:return False
+        if set(out.get('models',{}))!=set(names):return False
+        for n in names:
+            expected={int(f['season']):f for f in models.get(n,{}).get('folds',[])}
+            actual=out['models'][n]; folds=actual.get('folds',[])
+            if not expected or len(folds)!=len(expected) or {f['season'] for f in folds}!=set(expected):return False
+            if actual.get('status')!='PASS_EXACT_ORIGINAL_FOLD_MATRICES':return False
+            for f in folds:
+                if f.get('pass') is not True or set(f.get('checks',{}))!={'train_ids','train_matrix','test_ids','train_count','test_count','earlier_train_seasons'} or not all(v is True for v in f['checks'].values()) or f.get('train_matrix_sha256')!=expected[f['season']].get('train_matrix_sha256'):return False
+        return True
+    if build is None:
+        try:
+            raw=gcs.bucket(bucket).blob(path).download_as_bytes(); payload=json.loads(raw)
+            if payload.get('scope')!=scope or payload.get('audit_sha256')!=sha(payload['audit']) or not validate(payload['audit']):raise ValueError('R24_MATRIX_CACHE_INVALID')
+            return dict(payload['audit'],r24_cache_status='PASS_REUSED_VERIFIED_MATRIX',r24_receipt={'uri':'gs://'+bucket+'/'+path,'sha256':hashlib.sha256(raw).hexdigest()})
+        except Exception as exc:return {'status':'HOLD_R24_MATRIX_CACHE_NOT_AVAILABLE','error':type(exc).__name__+':'+str(exc)[:180]}
+    out=build()
+    if not validate(out):return dict(out,r24_cache_status='HOLD_MATRIX_CHECKS_INCOMPLETE')
+    payload={'scope':scope,'audit':out,'audit_sha256':sha(out)}
+    raw=json.dumps(payload,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
+    try:
+        receipt=_v55_r7_write_immutable(gcs,bucket,path,raw,'application/json')
+        return dict(out,r24_cache_status='PASS_PERSISTED_VERIFIED_MATRIX',r24_receipt=receipt)
+    except Exception as exc:return dict(out,r24_cache_status='HOLD_MATRIX_CACHE_WRITE',r24_cache_error=type(exc).__name__+':'+str(exc)[:180])
+
+
+def _v55_r24_directional_dependency(samples):
+    """Detect identical directional game sets despite differing line/grade values.
+
+    No arbitrary correlation threshold or inference of independence from low overlap.
+    """
+    fingerprints=[sha(sorted((int(y),str(g),v[0]) for (y,g),v in h.items())) for h in samples if h]
+    return len(fingerprints)!=len(set(fingerprints))
+
+
 def _v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery,verified_reference_history=None, *, active_manifest=None):
     """Attach actual model-recipe evidence to the saved CFBD occurrence sample.
 
@@ -10009,13 +10057,14 @@ def _v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery,verif
             link.update(identity_status='R11_MODEL_RECIPE_REFERENCE_SAMPLE_MATCH',expected_live_definition_sha256=definition,
                         historical_recipe_sha256=model['recipe_sha256'],model_artifact_sha256=model['model_artifact_sha256'])
     recovery['identity_counts']=dict(Counter(r['identity_status'] for r in recovery['records']))
-    matrix_audit={'status':'R23_ORIGINAL_MATRIX_READ_NOT_REQUESTED','training_or_refit_performed':False}
-    if os.getenv('NCAAF_V55_R23_VERIFY_ORIGINAL_INPUTS','0')=='1':
-        try:
-            from google.cloud import bigquery
-            matrix,source=research.ml_cfbd_prior_training_rows(client=bigquery.Client(project='sharplogger'),canonical_manifest=canonical[0],canonical_sides=canonical[1],canonical_audit=canonical[2])
-            matrix_audit=research.v55_r23_verify_core_stat_fold_matrices(matrix,manifest);matrix_audit['source_audit']=source
-        except Exception as exc:matrix_audit={'status':'HOLD_R23_ORIGINAL_MATRIX_READ','error':type(exc).__name__+':'+str(exc)[:200],'training_or_refit_performed':False}
+    def build_matrix():
+        from google.cloud import bigquery
+        matrix,source=research.ml_cfbd_prior_training_rows(client=bigquery.Client(project='sharplogger'),canonical_manifest=canonical[0],canonical_sides=canonical[1],canonical_audit=canonical[2])
+        out=research.v55_r23_verify_core_stat_fold_matrices(matrix,manifest);out['source_audit']=source
+        return out
+    try:
+        matrix_audit=_v55_r24_matrix_cache(gcs,bucket,manifest,{n:receipts.get(n) for n in V55_R7_CANONICAL},build_matrix if os.getenv('NCAAF_V55_R23_VERIFY_ORIGINAL_INPUTS','0')=='1' else None)
+    except Exception as exc:matrix_audit={'status':'HOLD_R24_ORIGINAL_MATRIX_READ','error':type(exc).__name__+':'+str(exc)[:200],'training_or_refit_performed':False}
     return {'status':'R11_RECIPE_EXPORT_VERIFIED','manifest_uri':uri,'manifest_sha256':manifest_digest,'manifest_digest_kind':('CANONICAL_JSON' if active_manifest is not None and manifest_recovery['status']!='R14_ISOLATED_RECIPE_MANIFEST_EXACT_ARTIFACT_MATCH' else 'TRANSPORT_BYTES'),'r14_manifest_recovery':manifest_recovery,
             'oof_receipt':{'uri':audit['uri'],'sha256':rec['sha256']},'models':models,'links':summary,'issues':issues,
             'original_pregame_vintage_certified':False,'r23_original_matrix_readback':matrix_audit,'bet_authority':0},overlays,links
@@ -11231,6 +11280,8 @@ def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, qu
                     groups=_v55_r4_dependency_groups(origin,proof,e,miner_rules)
                     if len(components)>1 and (not groups or groups&deps):holds.add('DEPENDENT_OR_UNATTESTED_COMBINATION_SOURCES')
                     deps.update(groups)
+            if len(components)>1 and _v55_r24_directional_dependency([histories[o] for o in components if o in histories]):
+                holds.add('R24_IDENTICAL_DIRECTIONAL_GAME_MEMBERSHIP')
             full_fingerprints=[full_history_fingerprints[o] for o in components if o in full_history_fingerprints]
             if len(full_fingerprints)!=len(set(full_fingerprints)):
                 holds.add('IDENTICAL_HISTORICAL_COMPONENT_SAMPLES')
@@ -11474,7 +11525,7 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R23_DIRECT_REFERENCE_PRICE_AND_METHOD_GATE_COMPILER'
+        qualification['backend_revision']='R24_MATRIX_CACHE_AND_DIRECTIONAL_DEPENDENCY_GATE'
         qualification['r23_direct_qualification']=r23_direct
         from ncaaf_v55_research import v55_r22_direct_history_checks
         qualification['r22_direct_history_checks']=v55_r22_direct_history_checks(histories,r7_verified or {},recovery['records'])
