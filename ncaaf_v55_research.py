@@ -5465,6 +5465,512 @@ def v55_r25_cfbd_prior_chronology_read(client, manifest):
                 qualification_limitation='WAREHOUSE_ARITHMETIC_ONLY__ORIGINAL_RAW_SOURCE_AND_LOADER_RECIPE_NOT_INDEPENDENTLY_ATTESTED')
 
 
+_V55_R26_ADVANCED={'Off_PPA': ('offense.ppa', 'off_ppa'), 'Off_Success': ('offense.successRate', 'off_success_rate'), 'Off_Explosiveness': ('offense.explosiveness', 'off_explosiveness'), 'Off_LineYards': ('offense.lineYards', 'off_line_yds'), 'Off_StuffRate': ('offense.stuffRate', 'off_stuff_rate'), 'Off_PowerSuccess': ('offense.powerSuccess', 'off_power_success'), 'Off_Pass_PPA': ('offense.passingPlays.ppa', 'off_pass_ppa'), 'Off_Pass_Success': ('offense.passingPlays.successRate', 'off_pass_success_rate'), 'Off_Pass_Explosiveness': ('offense.passingPlays.explosiveness', 'off_pass_explosiveness'), 'Off_Rush_PPA': ('offense.rushingPlays.ppa', 'off_rush_ppa'), 'Off_Rush_Success': ('offense.rushingPlays.successRate', 'off_rush_success_rate'), 'Off_Rush_Explosiveness': ('offense.rushingPlays.explosiveness', 'off_rush_explosiveness'), 'Off_PassingDown_PPA': ('offense.passingDowns.ppa',), 'Off_PassingDown_Success': ('offense.passingDowns.successRate',), 'Off_PassingDown_Explosiveness': ('offense.passingDowns.explosiveness',), 'Off_StandardDown_PPA': ('offense.standardDowns.ppa',), 'Off_StandardDown_Success': ('offense.standardDowns.successRate',), 'Off_StandardDown_Explosiveness': ('offense.standardDowns.explosiveness',), 'Off_OpenFieldYards': ('offense.openFieldYards',), 'Off_SecondLevelYards': ('offense.secondLevelYards',), 'Off_TotalPPA': ('offense.totalPPA',), 'Off_Drives': ('offense.drives',), 'Off_Plays': ('offense.plays',), 'Def_PPA': ('defense.ppa', 'def_ppa'), 'Def_Success': ('defense.successRate', 'def_success_rate'), 'Def_Explosiveness': ('defense.explosiveness', 'def_explosiveness'), 'Def_LineYards': ('defense.lineYards', 'def_line_yds'), 'Def_StuffRate': ('defense.stuffRate', 'def_stuff_rate'), 'Def_PowerSuccess': ('defense.powerSuccess', 'def_power_success'), 'Def_Pass_PPA': ('defense.passingPlays.ppa', 'def_pass_ppa'), 'Def_Pass_Success': ('defense.passingPlays.successRate', 'def_pass_success_rate'), 'Def_Pass_Explosiveness': ('defense.passingPlays.explosiveness', 'def_pass_explosiveness'), 'Def_Rush_PPA': ('defense.rushingPlays.ppa', 'def_rush_ppa'), 'Def_Rush_Success': ('defense.rushingPlays.successRate', 'def_rush_success_rate'), 'Def_Rush_Explosiveness': ('defense.rushingPlays.explosiveness', 'def_rush_explosiveness'), 'Def_PassingDown_PPA': ('defense.passingDowns.ppa',), 'Def_PassingDown_Success': ('defense.passingDowns.successRate',), 'Def_PassingDown_Explosiveness': ('defense.passingDowns.explosiveness',), 'Def_StandardDown_PPA': ('defense.standardDowns.ppa',), 'Def_StandardDown_Success': ('defense.standardDowns.successRate',), 'Def_StandardDown_Explosiveness': ('defense.standardDowns.explosiveness',), 'Def_OpenFieldYards': ('defense.openFieldYards',), 'Def_SecondLevelYards': ('defense.secondLevelYards',), 'Def_TotalPPA': ('defense.totalPPA',), 'Def_Drives': ('defense.drives',), 'Def_Plays': ('defense.plays',)}
+
+# R26: recovered historical CFBD source lane.  The R11 model recipes and the
+# frozen atom evaluator below are intentionally unchanged.
+_V55_R26_DATASET='sharplogger.sharp_data.'
+_V55_R26_ARCHIVE=_V55_R26_DATASET+'ncaaf_cfbd_api_archive'
+_V55_R26_BUILD=_V55_R26_DATASET+'ncaaf_cfbd_archive_research_build_20261019_232359'
+_V55_R26_TARGET=_V55_R26_DATASET+'ncaaf_cfbd_archive_research_v1'
+_V55_R26_QUOTES=_V55_R26_DATASET+'ncaaf_archive_market_provider_quotes_v1'
+_V55_R26_NET={
+    'CFBD_Season_Net_PPA_Prior':('CFBD_Season_Off_PPA_Prior','CFBD_Season_Def_PPA_Prior'),
+    'CFBD_Recent3_Net_PPA_Prior':('CFBD_Recent3_Off_PPA_Prior','CFBD_Recent3_Def_PPA_Prior'),
+    'CFBD_Season_Net_Success_Prior':('CFBD_Season_Off_Success_Prior','CFBD_Season_Def_Success_Prior'),
+    'CFBD_Season_Net_Explosiveness_Prior':('CFBD_Season_Off_Explosiveness_Prior','CFBD_Season_Def_Explosiveness_Prior'),
+}
+
+
+def _v55_r26_game_key(y,g):
+    if isinstance(y,bool) or isinstance(g,bool):raise ValueError('boolean identity')
+    y=int(y);g=str(g).strip()
+    if not 2013<=y<=2025 or not g.isdigit() or int(g)<=0:raise ValueError('historical identity')
+    return y,str(int(g))
+
+
+def _v55_r26_timestamp(v):
+    try:
+        t=datetime.fromisoformat(str(v).replace('Z','+00:00'))
+        # BigQuery Game_Date is the UTC time standardized by the original
+        # CFBD loader. Raw API kickoff strings must carry an actual offset.
+        return t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t.astimezone(timezone.utc)
+    except (TypeError,ValueError,OverflowError):return None
+
+
+def _v55_r26_unique(index, key, value):
+    # A later identical row must not resurrect an earlier conflict.
+    if key not in index:index[key]=value
+    elif index[key]!=value:index[key]=None
+
+
+def _v55_r26_api_game_records(payload_rows):
+    games={}; lines=defaultdict(list); advanced={}; holds=Counter(); coverage=Counter(); schedule_teams=defaultdict(set)
+    for row in payload_rows:
+        endpoint=row.get('Endpoint')
+        if endpoint not in ('/games','/lines','/stats/game/advanced'):continue
+        try:
+            p=json.loads(row['Payload_JSON']) if isinstance(row['Payload_JSON'],str) else row['Payload_JSON']
+            if not isinstance(p,dict):raise ValueError('not object')
+            key=_v55_r26_game_key(p.get('season'),p.get('id') if endpoint in ('/games','/lines') else p.get('gameId'))
+            if int(row['Season'])!=key[0]:raise ValueError('season mismatch')
+        except (TypeError,ValueError,KeyError,OverflowError):holds['INVALID_API_PAYLOAD']+=1;continue
+        coverage[f'{key[0]}|{endpoint}']+=1
+        if endpoint=='/games':
+            h=_canonical_name(p.get('homeTeam'));a=_canonical_name(p.get('awayTeam'));kick=clock(p.get('startDate'))
+            hp,ap=num(p.get('homePoints')),num(p.get('awayPoints'))
+            # Explicit completion plus integer final scores. Do not use
+            # the existence of game metrics as a completion substitute.
+            complete=p.get('completed') is True and all(v is not None and v>=0 and v==int(v) for v in (hp,ap))
+            if not h or not a or h==a or not kick:holds['BAD_GAME_IDENTITY']+=1;continue
+            v={'home':h,'away':a,'kick':kick.isoformat(),'completed':complete,'home_score':hp if complete else None,'away_score':ap if complete else None,
+               'week':num(p.get('week')),'home_conf':p.get('homeConference') or '', 'away_conf':p.get('awayConference') or '',
+               'home_class':p.get('homeClassification') or '', 'away_class':p.get('awayClassification') or '',
+               'home_elo':num(p.get('homePregameElo')),'away_elo':num(p.get('awayPregameElo')),
+               'neutral':p.get('neutralSite') if isinstance(p.get('neutralSite'),bool) else None}
+            schedule_teams[key].update((h,a))
+            if key not in games:games[key]=v
+            elif games[key] is not None:
+                old=games[key]
+                essential=('home','away','kick','completed','home_score','away_score')
+                if any(old[f]!=v[f] for f in essential):games[key]=None
+                else:
+                    # Static metadata revisions do not invalidate a verified
+                    # final and kickoff. Conflicting optional inputs are held.
+                    for f in v:
+                        if f not in essential and old[f]!=v[f]:old[f]=None
+        elif endpoint=='/lines':
+            if not isinstance(p.get('lines'),list):holds['INVALID_LINES_LIST']+=1;continue
+            lines[key].append(p)
+        elif endpoint=='/stats/game/advanced':
+            team=_canonical_name(p.get('team'));opp=_canonical_name(p.get('opponent'))
+            if not team or not opp or team==opp:holds['BAD_ADVANCED_IDENTITY']+=1;continue
+            def val(path):
+                cur=p
+                for part in path.split('.'):
+                    if not isinstance(cur,dict):return None
+                    cur=cur.get(part)
+                return num(cur)
+            # The mapping below is copied from standardize_advanced in the
+            # recovered warehouse loader, not inferred from column prefixes.
+            vals={dest:next((x for src in paths if (x:=val(src)) is not None),None) for dest,paths in _V55_R26_ADVANCED.items()}
+            _v55_r26_unique(advanced,(*key,team),(opp,vals))
+    holds['CONFLICTING_GAME_KEYS']=sum(v is None for v in games.values())
+    holds['CONFLICTING_ADVANCED_KEYS']=sum(v is None for v in advanced.values())
+    # Preserve affected teams, rather than withholding an entire season for
+    # one conflict. Raw games with unknown identities are still reported.
+    conflict_teams=sorted({(k[0],t) for k,v in games.items() if v is None for t in schedule_teams[k]})
+    return games,lines,advanced,{'api_rows_by_season_endpoint':dict(coverage),'holds':dict(holds),'conflicting_schedule_team_keys':conflict_teams}
+
+
+def _v55_r26_stage1_matches(games, canonical):
+    if canonical is None:return set()
+    _, cg,_, teams,_=_checked_canonical(*canonical)
+    matches=set()
+    for k,g in games.items():
+        if not g or not g['completed'] or k not in cg or cg[k].get('role_verification_status')!='HOME_AWAY_VERIFIED':continue
+        ss=teams[k]
+        if len(ss)!=2:continue
+        sides={}
+        for name,r in ss.items():
+            role=str(r.get('is_home_verified')).strip()
+            if role not in ('0','1') or role in sides:break
+            sides[role]=(name,r)
+        if set(sides)!= {'0','1'}:continue
+        h,hr=sides['1'];a,ar=sides['0']
+        aliases=lambda n,r:{_canonical_name(v) for v in (n,r.get('source_team_label'),r.get('cfbd_team_key')) if v}
+        if (g['home'] not in aliases(h,hr) or g['away'] not in aliases(a,ar) or
+            g['home'] in aliases(a,ar) or g['away'] in aliases(h,hr) or
+            g['kick'][:10]!=str(cg[k].get('game_date') or '')[:10] or
+            num(hr.get('team_score'))!=g['home_score'] or num(ar.get('team_score'))!=g['away_score'] or
+            num(hr.get('opponent_score'))!=g['away_score'] or num(ar.get('opponent_score'))!=g['home_score']):continue
+        matches.add(k)
+    return matches
+
+
+def _v55_r26_formatted_spread_matches(line,formatted,home,away):
+    import re
+    x=num(line)
+    if x is None or not -100<=x<=100:return False
+    f=str(formatted or '').strip()
+    if x==0:
+        if f.lower() in ('pk','pick','pickem',"pick'em",'pick em','0','0.0'):return True
+        z=re.fullmatch(r'(.+?)\s+[-+]?0(?:\.0+)?',f)
+        return bool(z and _canonical_name(z[1]) in (home,away))
+    m=re.fullmatch(r'(.+?)\s+([+-]?\d+(?:\.\d+)?)',f)
+    if not m:return False
+    return _canonical_name(m[1])==(home if x<0 else away) and num(m[2])==-abs(x)
+
+
+def _v55_r26_market_reference_rows(provider_rows, games, api_lines, stage1_matches):
+    """Exact archived provider contents + raw /lines and /games reconciliation.
+
+    Output is a retrospective reference ledger, NOT a prekick observation or
+    historical executable price. No timestamp is synthesized. A provider's
+    conflict is excluded; deterministic median-low uses an actual observed line.
+    """
+    import statistics
+    raw=defaultdict(set); checked=defaultdict(set); holds=Counter(); counts=Counter(); metadata={}
+    fields=(('spread_quoted','spread'),('total_quoted','overUnder'),('spread_open','spreadOpen'),('total_open','overUnderOpen'))
+    for k,records in api_lines.items():
+        g=games.get(k)
+        if not g or not g['completed']:continue
+        for p in records:
+            if (_canonical_name(p.get('homeTeam'))!=g['home'] or _canonical_name(p.get('awayTeam'))!=g['away'] or
+                clock(p.get('startDate'))!=clock(g['kick']) or num(p.get('homeScore'))!=g['home_score'] or num(p.get('awayScore'))!=g['away_score']):
+                holds['API_LINES_GAME_IDENTITY_OR_SCORE_MISMATCH']+=1;continue
+            for item in p['lines']:
+                if not isinstance(item,dict):continue
+                book=str(item.get('provider') or '').strip().lower()
+                if not book:continue
+                oriented=_v55_r26_formatted_spread_matches(item.get('spread'),item.get('formattedSpread'),g['home'],g['away'])
+                for field,src in fields:
+                    value=num(item.get(src));bounds=(-100,100) if field.startswith('spread') else (1,150)
+                    if value is None or not bounds[0]<=value<=bounds[1]:continue
+                    # A spread opener uses the same provider's documented home
+                    # convention, verified on its associated formatted spread.
+                    if field.startswith('spread') and not oriented:holds['FORMATTED_SPREAD_ORIENTATION_UNVERIFIED']+=1;continue
+                    raw[(*k,book,field)].add(value)
+    provider_values=defaultdict(set)
+    for r in provider_rows:
+        try:k=_v55_r26_game_key(r['season'],r['game_id'])
+        except (ValueError,TypeError,KeyError):holds['BAD_PROVIDER_IDENTITY']+=1;continue
+        counts[f'{k[0]}|provider_rows']+=1
+        g=games.get(k);book=str(r.get('provider') or '').strip().lower()
+        if not g or not g['completed'] or not book or r.get('source_endpoint')!='/lines' or _canonical_name(r.get('home_team'))!=g['home'] or _canonical_name(r.get('away_team'))!=g['away']:
+            holds['PROVIDER_GAME_IDENTITY_OR_SOURCE_MISMATCH']+=1;continue
+        for field,_ in fields:
+            v=num(r.get(field))
+            if v is not None:provider_values[(*k,book,field)].add(v)
+    for key,values in provider_values.items():
+        api=raw.get(key,set())
+        if len(values)!=1 or len(api)!=1 or values!=api:
+            holds['PROVIDER_REFERENCE_CONFLICT_OR_NO_EXACT_RAW_MATCH']+=1;continue
+        k=key[:2];field=key[3];book=key[2]
+        checked[(*k,field)].add((book,next(iter(values))))
+    refs=defaultdict(dict); provider_ledger=[]
+    for key,values in sorted(checked.items()):
+        k=key[:2];field=key[2]; ordered=sorted(values); numeric=sorted(v for _,v in ordered)
+        limit=7 if field.startswith('spread') else 10
+        if numeric[-1]-numeric[0]>limit:holds['CROSS_PROVIDER_DISPERSION']+=1;continue
+        representative=float(statistics.median_low(numeric))
+        refs[k][field]=representative
+        counts[f'{k[0]}|{field}']+=1
+        if k in stage1_matches:counts[f'{k[0]}|stage1_{field}']+=1
+        provider_ledger.append({'season':k[0],'game_id':k[1],'field':field,'line':representative,'provider_values':ordered,
+                                'stage1_identity_and_final_match':k in stage1_matches,'pregame_timestamp_verified':False,'executable_price_verified':False})
+    return dict(refs),provider_ledger,{'status':'R26_CONTENT_MATCHED_ARCHIVED_REFERENCE_RESEARCH' if provider_ledger else 'HOLD_R26_NO_CONTENT_MATCHED_REFERENCES',
+       'by_season_field':dict(counts),'holds':dict(holds),'reference_policy':'RAW_CFBD_LINES_AND_PROVIDER_TABLE_EXACT_MATCH__ACTUAL_MEDIAN_LOW__NO_TIME_INFERENCE',
+       'historical_roi_certified':False,'bet_authority':0}
+
+
+def _v55_r26_side_rows(rows,games,metrics):
+    result={};holds=Counter()
+    for r in rows:
+        try:k=_v55_r26_game_key(r['Season'],r['Game_ID'])
+        except (ValueError,TypeError,KeyError):holds['BAD_SIDE_IDENTITY']+=1;continue
+        g=games.get(k);team=_canonical_name(r.get('Team_Key'));opp=_canonical_name(r.get('Opponent_Key'));role=num(r.get('Is_Home'))
+        if (not g or role not in (0,1) or team!=g['home' if role==1 else 'away'] or opp!=g['away' if role==1 else 'home'] or
+            _v55_r26_timestamp(r.get('Game_Date'))!=clock(g['kick'])):
+            holds['SIDE_GAME_ROLE_OR_KICKOFF_MISMATCH']+=1;continue
+        vals={c:num(r.get(c)) for c in metrics}
+        _v55_r26_unique(result,(*k,team),vals)
+    holds['CONFLICTING_SIDE_KEYS']=sum(v is None for v in result.values())
+    return result,dict(holds)
+
+
+def _v55_r26_reconstruct_prior_state(games, raw, advanced, raw_metrics, *, conflict_teams=()):
+    """Original finite-observation rolling semantics, strict prior completed games.
+
+    Raw derived PBP game metrics from the historical build are separate from
+    advanced endpoint payload metrics. Missing source rows hold that metric
+    history rather than pretending that absent records are true nulls.
+    """
+    teams=defaultdict(list);invalid_teams={tuple(x) for x in conflict_teams}
+    for (y,gid),g in games.items():
+        if not g:continue
+        for role in ('home','away'):teams[y,g[role]].append((clock(g['kick']),gid,g,role))
+    states={};counts=Counter()
+    for (y,team),fixtures in teams.items():
+        fixtures.sort(key=lambda v:(v[0],v[1])); obs=defaultdict(list); sums=defaultdict(float); completed=[];bad=set();ambiguous=False
+        if (y,team) in invalid_teams:counts['TEAM_SEASON_WITH_CONFLICTING_SCHEDULE_KEY']+=1
+        for i,(kick,gid,g,role) in enumerate(fixtures):
+            key=(y,gid,team);opp=g['away' if role=='home' else 'home'];current={}
+            same_day=(i>0 and fixtures[i-1][0].date()==kick.date()) or (i+1<len(fixtures) and fixtures[i+1][0].date()==kick.date())
+            if same_day:ambiguous=True
+            # Unknown final / missing kickoff record is never treated as a
+            # completed prior. Same-day games leave an explicit hold.
+            if not ambiguous and (y,team) not in invalid_teams:
+                current['CFBD_Games_Prior']=float(len(completed))
+                for metric in raw_metrics:
+                    if metric in bad:continue
+                    vals=obs[metric]
+                    # Match the original loader: last N finite observations,
+                    # NOT last N game rows followed by null removal.
+                    for label,n in (('Season',None),('Recent3',3),('Recent5',5)):
+                        q=vals if n is None else vals[-n:]
+                        current[f'CFBD_{label}_{metric}_Prior']=(sums[metric]/len(q) if n is None else sum(q)/len(q)) if q else None
+                for dest,(a,b) in _V55_R26_NET.items():
+                    if a in current and b in current:current[dest]=current[a]-current[b] if current[a] is not None and current[b] is not None else None
+                current['Team_Game_Number_Prior']=len(completed)
+                if completed:
+                    p=completed[-1];current.update(Prev_Points_For=p[1],Prev_Points_Against=p[2],Pregame_Prev_SU_Margin=p[1]-p[2],
+                           Team_WinPct_Prior=sum(1 if q[1]>q[2] else .5 if q[1]==q[2] else 0 for q in completed)/len(completed),
+                           Days_Since_Last_Game_System=(kick-p[0]).total_seconds()/86400.0)
+            else:counts['AMBIGUOUS_CHRONOLOGY_SIDE']+=1
+            states[key]=current
+            if not g['completed']:
+                # All rows are historical. A preceding unconfirmed final may
+                # be a cancellation or an incomplete archive: fail closed.
+                ambiguous=True;counts['UNCONFIRMED_PRIOR_GAME']+=1;continue
+            rr=raw.get(key);aa=advanced.get(key)
+            for metric in raw_metrics:
+                if metric in _V55_R26_ADVANCED:
+                    source=aa[1] if aa is not None and aa[0]==opp else None
+                else:source=rr
+                if source is None or metric not in source:bad.add(metric);continue
+                value=source[metric]
+                if value is not None:obs[metric].append(value);sums[metric]+=value
+            pf=g['home_score' if role=='home' else 'away_score'];pa=g['away_score' if role=='home' else 'home_score']
+            completed.append((kick,pf,pa))
+    return states,dict(counts)
+
+
+def _v55_r26_compare_priors(target,states,games,requested,stage1_matches):
+    results={f:Counter() for f in requested};matched_cells=defaultdict(dict);holds=Counter();by_year=defaultdict(Counter)
+    for (y,gid,team),row in target.items():
+        if row is None or (y,gid) not in stage1_matches:holds['TARGET_NOT_UNIQUE_STAGE1_MATCH']+=1;continue
+        g=games[y,gid];opp=g['away'] if team==g['home'] else g['home'];own=states.get((y,gid,team),{});other=states.get((y,gid,opp),{})
+        if own.get('CFBD_Games_Prior') is None or own.get('CFBD_Games_Prior')!=row.get('CFBD_Games_Prior'):
+            holds['TEAM_COMPLETED_GAME_COUNT_PARITY_FAILED']+=1;continue
+        for f in requested:
+            c=f.removeprefix('CFBD_DIFF_');isopp=c.startswith('CFBD_Opp_');base='CFBD_'+c[len('CFBD_Opp_'):] if isopp else c
+            src=other if isopp else own
+            if c not in row or base not in src:results[f]['unavailable_source_or_recipe']+=1;continue
+            # Opponent prior scope also has to reconcile its completed count.
+            if isopp:
+                opprow=target.get((y,gid,opp))
+                if not opprow or src.get('CFBD_Games_Prior') is None or src['CFBD_Games_Prior']!=opprow.get('CFBD_Games_Prior'):
+                    results[f]['opponent_count_mismatch']+=1;continue
+            actual=row[c];expected=src[base]
+            if actual is None and expected is None:results[f]['both_missing']+=1
+            elif actual is None or expected is None:results[f]['missing_mismatch']+=1
+            elif math.isclose(actual,expected,rel_tol=1e-8,abs_tol=1e-9):
+                results[f]['matched_finite']+=1;matched_cells[y,gid,team][c]=actual;by_year[str(y)]['matched_finite']+=1
+            else:results[f]['value_mismatch']+=1;by_year[str(y)]['value_mismatch']+=1
+    report={}
+    for f,c in results.items():
+        report[f]={'counts':dict(c),'status':'MATCHED_AVAILABLE_ARITHMETIC' if c['matched_finite'] and not c['value_mismatch'] and not c['missing_mismatch'] else 'HOLD_MISMATCH_OR_NO_FINITE_COMPARISON'}
+    return matched_cells,{'status':'R26_CONTENT_RECONSTRUCTED_PRIOR_ARITHMETIC','fields':report,'matched_fields_on_available_cells':sum(v['status']=='MATCHED_AVAILABLE_ARITHMETIC' for v in report.values()),
+         'requested_features':len(requested),'target_side_count':len(target),'compared_finite_cells_by_season':{y:dict(c) for y,c in by_year.items()},'holds':dict(holds),
+         'original_loader_source_sha256':'faf318285aed54065102f7da3973a68f9809f737b4e50eeb78931787f5752703',
+         'all_model_inputs_reconstructed':False,'historical_feature_vintage_certified':False,'original_loader_recipe_verified':False,'bet_authority':0}
+
+
+def v55_r26_read_historical_sources(client, manifest, canonical):
+    requested=sorted({c for n,m in (manifest.get('full_history_score_research') or {}).get('models',{}).items()
+                      if n in ('FULL_CORE_margin','FULL_CORE_total','FULL_STAT_margin','FULL_STAT_total') for c in (m.get('recipe') or {}).get('features',[])})
+    if not requested:raise ValueError('R26_NO_ORIGINAL_MODEL_RECIPE_FEATURES')
+    def read(table,fields,year='Season',extra=''):
+        available={f.name for f in client.get_table(table).schema}
+        if not set(fields)<=available:raise ValueError('R26_MISSING_SOURCE_COLUMNS:'+table+':'+','.join(sorted(set(fields)-available)))
+        sql='SELECT '+','.join('`'+c+'`' for c in sorted(fields))+' FROM `'+table+'` WHERE SAFE_CAST(`'+year+'` AS INT64) BETWEEN 2013 AND 2025'+extra
+        return [dict(r.items()) for r in client.query(sql).result(page_size=10000)]
+    api=read(_V55_R26_ARCHIVE,{'Season','Endpoint','Payload_JSON','Source_Tag','Params_JSON','Retrieved_At'},extra=" AND Endpoint IN ('/games','/lines','/stats/game/advanced')")
+    games,api_lines,advanced,api_audit=_v55_r26_api_game_records(api)
+    api_audit['actual_source_tags']=dict(Counter(str(x.get('Source_Tag') or 'MISSING') for x in api))
+    api_audit['retrieval_timestamp_is_not_original_market_observation']=True
+    del api
+    stage1_matches=_v55_r26_stage1_matches(games,canonical)
+    raw_cols={f.name for f in client.get_table(_V55_R26_BUILD).schema}
+    target_cols={f.name for f in client.get_table(_V55_R26_TARGET).schema}
+    idcols={'Season','Game_ID','Game_Date','Team_Key','Opponent_Key','Is_Home'}
+    # Only raw game metric names explicitly used in the original loader's
+    # rolling function, not any feature containing a suggestive substring.
+    raw_metrics=set(['CFBD_Game_Def_Drives_Derived', 'CFBD_Game_Def_EarlyDown_PPA', 'CFBD_Game_Def_EarlyDown_Success', 'CFBD_Game_Def_Explosive20_Rate', 'CFBD_Game_Def_Field_Position', 'CFBD_Game_Def_PPA_Per_Drive', 'CFBD_Game_Def_PassingDown_PPA_Derived', 'CFBD_Game_Def_PassingDown_Success_Derived', 'CFBD_Game_Def_Plays_Per_Drive', 'CFBD_Game_Def_Sack_Rate', 'CFBD_Game_Def_Scoring_Opportunity_Rate', 'CFBD_Game_Def_StandardDown_PPA_Derived', 'CFBD_Game_Def_StandardDown_Success_Derived', 'CFBD_Game_Def_Yards_Per_Drive', 'CFBD_Game_Off_Drives_Derived', 'CFBD_Game_Off_EarlyDown_PPA', 'CFBD_Game_Off_EarlyDown_Success', 'CFBD_Game_Off_Explosive20_Rate', 'CFBD_Game_Off_Field_Position', 'CFBD_Game_Off_PPA_Per_Drive', 'CFBD_Game_Off_PassingDown_PPA_Derived', 'CFBD_Game_Off_PassingDown_Success_Derived', 'CFBD_Game_Off_Plays_Per_Drive', 'CFBD_Game_Off_Sack_Rate', 'CFBD_Game_Off_Scoring_Opportunity_Rate', 'CFBD_Game_Off_StandardDown_PPA_Derived', 'CFBD_Game_Off_StandardDown_Success_Derived', 'CFBD_Game_Off_Yards_Per_Drive']) & raw_cols
+    if not raw_metrics:raise ValueError('R26_NO_ACTUAL_RAW_GAME_METRIC_COLUMNS')
+    targets=({f.removeprefix('CFBD_DIFF_') for f in requested}|{'CFBD_Games_Prior'}) & target_cols
+    raw_source_rows=read(_V55_R26_BUILD,idcols|raw_metrics|({'CFBD_Source_Tag','CFBD_Leakage_Contract'} & raw_cols))
+    raw_population={m:dict(Counter(str(x['Season']) for x in raw_source_rows if num(x.get(m)) is not None)) for m in sorted(raw_metrics)}
+    raw_source_tags=dict(Counter(str(x.get('CFBD_Source_Tag') or 'MISSING') for x in raw_source_rows))
+    raw,raw_audit=_v55_r26_side_rows(raw_source_rows,games,raw_metrics);del raw_source_rows
+    target,target_audit=_v55_r26_side_rows(read(_V55_R26_TARGET,idcols|targets),games,targets)
+    states,state_audit=_v55_r26_reconstruct_prior_state(games,raw,advanced,raw_metrics|set(_V55_R26_ADVANCED),conflict_teams=api_audit['conflicting_schedule_team_keys'])
+    matched,chronology=_v55_r26_compare_priors(target,states,games,requested,stage1_matches)
+    chronology.update(source=_V55_R26_TARGET,raw_game_metric_source=_V55_R26_BUILD,advanced_payload_source=_V55_R26_ARCHIVE,
+                      raw_game_metric_columns=sorted(raw_metrics),raw_game_metric_finite_population_by_season=raw_population,raw_build_source_tags=raw_source_tags,raw_side_identity_holds=raw_audit,target_side_identity_holds=target_audit,state_holds=state_audit,
+                      exact_stage1_games=len(stage1_matches),raw_side_rows=len(raw),advanced_side_rows=len(advanced))
+    quotes=read(_V55_R26_QUOTES,{'season','game_id','home_team','away_team','provider','source_endpoint','spread_quoted','total_quoted','spread_open','total_open'},year='season')
+    refs,ledger,market_audit=_v55_r26_market_reference_rows(quotes,games,api_lines,stage1_matches)
+    return {'games':games,'states':states,'matched_cells':matched,'stage1_matches':stage1_matches,'references':refs,'provider_ledger':ledger,
+            'audit':{'api':api_audit,'chronology':chronology,'market':market_audit}}
+
+# Explicitly reviewed atom input contracts from the frozen evaluator. Unknown
+# atoms are held, never interpreted as false or substituted with similar names.
+_V55_R26_ATOM_FIELDS={
+ 'HOME':('Is_Home',), 'ROAD':('Is_Home',),
+ 'EARLY_SEASON_WK1_4':('Week',),'MID_SEASON_WK5_9':('Week',),'LATE_SEASON_WK10_PLUS':('Week',),
+ 'FIRST_THREE_TEAM_GAMES':('Team_Game_Number_Prior',),'GAME_7_PLUS':('Team_Game_Number_Prior',),
+ 'SHORT_REST_6_OR_LESS':('Days_Since_Last_Game_System','Opp_Days_Since_Last_Game_System'),
+ 'REST_8_PLUS':('Days_Since_Last_Game_System','Opp_Days_Since_Last_Game_System'),
+ 'REST_ADV_2_PLUS':('Days_Since_Last_Game_System','Opp_Days_Since_Last_Game_System'),
+ 'REST_DISADV_2_PLUS':('Days_Since_Last_Game_System','Opp_Days_Since_Last_Game_System'),
+ 'OFF_SU_WIN':('Pregame_Prev_SU_Margin',),'OFF_SU_LOSS':('Pregame_Prev_SU_Margin',),
+ 'OFF_SHUTOUT_LOSS':('Prev_Points_For','Prev_Points_Against'),
+ 'OFF_SCORED_7_OR_LESS':('Prev_Points_For',),'OFF_SCORED_35_PLUS':('Prev_Points_For',),
+ 'OFF_ALLOWED_35_PLUS':('Prev_Points_Against',),'OFF_ALLOWED_42_PLUS':('Prev_Points_Against',),
+ 'VS_FCS':('Opponent_Subdivision',),
+ 'CFBD_ELO_ADV_75':('CFBD_Matchup_Elo_Adv',),'CFBD_ELO_ADV_125':('CFBD_Matchup_Elo_Adv',),'CFBD_ELO_DISADV_75':('CFBD_Matchup_Elo_Adv',),
+ 'CURRENT_DOG':('Opening_Spread',),'CURRENT_FAVORITE':('Opening_Spread',),
+ 'TOTAL_55_PLUS':('Opening_Total',),'TOTAL_58_PLUS':('Opening_Total',),
+ 'CFBD_POWER_SUCCESS_EDGE_10':('CFBD_Games_Prior','CFBD_Season_Off_PowerSuccess_Prior','CFBD_Opp_Season_Def_PowerSuccess_Prior'),
+ 'CFBD_STANDARD_DOWN_SUCCESS_EDGE_05':('CFBD_Games_Prior','CFBD_Season_Off_StandardDown_Success_Prior','CFBD_Opp_Season_Def_StandardDown_Success_Prior'),
+ 'CFBD_PASSING_DOWN_SUCCESS_EDGE_05':('CFBD_Games_Prior','CFBD_Season_Off_PassingDown_Success_Prior','CFBD_Opp_Season_Def_PassingDown_Success_Prior'),
+ 'CFBD_PASS_PPA_MATCHUP_EDGE_010':('CFBD_Games_Prior','CFBD_Season_Off_Pass_PPA_Prior','CFBD_Opp_Season_Def_Pass_PPA_Prior'),
+ 'CFBD_RUSH_PPA_MATCHUP_EDGE_010':('CFBD_Games_Prior','CFBD_Season_Off_Rush_PPA_Prior','CFBD_Opp_Season_Def_Rush_PPA_Prior'),
+ 'CFBD_FIELD_POSITION_ADV_5YDS':('CFBD_Games_Prior','CFBD_Season_CFBD_Game_Off_Field_Position_Prior','CFBD_Opp_Season_CFBD_Game_Off_Field_Position_Prior'),
+ 'CFBD_SACK_RATE_LOW_04':('CFBD_Games_Prior','CFBD_Season_CFBD_Game_Off_Sack_Rate_Prior'),
+ 'CFBD_SACK_RATE_ADV_03':('CFBD_Games_Prior','CFBD_Season_CFBD_Game_Off_Sack_Rate_Prior','CFBD_Opp_Season_CFBD_Game_Off_Sack_Rate_Prior'),
+ 'CFBD_EXPLOSIVE20_ADV_04':('CFBD_Games_Prior','CFBD_Season_CFBD_Game_Off_Explosive20_Rate_Prior','CFBD_Opp_Season_CFBD_Game_Off_Explosive20_Rate_Prior'),
+ 'CFBD_RECENT3_EARLY_DOWN_UP_08':('CFBD_Games_Prior','CFBD_Recent3_CFBD_Game_Off_EarlyDown_PPA_Prior','CFBD_Season_CFBD_Game_Off_EarlyDown_PPA_Prior'),
+ 'CFBD_RECENT3_EARLY_DOWN_DOWN_08':('CFBD_Games_Prior','CFBD_Recent3_CFBD_Game_Off_EarlyDown_PPA_Prior','CFBD_Season_CFBD_Game_Off_EarlyDown_PPA_Prior'),
+ 'CFBD_TEAM_PACE_70PLUS':('CFBD_Games_Prior','CFBD_Season_Off_Plays_Prior'),
+ 'CFBD_BOTH_PACE_65PLUS':('CFBD_Games_Prior','CFBD_Season_Off_Plays_Prior','CFBD_Opp_Season_Off_Plays_Prior'),
+ 'CFBD_BOTH_PACE_70PLUS':('CFBD_Games_Prior','CFBD_Season_Off_Plays_Prior','CFBD_Opp_Season_Off_Plays_Prior'),
+}
+for _n in (7,14,21,28):
+    for _role in ('WIN','LOSS'):_V55_R26_ATOM_FIELDS[f'OFF_SU_{_role}_{_n}_PLUS']=('Pregame_Prev_SU_Margin',)
+for _n in (3,4,5,6):_V55_R26_ATOM_FIELDS[f'TEAM_GAME_{_n}']=('Team_Game_Number_Prior',)
+for _role in ('TEAM','OPP'):
+    for _suffix in ('LE_400','LE_500','GE_600')+(('GE_500',) if _role=='OPP' else ()):
+        _V55_R26_ATOM_FIELDS[f'{_role}_WINPCT_{_suffix}']=('Team_WinPct_Prior' if _role=='TEAM' else 'Opp_WinPct_Prior',)
+for _a,_b in ((0,3),(3,7),(7,10),(10,14),(14,99)):
+    for _role in ('DOG','FAV'):_V55_R26_ATOM_FIELDS[f'{_role}_{_a}_{_b}']=('Opening_Spread',)
+for _label in ('6P5','7','8','9','10'):_V55_R26_ATOM_FIELDS[f'DOG_{_label}_PLUS']=('Opening_Spread',)
+for _a,_b in ((0,45),(45,52),(52,60),(60,99)):_V55_R26_ATOM_FIELDS[f'TOTAL_{_a}_{_b}']=('Opening_Total',)
+for _a in ('IMPLIED_TEAM_SCORE_LE_7','IMPLIED_TEAM_SCORE_LE_10','IMPLIED_TEAM_SCORE_LE_14','IMPLIED_OPP_SCORE_LE_7','IMPLIED_OPP_SCORE_LE_10','IMPLIED_OPP_SCORE_LE_14','SPREAD_TOTAL_RATIO_25P_PLUS','SPREAD_TOTAL_RATIO_35P_PLUS','BIG_FAVORITE_LOW_TOTAL','BIG_DOG_LOW_IMPLIED_SCORE','BIG_FAVORITE_LOW_IMPLIED_OPP'):
+    _V55_R26_ATOM_FIELDS[_a]=('Opening_Spread','Opening_Total')
+_V55_R26_MATCHUP={
+ 'CFBD_Matchup_Net_PPA_Adv':'CFBD_Season_Net_PPA_Prior','CFBD_Matchup_Net_Success_Adv':'CFBD_Season_Net_Success_Prior','CFBD_Matchup_Net_Explosiveness_Adv':'CFBD_Season_Net_Explosiveness_Prior',
+ 'CFBD_Matchup_EarlyDown_PPA_Adv':'CFBD_Season_CFBD_Game_Off_EarlyDown_PPA_Prior','CFBD_Matchup_PPA_Per_Drive_Adv':'CFBD_Season_CFBD_Game_Off_PPA_Per_Drive_Prior','CFBD_Matchup_Scoring_Opp_Rate_Adv':'CFBD_Season_CFBD_Game_Off_Scoring_Opportunity_Rate_Prior'}
+for _a,_c in {'CFBD_NET_PPA_ADV_010':'CFBD_Matchup_Net_PPA_Adv','CFBD_NET_PPA_DISADV_010':'CFBD_Matchup_Net_PPA_Adv','CFBD_NET_SUCCESS_ADV_05':'CFBD_Matchup_Net_Success_Adv','CFBD_NET_SUCCESS_DISADV_05':'CFBD_Matchup_Net_Success_Adv','CFBD_NET_EXPLOSIVENESS_ADV_010':'CFBD_Matchup_Net_Explosiveness_Adv','CFBD_EARLY_DOWN_PPA_ADV_08':'CFBD_Matchup_EarlyDown_PPA_Adv','CFBD_EARLY_DOWN_PPA_DISADV_08':'CFBD_Matchup_EarlyDown_PPA_Adv','CFBD_PPA_PER_DRIVE_ADV_025':'CFBD_Matchup_PPA_Per_Drive_Adv','CFBD_SCORING_OPP_RATE_ADV_08':'CFBD_Matchup_Scoring_Opp_Rate_Adv'}.items():_V55_R26_ATOM_FIELDS[_a]=('CFBD_Games_Prior',_c)
+for _a in ('CFBD_NET_PPA_POS_010','CFBD_NET_PPA_NEG_010'):_V55_R26_ATOM_FIELDS[_a]=('CFBD_Games_Prior','CFBD_Season_Net_PPA_Prior')
+for _a in ('CFBD_RECENT3_NET_PPA_UP_08','CFBD_RECENT3_NET_PPA_DOWN_08'):_V55_R26_ATOM_FIELDS[_a]=('CFBD_Games_Prior','CFBD_Recent3_Net_PPA_Prior','CFBD_Season_Net_PPA_Prior')
+
+
+def v55_r26_replay_frozen_rules(source,rules,evaluate_atoms):
+    """Re-evaluate the existing frozen predicates, not discover new rules.
+
+    Distinct research lane. Market-dependent predicates require the appropriate
+    recorded opener; a later quote is never placed in Opening_* fields. All
+    other rules may be graded at a content-matched quoted reference, without
+    requiring an opener. No target outcomes enter the predicate frame.
+    """
+    import pandas as pd
+    import numpy as np
+    games=source['games'];states=source['states'];cells=source['matched_cells'];refs=source['references']
+    keys=[];rows=[]
+    for k in sorted(source['stage1_matches']):
+        g=games[k];ref=refs.get(k,{})
+        if not ref:continue
+        hkey=(*k,g['home']);akey=(*k,g['away']);h=cells.get(hkey,{});a=cells.get(akey,{})
+        row={**h,'Week':g['week'],'Is_Home':1. if g['neutral'] is False else None,
+             'Opponent_Subdivision':str(g.get('away_class') or '').upper() if str(g.get('away_class') or '').upper() in ('FBS','FCS','II','III','II/III') else None,
+             'Opening_Spread':ref.get('spread_open'),'Opening_Total':ref.get('total_open')}
+        if g['home_elo'] is not None and g['away_elo'] is not None:row['CFBD_Matchup_Elo_Adv']=g['home_elo']-g['away_elo']
+        for col in ('Team_Game_Number_Prior','Prev_Points_For','Prev_Points_Against','Pregame_Prev_SU_Margin','Team_WinPct_Prior','Days_Since_Last_Game_System'):
+            if h.get('CFBD_Games_Prior') is not None:
+                v=states.get(hkey,{}).get(col)
+                # Live score producer does not emit the prior game-count field
+                # for first games; preserve that missingness.
+                if v is not None and h['CFBD_Games_Prior']>0:row[col]=v
+        if a.get('CFBD_Games_Prior') is not None and a['CFBD_Games_Prior']>0:
+            row['Opp_WinPct_Prior']=states.get(akey,{}).get('Team_WinPct_Prior')
+            row['Opp_Days_Since_Last_Game_System']=states.get(akey,{}).get('Days_Since_Last_Game_System')
+        for dest,base in _V55_R26_MATCHUP.items():
+            opp='CFBD_Opp_'+base[len('CFBD_'):]
+            if h.get(base) is not None and h.get(opp) is not None and a.get(base) is not None and math.isclose(h[opp],a[base],rel_tol=1e-8,abs_tol=1e-9):row[dest]=h[base]-a[base]
+        keys.append(k);rows.append(row)
+    histories={}; reports=[]
+    if not rows:return histories,{'status':'HOLD_R26_NO_STAGE1_MATCHED_REFERENCE_GAMES','rules':[],'bet_authority':0}
+    frame=pd.DataFrame(rows)
+    for market in ('spreads','totals','h2h'):
+        masks={x['name']:np.asarray(x['mask'],dtype=bool) for x in evaluate_atoms(frame,for_live=True,market=market,enforce_support_floor=False)}
+        for rule in sorted((r for r in rules if r['market']==market),key=lambda r:r['rule_id']):
+            origin=('SYSTEM_MINER',rule['rule_id'],market);atoms=rule['atoms'];history={};stat=defaultdict(Counter)
+            unsupported=sorted(set(atoms)-_V55_R26_ATOM_FIELDS.keys())
+            unavailable=sorted(set(atoms)-masks.keys())
+            fields=sorted({f for atom in atoms for f in _V55_R26_ATOM_FIELDS.get(atom,())})
+            if not unsupported and not unavailable and set(fields)<=set(frame.columns):
+                ready=frame[fields].notna().all(axis=1).to_numpy();mask=np.logical_and.reduce([masks[a] for a in atoms]);
+                for i,k in enumerate(keys):
+                    stat[str(k[0])]['considered']+=1
+                    if not ready[i]:stat[str(k[0])]['missing_input']+=1;continue
+                    stat[str(k[0])]['evaluated']+=1
+                    if not mask[i]:continue
+                    stat[str(k[0])]['fired']+=1
+                    on=rule['direction']=='PLAY_ON';g=games[k];ref=refs[k]
+                    if market=='h2h':side='HOME' if on else 'AWAY';line=None
+                    elif market=='spreads':
+                        side='HOME' if on else 'AWAY';line=ref.get('spread_open' if 'Opening_Spread' in fields else 'spread_quoted')
+                        if line is not None and not on:line=-line
+                    else:side='OVER' if on else 'UNDER';line=ref.get('total_open' if 'Opening_Total' in fields else 'total_quoted')
+                    result=grade(market,side,line,g['home_score'],g['away_score'])
+                    if result is None:stat[str(k[0])]['missing_grade_line']+=1;continue
+                    history[k]=(side,line,result);stat[str(k[0])][result]+=1
+            histories[origin]=history
+            reports.append({'family':origin[0],'system_id':origin[1],'market':market,'atoms':atoms,'required_fields':fields,
+                'unsupported_atoms':unsupported,'unavailable_atoms':unavailable,'missing_fields':sorted(set(fields)-set(frame.columns)),
+                'by_season':{y:dict(c) for y,c in stat.items()},'graded_games':len(history),
+                'pre2022_graded_games':sum(y<2022 for y,_ in history),'opening_input_required':any(f.startswith('Opening_') for f in fields),
+                'historical_selection_bias_certified':False,'bet_authority':0})
+    return histories,{'status':'R26_FIXED_RULE_RETROSPECTIVE_REPLAY','rules':reports,'source_games':len(rows),
+        'rules_with_graded_history':sum(bool(h) for h in histories.values()),'pre2022_spread_occurrences':sum(sum(y<2022 for y,_ in h) for o,h in histories.items() if o[2]=='spreads'),
+        'new_discovery_or_refit':False,'uses_2026_outcomes':False,'research_only':True,'bet_authority':0}
+
+
+def v55_r26_original_selection_records(files,rules):
+    """Verify recorded counts and exact saved rule identities, not the missing
+    rejected-hypothesis universe or independent freeze attestation."""
+    windows=_csv_bytes(files['season_forward_windows_v5.csv']);frozen=_csv_bytes(files['season_forward_frozen_rules_v5.csv']);paths=_csv_bytes(files['new_full_history_paths_v5.csv'])
+    saved={(r['market'],r['rule_id']):(r['direction'],tuple(sorted(r['condition_atoms'].split(' AND ')))) for r in paths}
+    expected={(r['market'],r['rule_id']):(r['direction'],tuple(sorted(r['atoms']))) for r in rules}
+    if saved!=expected or len(paths)!=len(saved):raise ValueError('R26_FROZEN_LIBRARY_ORIGINAL_PATH_DEFINITION_MISMATCH')
+    selected=Counter((r['market'],int(r['test_season'])) for r in frozen)
+    seen=set();records=[];counts=Counter()
+    for w in windows:
+        m=w['market'];y=int(w['test_season']);start=int(w['train_start_season']);end=int(w['train_end_season']);n=int(w['evaluated_candidate_conditions']);sel=int(w['selected_frozen_rules'])
+        if (m,y) in seen or m not in MARKETS or not 2013<=start<=end<y<=2025 or not 0<=sel<=n or selected[m,y]!=sel or w['selection_uses_test_season_outcomes'].lower()!='false':raise ValueError('R26_ORIGINAL_WINDOW_RECORD_INCONSISTENT')
+        seen.add((m,y));counts[m]+=n
+        records.append({'market':m,'test_season':y,'train_start':start,'train_end':end,'evaluated':n,'selected':sel,'independently_certified':w['independently_certified'].lower()=='true'})
+    if any(k not in seen for k in selected):raise ValueError('R26_FROZEN_WINDOW_NOT_RECORDED')
+    decision_summary={}
+    if 'retrospective_game_decision_ledger_v5.csv' in files:
+        fkeys={(x['market'],int(x['test_season']),x['rule_id']):x for x in frozen}
+        if len(fkeys)!=len(frozen):raise ValueError('R26_DUPLICATE_FROZEN_RULE_SEASON')
+        observed=defaultdict(Counter);duplicates=set();seen_decisions=set();bad=Counter()
+        for x in _csv_bytes(files['retrospective_game_decision_ledger_v5.csv']):
+            key=(x['market'],int(x['test_season']),x['rule_id']);rule=fkeys.get(key)
+            outcome=x['retrospective_rule_result'];side=x['rule_decision_side']
+            ident=(*key,x['source_game_id'],side)
+            if ident in seen_decisions:duplicates.add(ident)
+            seen_decisions.add(ident)
+            if (not rule or not 2013<=key[1]<=2025 or outcome not in ('WIN','LOSS','PUSH','UNKNOWN') or
+                x['rule_selected_before_test_year'].lower()!='true' or x['direction']!=rule['direction']):bad['DECISION_NOT_LINKED_TO_FROZEN_WINDOW']+=1;continue
+            expected_side=('OVER' if rule['direction']=='PLAY_ON' else 'UNDER') if key[0]=='totals' else ('HOME' if rule['direction']=='PLAY_ON' else 'AWAY')
+            if side!=expected_side:bad['SAVED_DIRECTION_DIFFERS']+=1
+            observed[key][outcome]+=1
+        matched=0;mismatches=[]
+        for key,x in fkeys.items():
+            c=observed[key]
+            if c['WIN']==int(x['test_wins']) and c['LOSS']==int(x['test_losses']) and c['PUSH']+c['UNKNOWN']==int(x['test_pushes_or_ungraded']):matched+=1
+            else:mismatches.append(list(key))
+        decision_summary={'frozen_window_grade_count_matches':matched,'frozen_window_count_mismatches':mismatches,'duplicate_game_rule_side_records':len(duplicates),'decision_link_holds':dict(bad),'game_rule_decisions':len(seen_decisions),'source_record_counts_only_not_canonical_regrading':True,'direction_comparison_policy':'SAVED_SELECTED_SIDE_VERSUS_CURRENT_HOME_PERSPECTIVE__REQUIRES_RECIPE_RECONCILIATION'}
+    return {'status':'R26_RECORDED_SELECTION_SCOPE_AND_RULE_IDENTITIES_MATCHED','recorded_windows':records,'recorded_evaluations_by_market':dict(counts),'decision_ledger_reconciliation':decision_summary,
+      'frozen_rule_season_records':len(frozen),'current_rules_exact_match':len(saved),'complete_original_discovery_universe_certified':False,
+      'independent_selection_certified':False,'bet_authority':0}
+
+
 def _v55_r11_score_recipe(name, cols, target, estimator, min_train, min_test):
     import ast, inspect, sklearn
     sources={fn.__name__:_v55_r11_recipe_digest(ast.dump(ast.parse(inspect.getsource(fn)),include_attributes=False))
