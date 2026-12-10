@@ -5767,7 +5767,33 @@ def _v55_r26_compare_priors(target,states,games,requested,stage1_matches):
          'all_model_inputs_reconstructed':False,'historical_feature_vintage_certified':False,'original_loader_recipe_verified':False,'bet_authority':0}
 
 
-def v55_r26_read_historical_sources(client, manifest, canonical):
+
+def v55_r26b_parse_recovered_lines(raw,entry):
+    """Decode the original pinned recovery, never fabricate archive observations."""
+    if hashlib.sha256(raw).hexdigest()!=entry['sha256']:raise ValueError('R26B_RECOVERY_HASH_MISMATCH')
+    payload=json.loads(raw)
+    # Accept direct API list or a recognized single list wrapper. Unknown or
+    # ambiguous envelopes hold rather than guess at the correct nested data.
+    if isinstance(payload,dict):
+        arrays=[payload[k] for k in ('data','games','payload','response','rows','lines','records') if isinstance(payload.get(k),list)]
+        if len(arrays)!=1:raise ValueError('R26B_UNKNOWN_OR_AMBIGUOUS_RECOVERY_ENVELOPE')
+        payload=arrays[0]
+    if not isinstance(payload,list) or len(payload)!=entry['expected_games']:raise ValueError('R26B_UNEXPECTED_API_GAME_COUNT')
+    keys=set();quoted=0;provider_rows=0;out=[]
+    for p in payload:
+        if not isinstance(p,dict) or not isinstance(p.get('lines'),list):raise ValueError('R26B_INVALID_GAME_PAYLOAD')
+        key=_v55_r26_game_key(p.get('season'),p.get('id'))
+        if key[0]!=entry['season'] or key in keys:raise ValueError('R26B_WRONG_SEASON_OR_DUPLICATE_GAME')
+        keys.add(key)
+        if any(not isinstance(x,dict) or not str(x.get('provider') or '').strip() for x in p['lines']):raise ValueError('R26B_INVALID_PROVIDER_PAYLOAD')
+        quoted+=bool(p['lines']);provider_rows+=len(p['lines'])
+        out.append({'Season':key[0],'Endpoint':'/lines','Payload_JSON':p,'Source_Tag':'CFBD_PINNED_2022_API_RECOVERY',
+                    'Params_JSON':None,'Retrieved_At':None})
+    if quoted!=entry['expected_quoted_games'] or provider_rows!=entry['expected_provider_rows']:raise ValueError('R26B_RECOVERY_PROVIDER_COUNT_MISMATCH')
+    return out
+
+
+def v55_r26_read_historical_sources(client, manifest, canonical, *, recovered_api_rows=()):
     requested=sorted({c for n,m in (manifest.get('full_history_score_research') or {}).get('models',{}).items()
                       if n in ('FULL_CORE_margin','FULL_CORE_total','FULL_STAT_margin','FULL_STAT_total') for c in (m.get('recipe') or {}).get('features',[])})
     if not requested:raise ValueError('R26_NO_ORIGINAL_MODEL_RECIPE_FEATURES')
@@ -5777,6 +5803,7 @@ def v55_r26_read_historical_sources(client, manifest, canonical):
         sql='SELECT '+','.join('`'+c+'`' for c in sorted(fields))+' FROM `'+table+'` WHERE SAFE_CAST(`'+year+'` AS INT64) BETWEEN 2013 AND 2025'+extra
         return [dict(r.items()) for r in client.query(sql).result(page_size=10000)]
     api=read(_V55_R26_ARCHIVE,{'Season','Endpoint','Payload_JSON','Source_Tag','Params_JSON','Retrieved_At'},extra=" AND Endpoint IN ('/games','/lines','/stats/game/advanced')")
+    api.extend(recovered_api_rows)
     games,api_lines,advanced,api_audit=_v55_r26_api_game_records(api)
     api_audit['actual_source_tags']=dict(Counter(str(x.get('Source_Tag') or 'MISSING') for x in api))
     api_audit['retrieval_timestamp_is_not_original_market_observation']=True

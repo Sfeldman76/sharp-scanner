@@ -11551,6 +11551,65 @@ _V55_R26_ORIGINAL_RESEARCH_SHA={
 }
 
 
+
+# R26B: persistent, content-addressed source catalog. Source identity is
+# separate from statistical qualification. Aliases are accepted only if the
+# bytes match the previously recorded full digest.
+_V55_R26B_2022_SHA='1351ba3408142e36538cdd9723bff479a7b7b7641b9653723be86cab3b633599'
+_V55_R26B_2022_PATHS=(
+    'research/ncaaf/cfbd_api_recovery/2022/lines_20261029T155310Z_1351ba3408142e36.json',
+    'research/ncaaf/cfbd_api_recovery/2022/lines_20261029T155408Z_1351ba3408142e36.json',
+)
+_V55_R26B_PREVIOUS_RECOVERY_SHA='ede211851c14ab303436cd9b63df7ea992c06ab935b50653b7fd1c0e0e7dc155'
+
+
+def _v55_r26b_source_catalog(bucket, source_pins):
+    # Preserve exact existing source receipts, never replace their hashes.
+    entries={}
+    for name,rec in sorted(source_pins.items()):
+        if isinstance(rec,dict) and s(rec.get('uri')).startswith('gs://') and len(s(rec.get('sha256')))==64:
+            entries['original:'+name]={'uris':[rec['uri']],'sha256':rec['sha256'],'kind':'PINNED_ORIGINAL_SOURCE'}
+    for name,sha in sorted(_V55_R26_ORIGINAL_RESEARCH_SHA.items()):
+        entries['miner:'+name]={'uris':['gs://'+bucket+'/'+_V55_R26_ORIGINAL_RESEARCH_ROOT+name],'sha256':sha,'kind':'PINNED_MINER_RESEARCH'}
+    entries['cfbd:2022:/lines']={'uris':['gs://'+bucket+'/'+p for p in _V55_R26B_2022_PATHS],
+        'sha256':_V55_R26B_2022_SHA,'kind':'CFBD_ORIGINAL_API_RECOVERY','season':2022,'endpoint':'/lines',
+        'expected_games':1463,'expected_quoted_games':1459,'expected_provider_rows':4310,
+        'recovered_on':'2026-10-29','price_timing':'ARCHIVE_QUOTE_NOT_VERIFIED_CLOSING'}
+    sha=_V55_R26B_PREVIOUS_RECOVERY_SHA
+    entries['r26a:historical_reference_research']={'uris':['gs://'+bucket+'/'+V55_R7_ROOT+'r26_historical_reference_recovery/'+sha+'.json.gz'],
+        'sha256':sha,'kind':'PERSISTED_RESEARCH_ONLY','seasons':[2013,2025]}
+    return {'schema':'NCAAF_V55_HISTORICAL_SOURCE_CATALOG_V1','entries':entries,'historical_scope':[2013,2025],
+        'warehouse_sources':{
+            'api_archive':{'table':'sharplogger.sharp_data.ncaaf_cfbd_api_archive','role':'ORIGINAL_CFBD_PAYLOADS','mutable':True},
+            'raw_build':{'table':'sharplogger.sharp_data.ncaaf_cfbd_archive_research_build_20261019_232359','role':'RAW_GAME_METRICS_RECONSTRUCTION','mutable':True},
+            'training_archive':{'table':'sharplogger.sharp_data.ncaaf_cfbd_archive_research_v1','role':'FROZEN_MODEL_INPUT_COMPARISON','mutable':True},
+            'provider_quotes':{'table':'sharplogger.sharp_data.ncaaf_archive_market_provider_quotes_v1','role':'ARCHIVED_REFERENCE_NOT_EXECUTABLE_PRICE','mutable':True}},
+        'catalog_is_not_qualification':True,'bet_authority':0}
+
+
+def _v55_r26b_catalog_receipt(gcs,bucket,catalog,*,publish=False):
+    raw=json.dumps(catalog,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
+    sha=hashlib.sha256(raw).hexdigest();path=V55_R7_ROOT+'historical_source_catalog/'+sha+'.json'
+    if publish:receipt=_v55_r7_write_immutable(gcs,bucket,path,raw,'application/json')
+    else:
+        if gcs.bucket(bucket).blob(path).download_as_bytes()!=raw:raise ValueError('R26B_CATALOG_CONTENT_MISMATCH')
+        receipt={'uri':'gs://'+bucket+'/'+path,'sha256':sha}
+    return {'status':'PASS_R26B_SOURCE_CATALOG','receipt':receipt,'entries':len(catalog['entries']),
+        'catalog_bytes_verified':True,'source_payloads_require_separate_validation':True,'bet_authority':0}
+
+
+def _v55_r26b_read_catalog_entry(gcs,entry):
+    issues={}
+    for uri in entry['uris']:
+        try:
+            bucket,path=uri[5:].split('/',1)
+            raw=gcs.bucket(bucket).blob(path).download_as_bytes()
+            if hashlib.sha256(raw).hexdigest()!=entry['sha256']:raise ValueError('R26B_ORIGINAL_SOURCE_HASH_MISMATCH')
+            return raw,{'uri':uri,'sha256':entry['sha256'],'alias_issues':issues}
+        except Exception as exc:issues[uri]=type(exc).__name__+':'+str(exc)[:160]
+    raise ValueError('R26B_NO_VERIFIED_SOURCE_ALIAS:'+json.dumps(issues,sort_keys=True))
+
+
 def _v55_r26_reconcile_saved_reference_history(histories,verified,source,library=()):
     """Corroborate original side/line/grade, never change a saved predicate or
     regrade it at a different market line. Applies to all seven brain families."""
@@ -11636,16 +11695,26 @@ def _v55_r26_historical_recovery(gcs,bucket,receipts,recipe_audit,library,evalua
     if bq_client is None:
         from google.cloud import bigquery
         bq_client=bigquery.Client(project='sharplogger')
-    source=research.v55_r26_read_historical_sources(bq_client,manifest,canonical)
+    catalog=_v55_r26b_source_catalog(bucket,receipts)
+    catalog_audit=_v55_r26b_catalog_receipt(gcs,bucket,catalog,publish=True)
+    recovery_rows=[];recovery_audit={}
+    try:
+        entry=catalog['entries']['cfbd:2022:/lines']
+        original,original_receipt=_v55_r26b_read_catalog_entry(gcs,entry)
+        recovery_rows=research.v55_r26b_parse_recovered_lines(original,entry)
+        recovery_audit={'status':'PASS_R26B_ORIGINAL_2022_LINES','receipt':original_receipt,'payload_rows':len(recovery_rows)}
+    except Exception as exc:
+        recovery_audit={'status':'HOLD_R26B_ORIGINAL_2022_LINES','error':type(exc).__name__+':'+str(exc)[:1000]}
+    source=research.v55_r26_read_historical_sources(bq_client,manifest,canonical,recovered_api_rows=recovery_rows)
+    source['audit']['source_catalog']=catalog_audit
+    source['audit']['recovered_2022_lines']=recovery_audit
     # The user's uploaded original research supplies content pins. Read back
     # the actual immutable archived files before claiming selection scope.
     files={};original_receipts={};issues={}
     for name,expected in _V55_R26_ORIGINAL_RESEARCH_SHA.items():
-        path=_V55_R26_ORIGINAL_RESEARCH_ROOT+name
         try:
-            raw=gcs.bucket(bucket).blob(path).download_as_bytes()
-            if hashlib.sha256(raw).hexdigest()!=expected:raise ValueError('R26_ORIGINAL_RESEARCH_CHECKSUM_DRIFT')
-            files[name]=raw;original_receipts[name]={'uri':'gs://'+bucket+'/'+path,'sha256':expected}
+            raw,original_receipt=_v55_r26b_read_catalog_entry(gcs,catalog['entries']['miner:'+name])
+            files[name]=raw;original_receipts[name]={'uri':original_receipt['uri'],'sha256':expected}
         except Exception as exc:issues[name]=type(exc).__name__+':'+str(exc)[:160]
     try:
         selection=research.v55_r26_original_selection_records(files,library)
@@ -11812,7 +11881,11 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R26A_CANONICAL_SOURCE_PIN_HANDOFF'
+        qualification['backend_revision']='R26B_PERSISTENT_HISTORICAL_SOURCE_CATALOG'
+        try:
+            qualification['r26b_source_catalog']=_v55_r26b_catalog_receipt(gcs,bucket,_v55_r26b_source_catalog(bucket,doc.get('source_sha256') or {}),publish=os.getenv('NCAAF_V55_R26_RECOVER_HISTORY','0')=='1')
+        except Exception as exc:
+            qualification['r26b_source_catalog']={'status':'HOLD_R26B_SOURCE_CATALOG','error':type(exc).__name__+':'+str(exc)[:300],'bet_authority':0}
         if os.getenv('NCAAF_V55_R26_RECOVER_HISTORY','0')=='1':
             try:
                 if r7_verified is None or r7_bundle is None:raise ValueError('R26_PINNED_R7_REQUIRED')
