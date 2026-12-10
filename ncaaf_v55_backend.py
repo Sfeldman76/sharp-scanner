@@ -11563,6 +11563,9 @@ _V55_R26B_2022_PATHS=(
 _V55_R26B_PREVIOUS_RECOVERY_SHA='ede211851c14ab303436cd9b63df7ea992c06ab935b50653b7fd1c0e0e7dc155'
 
 
+_V55_R26C_BASELINE_SHA='e4ded4f7e49d055c385b8c4820d00424df1f3ea47da2be8fc7e31e97731d1f21'
+
+
 def _v55_r26b_source_catalog(bucket, source_pins):
     # Preserve exact existing source receipts, never replace their hashes.
     entries={}
@@ -11578,6 +11581,8 @@ def _v55_r26b_source_catalog(bucket, source_pins):
     sha=_V55_R26B_PREVIOUS_RECOVERY_SHA
     entries['r26a:historical_reference_research']={'uris':['gs://'+bucket+'/'+V55_R7_ROOT+'r26_historical_reference_recovery/'+sha+'.json.gz'],
         'sha256':sha,'kind':'PERSISTED_RESEARCH_ONLY','seasons':[2013,2025]}
+    sha=_V55_R26C_BASELINE_SHA
+    entries['r26b:historical_reference_research']={'uris':['gs://'+bucket+'/'+V55_R7_ROOT+'r26_historical_reference_recovery/'+sha+'.json.gz'],'sha256':sha,'kind':'PERSISTED_RESEARCH_ONLY','seasons':[2013,2025]}
     return {'schema':'NCAAF_V55_HISTORICAL_SOURCE_CATALOG_V1','entries':entries,'historical_scope':[2013,2025],
         'warehouse_sources':{
             'api_archive':{'table':'sharplogger.sharp_data.ncaaf_cfbd_api_archive','role':'ORIGINAL_CFBD_PAYLOADS','mutable':True},
@@ -11754,6 +11759,34 @@ def _v55_r26_historical_recovery(gcs,bucket,receipts,recipe_audit,library,evalua
         'pinned_history_modified':False,'production_proofs_created':0,'research_only':True,'bet_authority':0}
 
 
+def _v55_r26c_read_persisted_research(gcs,bucket,source_pins,recipe_audit,library_digest,history_digest,histories,verified,candidates,*,expected=None):
+    """Routine refresh consumes pinned research evidence, never authority proofs.
+    An explicit newer receipt may replace the default only after identity checks."""
+    import gzip
+    checksum=expected or _V55_R26C_BASELINE_SHA
+    if len(checksum)!=64 or any(c not in '0123456789abcdef' for c in checksum):raise ValueError('R26C_INVALID_RESEARCH_PIN')
+    uri='gs://'+bucket+'/'+V55_R7_ROOT+'r26_historical_reference_recovery/'+checksum+'.json.gz'
+    raw,receipt=_v55_r26b_read_catalog_entry(gcs,{'uris':[uri],'sha256':checksum})
+    doc=json.loads(gzip.decompress(raw))
+    if (doc.get('schema')!='NCAAF_V55_R26_HISTORICAL_REFERENCE_RESEARCH_V1' or doc.get('historical_scope')!=[2013,2025] or doc.get('pinned_history_sha256')!=history_digest or doc.get('miner_library_sha256')!=library_digest or doc.get('model_manifest_sha256')!=recipe_audit.get('manifest_sha256') or doc.get('research_only') is not True or doc.get('uses_2026_outcomes') is not False or doc.get('bet_authority')!=0 or doc.get('production_proofs_created')!=0):raise ValueError('R26C_RESEARCH_RECEIPT_SCOPE_OR_IDENTITY_MISMATCH')
+    def load(records):
+        result={}
+        for origin,rows in records.items():
+            o=tuple(origin.split('|'))
+            if len(o)!=3 or o[2] not in ('spreads','totals','h2h'):raise ValueError('R26C_INVALID_ORIGIN')
+            h={}
+            for y,g,side,line,outcome in rows:
+                if type(y) is not int or not 2013<=y<=2025 or not str(g).isdigit() or outcome not in ('WIN','LOSS','PUSH') or side not in (('OVER','UNDER') if o[2]=='totals' else ('HOME','AWAY')) or (o[2]!='h2h' and (not isinstance(line,(int,float)) or not math.isfinite(line))) or (y,str(g)) in h:raise ValueError('R26C_INVALID_HISTORICAL_OCCURRENCE')
+                h[y,str(g)]=(side,line,outcome)
+            result[o]=h
+        return result
+    replay=load(doc['replay_records']);recovered=load(doc['saved_exact_reference_matches'])
+    # The saved lane must still match the current pinned historical cohort.
+    recovered={o:{k:v for k,v in h.items() if histories.get(o,{}).get(k)==v} for o,h in recovered.items()}
+    reports=_v55_r26_research_candidate_samples(histories,verified,replay,recovered,candidates)
+    return {'status':'R26C_PERSISTED_RESEARCH_REUSED','receipt':receipt,'source':doc['audit'],'selection':doc['selection'],'replay':doc['replay_audit'],'candidate_reference_research':reports,'candidate_numerical_passes':sum(r['status']=='PASS_R26_NUMERICAL_REFERENCE_RESEARCH' for r in reports),'research_only':True,'production_proofs_created':0,'bet_authority':0}
+
+
 def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), storage_client=None, boards=(), now=None, active_manifest=None):
     """Read a pinned library, match exact current quotes; no authority mutation."""
     uri=os.getenv('NCAAF_V55_SAVED_HISTORY_URI','').strip()
@@ -11881,9 +11914,9 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R26B_PERSISTENT_HISTORICAL_SOURCE_CATALOG'
+        qualification['backend_revision']='R26C_SOURCE_VERSION_AND_RULE_LINKAGE_PERSISTED_RESEARCH'
         try:
-            qualification['r26b_source_catalog']=_v55_r26b_catalog_receipt(gcs,bucket,_v55_r26b_source_catalog(bucket,doc.get('source_sha256') or {}),publish=os.getenv('NCAAF_V55_R26_RECOVER_HISTORY','0')=='1')
+            qualification['r26b_source_catalog']=_v55_r26b_catalog_receipt(gcs,bucket,_v55_r26b_source_catalog(bucket,doc.get('source_sha256') or {}),publish=True)
         except Exception as exc:
             qualification['r26b_source_catalog']={'status':'HOLD_R26B_SOURCE_CATALOG','error':type(exc).__name__+':'+str(exc)[:300],'bet_authority':0}
         if os.getenv('NCAAF_V55_R26_RECOVER_HISTORY','0')=='1':
@@ -11895,7 +11928,10 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             except Exception as exc:
                 qualification['r26_historical_source_recovery']={'status':'HOLD_R26_SOURCE_RECOVERY','error':type(exc).__name__+':'+str(exc)[:400],'bet_authority':0}
         else:
-            qualification['r26_historical_source_recovery']={'status':'R26_SOURCE_RECOVERY_NOT_REQUESTED','bet_authority':0}
+            try:
+                qualification['r26_historical_source_recovery']=_v55_r26c_read_persisted_research(gcs,bucket,doc.get('source_sha256') or {},recipe_audit,current_digest,digest,histories,r7_verified,r4_candidates,expected=os.getenv('NCAAF_V55_R26C_RESEARCH_SHA256','').strip() or None)
+            except Exception as exc:
+                qualification['r26_historical_source_recovery']={'status':'HOLD_R26C_PERSISTED_RESEARCH_READ','error':type(exc).__name__+':'+str(exc)[:400],'bet_authority':0}
         qualification['r25_completed_oof_methods']=sorted(locals().get('r25_methods',{}))
         qualification['r23_direct_qualification']=r23_direct
         from ncaaf_v55_research import v55_r22_direct_history_checks

@@ -5793,6 +5793,29 @@ def v55_r26b_parse_recovered_lines(raw,entry):
     return out
 
 
+def _v55_r26c_advanced_source_versions(api):
+    """Retain complete endpoint rows by recorded source tag, without selecting
+    a version based on agreement with the frozen target or betting results."""
+    groups=defaultdict(list)
+    for row in api:
+        if row.get('Endpoint')=='/stats/game/advanced':
+            groups[str(row.get('Source_Tag') or 'UNRECORDED')].append(row)
+    return groups
+
+
+def _v55_r26c_compare_advanced_versions(groups,games,raw,raw_metrics,target,requested,stage1_matches,conflict_teams):
+    reports={}
+    advanced_features=[f for f in requested if any(f.endswith('_'+m+'_Prior') for m in _V55_R26_ADVANCED) or f.endswith(('_Net_PPA_Prior','_Net_Success_Prior','_Net_Explosiveness_Prior'))]
+    for tag,rows in sorted(groups.items()):
+        _,_,advanced,audit=_v55_r26_api_game_records(rows)
+        years={int(row['Season']) for row in rows}
+        subset={k:v for k,v in games.items() if k[0] in years}
+        states,_=_v55_r26_reconstruct_prior_state(subset,raw,advanced,set(_V55_R26_ADVANCED),conflict_teams=conflict_teams)
+        _,comparison=_v55_r26_compare_priors({k:v for k,v in target.items() if k[0] in years},states,subset,advanced_features,stage1_matches)
+        reports[tag]={'seasons':sorted(years),'payload_rows':len(rows),'unique_advanced_keys':len(advanced),'conflicting_keys':audit['holds']['CONFLICTING_ADVANCED_KEYS'],'payload_sha256':digest(sorted(digest({'season':r['Season'],'payload':r['Payload_JSON'],'params':r.get('Params_JSON'),'retrieved':str(r.get('Retrieved_At'))}) for r in rows)), 'comparison':comparison}
+    return {'status':'R26C_SOURCE_VERSION_COMPARISONS','versions':reports,'source_selected_from_target_agreement':False,'production_inputs_changed':False,'original_recipe_certified':False}
+
+
 def v55_r26_read_historical_sources(client, manifest, canonical, *, recovered_api_rows=()):
     requested=sorted({c for n,m in (manifest.get('full_history_score_research') or {}).get('models',{}).items()
                       if n in ('FULL_CORE_margin','FULL_CORE_total','FULL_STAT_margin','FULL_STAT_total') for c in (m.get('recipe') or {}).get('features',[])})
@@ -5807,6 +5830,7 @@ def v55_r26_read_historical_sources(client, manifest, canonical, *, recovered_ap
     games,api_lines,advanced,api_audit=_v55_r26_api_game_records(api)
     api_audit['actual_source_tags']=dict(Counter(str(x.get('Source_Tag') or 'MISSING') for x in api))
     api_audit['retrieval_timestamp_is_not_original_market_observation']=True
+    advanced_versions=_v55_r26c_advanced_source_versions(api)
     del api
     stage1_matches=_v55_r26_stage1_matches(games,canonical)
     raw_cols={f.name for f in client.get_table(_V55_R26_BUILD).schema}
@@ -5824,6 +5848,7 @@ def v55_r26_read_historical_sources(client, manifest, canonical, *, recovered_ap
     target,target_audit=_v55_r26_side_rows(read(_V55_R26_TARGET,idcols|targets),games,targets)
     states,state_audit=_v55_r26_reconstruct_prior_state(games,raw,advanced,raw_metrics|set(_V55_R26_ADVANCED),conflict_teams=api_audit['conflicting_schedule_team_keys'])
     matched,chronology=_v55_r26_compare_priors(target,states,games,requested,stage1_matches)
+    chronology['r26c_advanced_source_versions']=_v55_r26c_compare_advanced_versions(advanced_versions,games,raw,raw_metrics,target,requested,stage1_matches,api_audit['conflicting_schedule_team_keys'])
     chronology.update(source=_V55_R26_TARGET,raw_game_metric_source=_V55_R26_BUILD,advanced_payload_source=_V55_R26_ARCHIVE,
                       raw_game_metric_columns=sorted(raw_metrics),raw_game_metric_finite_population_by_season=raw_population,raw_build_source_tags=raw_source_tags,raw_side_identity_holds=raw_audit,target_side_identity_holds=target_audit,state_holds=state_audit,
                       exact_stage1_games=len(stage1_matches),raw_side_rows=len(raw),advanced_side_rows=len(advanced))
@@ -5960,9 +5985,20 @@ def v55_r26_original_selection_records(files,rules):
     """Verify recorded counts and exact saved rule identities, not the missing
     rejected-hypothesis universe or independent freeze attestation."""
     windows=_csv_bytes(files['season_forward_windows_v5.csv']);frozen=_csv_bytes(files['season_forward_frozen_rules_v5.csv']);paths=_csv_bytes(files['new_full_history_paths_v5.csv'])
+    # R26C: compare identities individually; one mismatched rule cannot erase
+    # the original selection-window records for every other rule.
     saved={(r['market'],r['rule_id']):(r['direction'],tuple(sorted(r['condition_atoms'].split(' AND ')))) for r in paths}
     expected={(r['market'],r['rule_id']):(r['direction'],tuple(sorted(r['atoms']))) for r in rules}
-    if saved!=expected or len(paths)!=len(saved):raise ValueError('R26_FROZEN_LIBRARY_ORIGINAL_PATH_DEFINITION_MISMATCH')
+    if len(paths)!=len(saved) or len(rules)!=len(expected):raise ValueError('R26C_DUPLICATE_RULE_IDENTITY')
+    exact=sorted(k for k in expected if saved.get(k)==expected[k])
+    mismatch=[{'market':k[0],'rule_id':k[1],'original':saved.get(k),'current':expected[k]} for k in sorted(expected) if k in saved and saved[k]!=expected[k]]
+    current_only=sorted(set(expected)-set(saved)); original_only=sorted(set(saved)-set(expected))
+    # An equivalent predicate under a different ID is an investigation lead,
+    # not an automatic migration of historical evidence.
+    by_predicate=defaultdict(list)
+    for k,v in saved.items():by_predicate[(k[0],v)].append(k[1])
+    aliases=[{'market':k[0],'current_id':k[1],'original_ids':by_predicate[(k[0],expected[k])]} for k in current_only if (k[0],expected[k]) in by_predicate]
+    identity_report={'exact_rule_keys':[list(k) for k in exact],'definition_mismatches':mismatch,'current_only':[list(k) for k in current_only],'original_only':[list(k) for k in original_only],'predicate_alias_candidates':aliases,'automatic_alias_migration':False}
     selected=Counter((r['market'],int(r['test_season'])) for r in frozen)
     seen=set();records=[];counts=Counter()
     for w in windows:
@@ -5993,8 +6029,8 @@ def v55_r26_original_selection_records(files,rules):
             if c['WIN']==int(x['test_wins']) and c['LOSS']==int(x['test_losses']) and c['PUSH']+c['UNKNOWN']==int(x['test_pushes_or_ungraded']):matched+=1
             else:mismatches.append(list(key))
         decision_summary={'frozen_window_grade_count_matches':matched,'frozen_window_count_mismatches':mismatches,'duplicate_game_rule_side_records':len(duplicates),'decision_link_holds':dict(bad),'game_rule_decisions':len(seen_decisions),'source_record_counts_only_not_canonical_regrading':True,'direction_comparison_policy':'SAVED_SELECTED_SIDE_VERSUS_CURRENT_HOME_PERSPECTIVE__REQUIRES_RECIPE_RECONCILIATION'}
-    return {'status':'R26_RECORDED_SELECTION_SCOPE_AND_RULE_IDENTITIES_MATCHED','recorded_windows':records,'recorded_evaluations_by_market':dict(counts),'decision_ledger_reconciliation':decision_summary,
-      'frozen_rule_season_records':len(frozen),'current_rules_exact_match':len(saved),'complete_original_discovery_universe_certified':False,
+    return {'status':('R26_RECORDED_SELECTION_SCOPE_AND_RULE_IDENTITIES_MATCHED' if saved==expected else 'R26C_SELECTION_SCOPE_RECOVERED_PARTIAL_RULE_LINKAGE'),'rule_identity_reconciliation':identity_report,'recorded_windows':records,'recorded_evaluations_by_market':dict(counts),'decision_ledger_reconciliation':decision_summary,
+      'frozen_rule_season_records':len(frozen),'current_rules_exact_match':len(exact),'complete_original_discovery_universe_certified':False,
       'independent_selection_certified':False,'bet_authority':0}
 
 
