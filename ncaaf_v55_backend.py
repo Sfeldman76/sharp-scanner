@@ -9492,7 +9492,7 @@ def _v55_r4_proof_validity(proof, history, m, receipts, *, combo=False):
             (bool(multiple.get('historical_search_adjustment_ref')) if mode=='HISTORICAL_FULL_RECORD'
              else multiple.get('selection_without_holdout_outcomes') is True)):
         holds.add('MULTIPLE_TESTING_REVIEW_NOT_ATTESTED')
-    if not (ind.get('status')=='PASS' and ind.get('audit_ref')):holds.add('SOURCE_INDEPENDENCE_NOT_ATTESTED')
+    if (combo or proof.get('source_independence_audit') is not None) and not (ind.get('status')=='PASS' and ind.get('audit_ref') and isinstance(ind.get('dependency_groups'),list) and any(s(v) for v in ind['dependency_groups'])):holds.add('SOURCE_INDEPENDENCE_NOT_ATTESTED')
     if not combo:
         recipe=proof.get('live_recipe') or {}
         definition=s(proof.get('live_definition_sha256') or proof.get('frozen_definition_sha256'))
@@ -9630,8 +9630,74 @@ def _v55_r23_direct_reference_scope(proof, origin, history, verified, bundle, re
         'reviewed_sample_sha256':sha(_v55_r4_occurrence_rows(sample)),
         'verified_reference_occurrences':_v55_r4_occurrence_rows(rows),
         'verified_reference_occurrence_sha256':sha(_v55_r4_occurrence_rows(rows)),
-        'historical_odds_inferred':False,'realized_historical_roi_claimed':False}
+        'historical_odds_inferred':False,'realized_historical_roi_claimed':False,
+        'r25_fixed_band_policy':'KEY_SAFE_TWO_SUBBANDS_V1'}
     return out,True
+
+
+def _v55_r25_complete_model_method(proof, origin, history, verified, recipe_audit, receipts):
+    """Complete only the historical validation portion of an existing reviewed
+    CORE/STAT OOF record using the actual verified recipe and fold matrices.
+    A model is not a mined rule; no separate Miner discovery receipt is needed.
+    Multiplicity and pregame feature lineage remain independent gates.
+    """
+    if not isinstance(proof,dict) or proof.get('historical_validation_audit') is not None:return proof,False
+    fam,sid,m=origin
+    if fam not in ('CORE','STAT') or m not in ('spreads','totals') or sid!=('OOF_TOTAL_DIRECTION_V1' if m=='totals' else 'OOF_MARGIN_DIRECTION_V1') or proof.get('validation_type')!='HISTORICAL_FULL_RECORD':return proof,False
+    if proof.get('operator_approved') is not True or proof.get('uses_2026_outcomes') is not False or verified.get(origin)!=history:return proof,False
+    key='|'.join(origin); link=(recipe_audit.get('links') or {}).get(key) or {}; matrix=recipe_audit.get('r23_original_matrix_readback') or {}; oof=recipe_audit.get('oof_receipt') or {}
+    name=f'FULL_{fam}_{"total" if m=="totals" else "margin"}'
+    checked=(matrix.get('models') or {}).get(name) or {}
+    if (recipe_audit.get('status')!='R11_RECIPE_EXPORT_VERIFIED' or link.get('status')!='RECIPE_AND_REFERENCE_SAMPLE_LINKED' or link.get('historical_occurrence_sha256')!=sha(_v55_r4_occurrence_rows(history)) or link.get('expected_live_definition_sha256')!=s(proof.get('live_definition_sha256') or proof.get('frozen_definition_sha256')) or checked.get('status')!='PASS_EXACT_ORIGINAL_FOLD_MATRICES' or matrix.get('r24_cache_status') not in ('PASS_REUSED_VERIFIED_MATRIX','PASS_PERSISTED_VERIFIED_MATRIX') or len(s(oof.get('sha256')))!=64 or not oof.get('uri')):return proof,False
+    multiple=proof.get('multiple_testing_audit') or {}
+    if multiple.get('status')!='PASS' or not multiple.get('audit_ref') or not multiple.get('historical_search_adjustment_ref'):return proof,False
+    out=dict(proof)
+    out['historical_validation_audit']={'status':'PASS','audit_ref':oof['uri'],'discovery_controls_ref':multiple['historical_search_adjustment_ref'],
+        'source_sha256':proof.get('pinned_source_sha256'),'selection_bias_reviewed':True,
+        'method':'R25_ORIGINAL_OOF_RECIPE_AND_MATRIX','oof_sha256':oof['sha256'],'recipe_sha256':link['recipe_sha256']}
+    out['r25_oof_method_completed']=True
+    # No feature, multiplicity, independence, price or approval flags invented.
+    return out,True
+
+
+def _v55_r25_price_band(market,line):
+    """Predeclared market bands; never tune boundaries to observed wins.
+    Spreads preserve favorite/dog direction and isolate common key numbers.
+    Totals use fixed five-point bands. Current prices cannot extrapolate.
+    """
+    v=num(line)
+    if v is None:return None
+    if market=='totals':return ('TOTAL',math.floor(v/5)*5)
+    if market!='spreads':return None
+    a=abs(v);sgn=0 if v==0 else 1 if v>0 else -1
+    keys=(0.,3.,7.,10.,14.,17.,21.,24.,28.)
+    if a in keys:return ('SPREAD_KEY',sgn,a)
+    for lo,hi in zip(keys,keys[1:]):
+        if lo<a<hi:return ('SPREAD_INTERVAL',sgn,lo,hi)
+    return ('SPREAD_INTERVAL',sgn,28.,100.) if 28<a<100 else None
+
+
+def _v55_r25_pooled_price_sample(history, verified, q):
+    """Conservative fixed-band pooling of complete verified reference cohorts.
+    Every row in the band must be verified; no favorable subset, no extrapolation.
+    For non-singleton bands, lower/upper half strata must each pass the existing
+    80% posterior, EV and lower-EV checks. This is a conservative conditional
+    scope, not a claim of historical realized ROI or proof of exact-line equality.
+    """
+    m=q['market'];line=num(q['line']);side=q['side'];band=_v55_r25_price_band(m,line)
+    if band is None:return {},'R25_NO_SUPPORTED_REFERENCE_BAND'
+    cohort={k:v for k,v in history.items() if v[0]==side and _v55_r25_price_band(m,v[1])==band}
+    if not cohort or any(verified.get(k)!=v for k,v in cohort.items()):return {},'R25_INCOMPLETE_VERIFIED_REFERENCE_BAND'
+    lines=[v[1] for v in cohort.values()]
+    if not min(lines)<=line<=max(lines):return {},'R25_CURRENT_LINE_OUTSIDE_OBSERVED_SUPPORT'
+    if band[0]=='SPREAD_KEY':return cohort,None
+    mid=(band[1]+2.5 if band[0]=='TOTAL' else (band[2]+band[3])/2)
+    x=lambda v:v[1] if m=='totals' else abs(v[1])
+    halves=[{k:v for k,v in cohort.items() if (x(v)<mid)==lower} for lower in (True,False)]
+    for h in halves:
+        _,screen=_v55_r4_history_screen(h);ev=_v55_r4_current_ev(h,q['odds'])
+        if not screen['pass'] or not ev or ev['repriced_roi']<V55_R4_MIN_EV or ev['repriced_lower_roi']<=0:return {},'R25_POOLED_SUBBAND_SUPPORT_OR_EV_INSUFFICIENT'
+    return cohort,None
 
 
 def _v55_r23_direct_qualification(histories,verified,bundle,receipt,recovery,recipe_audit,proofs,receipts, *, original_refs=None, original_audit=None):
@@ -9675,7 +9741,7 @@ def _v55_r23_direct_qualification(histories,verified,bundle,receipt,recovery,rec
         if not link.get('expected_live_definition_sha256'):missing.append('EXACT_HISTORICAL_LIVE_PREDICATE_REQUIRED')
         if not p or 'PREGAME_FEATURE_VINTAGE_NOT_ATTESTED' in holds:missing.append('HISTORICAL_FEATURE_INPUT_LINEAGE_REQUIRED')
         if not p or holds & {'MULTIPLE_TESTING_REVIEW_NOT_ATTESTED','EXISTING_FULL_HISTORY_VALIDATION_EVIDENCE_NOT_LINKED','INDEPENDENT_CHRONOLOGICAL_FOLDS_NOT_ATTESTED','INDEPENDENT_RULE_FREEZE_NOT_ATTESTED'}:missing.append('ORIGINAL_SEARCH_SCOPE_AND_SELECTION_CONTROL_REQUIRED')
-        if not p or 'SOURCE_INDEPENDENCE_NOT_ATTESTED' in holds:missing.append('ORIGINAL_SOURCE_DEPENDENCY_REVIEW_REQUIRED')
+        if p and 'SOURCE_INDEPENDENCE_NOT_ATTESTED' in holds:missing.append('ORIGINAL_SOURCE_DEPENDENCY_REVIEW_FAILED')
         if not p or not (p.get('reference_repricing_audit') or {}).get('status')=='PASS':missing.append('EXACT_PREKICK_PRICE_SCOPE_OR_EXISTING_REVIEW_REQUIRED')
         reports.append({'family':o[0],'system_id':o[1],'market':o[2],'sample_sha256':sha(_v55_r4_occurrence_rows(h)),
             'statistical_screen':sc,'exact_definition_sha256':link.get('expected_live_definition_sha256'),
@@ -9733,7 +9799,14 @@ def _v55_r4_price_sample(history, proof, q):
             if sha(_v55_r4_occurrence_rows(verified))!=scope.get('verified_reference_occurrence_sha256'):raise ValueError('reference hash mismatch')
         except (KeyError,TypeError,ValueError):return {},'R23_REFERENCE_SCOPE_INTEGRITY_FAILURE'
         exact={k:v for k,v in history.items() if v[0]==side and v[1]==line}
-        if not exact or any(verified.get(k)!=v for k,v in exact.items()):return {},'R23_EXACT_REFERENCE_STRATUM_NOT_VERIFIED'
+        if exact and any(verified.get(k)!=v for k,v in exact.items()):return {},'R23_EXACT_REFERENCE_STRATUM_NOT_VERIFIED'
+        # Pool only for insufficient sample coverage, never to rescue a failing
+        # exact-line edge. Scope includes all verified reference rows, and the
+        # entire band must be verified. No historical odds are invented.
+        _,exact_screen=_v55_r4_history_screen(exact)
+        if exact and exact_screen.get('decisive_n',0)>=V55_HISTORY_MIN_DECISIONS and exact_screen.get('participating_seasons',0)>=V55_HISTORY_MIN_SEASONS:return exact,None
+        if scope.get('r25_fixed_band_policy')=='KEY_SAFE_TWO_SUBBANDS_V1':return _v55_r25_pooled_price_sample(history,verified,q)
+        if not exact:return {},'R23_EXACT_REFERENCE_STRATUM_NOT_VERIFIED'
         return exact,None
     if scope.get('scope')=='EXACT_SIDE_LINE':
         return {k:v for k,v in history.items() if v[0]==side and v[1]==line},None
@@ -9922,6 +9995,43 @@ def _v55_r14_capture_reference_grades(histories,signals,quotes,*,at,recipe_audit
     return {'status':'R14_ORIGINAL_CAPTURE_REFERENCE_HANDOFF','by_family':{f:dict(c) for f,c in counts.items()},'rejected':dict(rejected),'picks':rows,'history_is_reference_not_approved_proof':True,'bet_authority':0}
 
 
+V55_R25_R24_AUDIT_SHA='1da4b11a0a4c0a75832334ca7958fc6655c23dab718a9b6d0dc58e0d8ef2ed62'
+V55_R25_R24_AUDIT_PATH='research/ncaaf/v55/live_scoring_audit/runs/20261210T141749281808Z/audit.json'
+
+
+def _v55_r25_migrate_matrix_audit(raw, manifest, canonical_pins):
+    """Migrate only the exact reviewed R24 audit bytes supplied by the operator.
+
+    R24 JSON default=str serialized a numpy.bool_ as 'True'. Normalize only
+    that known field in the pinned audit, independently checking the fold's
+    original train_end_season, recipe identity, artifact identity and matrix hash.
+    This is historical readback reuse, NOT historical feature vintage proof.
+    """
+    import copy
+    if hashlib.sha256(raw).hexdigest()!=V55_R25_R24_AUDIT_SHA:raise ValueError('R25_R24_AUDIT_PIN_MISMATCH')
+    d=json.loads(raw);q=d['scoring']['saved_historical_direction_research']['r4_qualification'];r=q['r11_model_recipe_linkage']
+    if d.get('bet_authority')!=0 or q.get('backend_revision')!='R24_MATRIX_CACHE_AND_DIRECTIONAL_DEPENDENCY_GATE' or r.get('status')!='R11_RECIPE_EXPORT_VERIFIED':raise ValueError('R25_WRONG_ORIGINAL_AUDIT')
+    pins=q['r5_recovered_history_links']['source_receipts_from_pinned_r2']
+    if any(pins.get(n)!=v or not v or len(s(v.get('sha256')))!=64 for n,v in canonical_pins.items()) or set(canonical_pins)!=set(V55_R7_CANONICAL):raise ValueError('R25_CANONICAL_PINS_CHANGED')
+    src=r['r23_original_matrix_readback'];out=copy.deepcopy(src)
+    models=manifest['full_history_score_research']['models'];arts=manifest['artifacts']
+    oof=manifest['full_history_score_research']['seven_brain_game_audit']; tr=oof['transport_verification']
+    if r.get('oof_receipt')!={'uri':oof['uri'],'sha256':tr['sha256']} or tr.get('verified') is not True:raise ValueError('R25_OOF_EXPORT_CHANGED')
+    if out.get('status')!='R23_EXACT_FOLD_MATRIX_READBACK' or out.get('source_audit',{}).get('status')!='CFBD_PRIOR_MATRIX_BUILT' or out.get('source_audit',{}).get('matched_games')!=out.get('canonical_games'):raise ValueError('R25_ORIGINAL_MATRIX_SOURCE_NOT_VERIFIED')
+    for n,entry in out['models'].items():
+        meta=models[n]; original=r['models'][n];a=arts[n]
+        if original['recipe_sha256']!=meta['recipe_sha256'] or original['model_artifact_sha256']!=a['sha256'] or original['features']!=a['features'] or sha(meta['recipe'])!=meta['recipe_sha256']:raise ValueError('R25_ORIGINAL_RECIPE_CHANGED')
+        expected={int(f['season']):f for f in meta['folds']}
+        if len(entry['folds'])!=len(expected) or original['folds']!=len(expected):raise ValueError('R25_ORIGINAL_FOLD_SET_CHANGED')
+        for f in entry['folds']:
+            ef=expected[f['season']]; checks=f['checks']
+            if checks.get('earlier_train_seasons') not in (True,'True') or not 2013<=int(ef['train_end_season'])<int(f['season'])<=2025:raise ValueError('R25_ORIGINAL_TRAIN_CHRONOLOGY_INVALID')
+            checks['earlier_train_seasons']=True
+            if any(v is not True for v in checks.values()) or f.get('pass') is not True or f.get('train_matrix_sha256')!=ef.get('train_matrix_sha256'):raise ValueError('R25_ORIGINAL_FOLD_CHECK_FAILED')
+    out.pop('r24_cache_status',None);out['r25_migration']={'audit_sha256':V55_R25_R24_AUDIT_SHA,'audit_path':V55_R25_R24_AUDIT_PATH,'normalization':'PINNED_R24_NUMPY_BOOL_JSON_ONLY','model_refit':False}
+    return out
+
+
 def _v55_r24_matrix_cache(gcs,bucket,manifest,canonical_pins,build):
     """Immutable matrix verification receipt, scoped to exact recipes and CFBD pins.
 
@@ -9931,9 +10041,9 @@ def _v55_r24_matrix_cache(gcs,bucket,manifest,canonical_pins,build):
     """
     names=[f'FULL_{fam}_{target}' for fam in ('CORE','STAT') for target in ('margin','total')]
     models=(manifest.get('full_history_score_research') or {}).get('models') or {}
-    scope={'schema':'V55_R24_MATRIX_CACHE_V1','canonical':canonical_pins,
+    scope={'schema':'V55_R25_MATRIX_CACHE_V1','canonical':canonical_pins,
            'models':{n:sha(models.get(n) or {}) for n in names}}
-    root=V55_R7_ROOT+'r24_matrix_verification/'; path=root+sha(scope)+'.json'
+    root=V55_R7_ROOT+'r25_matrix_verification/'; path=root+sha(scope)+'.json'
     def validate(out):
         if out.get('feature_vintage_inferred') is not False or out.get('training_or_refit_performed') is not False or out.get('bet_authority')!=0:return False
         if set(out.get('models',{}))!=set(names):return False
@@ -9945,13 +10055,20 @@ def _v55_r24_matrix_cache(gcs,bucket,manifest,canonical_pins,build):
             for f in folds:
                 if f.get('pass') is not True or set(f.get('checks',{}))!={'train_ids','train_matrix','test_ids','train_count','test_count','earlier_train_seasons'} or not all(v is True for v in f['checks'].values()) or f.get('train_matrix_sha256')!=expected[f['season']].get('train_matrix_sha256'):return False
         return True
-    if build is None:
-        try:
-            raw=gcs.bucket(bucket).blob(path).download_as_bytes(); payload=json.loads(raw)
-            if payload.get('scope')!=scope or payload.get('audit_sha256')!=sha(payload['audit']) or not validate(payload['audit']):raise ValueError('R24_MATRIX_CACHE_INVALID')
-            return dict(payload['audit'],r24_cache_status='PASS_REUSED_VERIFIED_MATRIX',r24_receipt={'uri':'gs://'+bucket+'/'+path,'sha256':hashlib.sha256(raw).hexdigest()})
-        except Exception as exc:return {'status':'HOLD_R24_MATRIX_CACHE_NOT_AVAILABLE','error':type(exc).__name__+':'+str(exc)[:180]}
-    out=build()
+    # Prefer existing immutable verification on every refresh.
+    try:
+        raw=gcs.bucket(bucket).blob(path).download_as_bytes(); payload=json.loads(raw)
+        if payload.get('scope')!=scope or payload.get('audit_sha256')!=sha(payload['audit']) or not validate(payload['audit']):raise ValueError('R25_MATRIX_CACHE_INVALID')
+        return dict(payload['audit'],r24_cache_status='PASS_REUSED_VERIFIED_MATRIX',r24_receipt={'uri':'gs://'+bucket+'/'+path,'sha256':hashlib.sha256(raw).hexdigest()})
+    except Exception as cache_exc:
+        cache_error=type(cache_exc).__name__+':'+str(cache_exc)[:180]
+    try:
+        old=gcs.bucket(bucket).blob(V55_R25_R24_AUDIT_PATH).download_as_bytes()
+        out=_v55_r25_migrate_matrix_audit(old,manifest,canonical_pins)
+        if not validate(out):raise ValueError('R25_MIGRATED_FOLD_CHECKS_INCOMPLETE')
+    except Exception as exc:
+        if build is None:return {'status':'HOLD_R25_MATRIX_CACHE_NOT_AVAILABLE','error':cache_error,'migration_error':type(exc).__name__+':'+str(exc)[:180]}
+        out=build()
     if not validate(out):return dict(out,r24_cache_status='HOLD_MATRIX_CHECKS_INCOMPLETE')
     payload={'scope':scope,'audit':out,'audit_sha256':sha(out)}
     raw=json.dumps(payload,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
@@ -10065,9 +10182,15 @@ def _v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery,verif
     try:
         matrix_audit=_v55_r24_matrix_cache(gcs,bucket,manifest,{n:receipts.get(n) for n in V55_R7_CANONICAL},build_matrix if os.getenv('NCAAF_V55_R23_VERIFY_ORIGINAL_INPUTS','0')=='1' else None)
     except Exception as exc:matrix_audit={'status':'HOLD_R24_ORIGINAL_MATRIX_READ','error':type(exc).__name__+':'+str(exc)[:200],'training_or_refit_performed':False}
+    chronology={'status':'R25_CHRONOLOGY_READ_NOT_REQUESTED','bet_authority':0}
+    if os.getenv('NCAAF_V55_R25_VERIFY_CFBD_CHRONOLOGY','0')=='1':
+        try:
+            from google.cloud import bigquery
+            chronology=research.v55_r25_cfbd_prior_chronology_read(bigquery.Client(project='sharplogger'),manifest)
+        except Exception as exc:chronology={'status':'HOLD_R25_CFBD_CHRONOLOGY_READ','error':type(exc).__name__+':'+str(exc)[:200],'bet_authority':0}
     return {'status':'R11_RECIPE_EXPORT_VERIFIED','manifest_uri':uri,'manifest_sha256':manifest_digest,'manifest_digest_kind':('CANONICAL_JSON' if active_manifest is not None and manifest_recovery['status']!='R14_ISOLATED_RECIPE_MANIFEST_EXACT_ARTIFACT_MATCH' else 'TRANSPORT_BYTES'),'r14_manifest_recovery':manifest_recovery,
             'oof_receipt':{'uri':audit['uri'],'sha256':rec['sha256']},'models':models,'links':summary,'issues':issues,
-            'original_pregame_vintage_certified':False,'r23_original_matrix_readback':matrix_audit,'bet_authority':0},overlays,links
+            'original_pregame_vintage_certified':False,'r23_original_matrix_readback':matrix_audit,'r25_cfbd_prior_chronology':chronology,'bet_authority':0},overlays,links
 
 
 def _v55_r12_overlay_records(overlays, recipe_audit, base_verified):
@@ -10239,7 +10362,7 @@ def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, rec
             receipts[name]=resolved
             inspected[name]={'uri':resolved['uri'],'sha256':resolved['sha256'],'schema':data.get('schema'),'status':data.get('status')}
             original_documents.append((name,data))
-            complete_fields=('pregame_feature_audit','multiple_testing_audit','source_independence_audit','live_recipe')
+            complete_fields=('pregame_feature_audit','multiple_testing_audit','live_recipe')
             found={k:p for k,p in _v55_r18_direct_reviewed_records(data).items() if all(isinstance(p.get(f),dict) for f in complete_fields)}
             # Existing per-system review records may be stored in an original
             # audit rather than a separate approved release. Require explicit
@@ -10265,12 +10388,12 @@ def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, rec
     from ncaaf_v55_research import v55_assemble_existing_qualification_fragments
     linked={(r['family'],r['system_id'],r['market']):r.get('expected_live_definition_sha256') for r in recovery.get('records',[])}
     scope={'|'.join(o):(sha(_v55_r4_occurrence_rows(h)),linked.get(o)) for o,h in histories.items() if (verified or {}).get(o)==h}
-    assembled,assembly_audit=v55_assemble_existing_qualification_fragments(original_documents,scope,allow_direct_price=True)
+    assembled,assembly_audit=v55_assemble_existing_qualification_fragments(original_documents,scope,allow_direct_price=True,allow_singleton_dependency=True)
     conflicted.update(assembly_audit['conflicting_systems'])
     for k,p in assembled.items():
         if k not in conflicted and k not in recovered:
             existing=proofs.get(k)
-            if not existing or not all(isinstance(existing.get(f),dict) for f in ('pregame_feature_audit','multiple_testing_audit','source_independence_audit','live_recipe')):
+            if not existing or not all(isinstance(existing.get(f),dict) for f in ('pregame_feature_audit','multiple_testing_audit','live_recipe')):
                 recovered[k]=p
     for k in conflicted:proofs.pop(k,None);recovered.pop(k,None)
     # Verify any referenced original source (including CSVs) against the pinned
@@ -10295,7 +10418,11 @@ def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, rec
             if not holds:
                 accepted[k]=p
             else:
-                rejected[k]=sorted(holds);proofs.pop(k,None)
+                rejected[k]=sorted(holds)
+                # Preserve authentic partial reviews for later direct OOF/price completion.
+                # Conflicting or unapproved records cannot be repaired/promoted.
+                if holds & {'EXACT_LIVE_DEFINITION_CONFLICT','QUALIFICATION_REVIEW_NOT_APPROVED','UNVERIFIED_2026_OUTCOME_EXCLUSION','PINNED_SOURCE_HASH_NOT_VERIFIED','MARKET_PROOF_MISMATCH'}:proofs.pop(k,None)
+                else:proofs[k]=p
         else:
             holds=set()
             if not link.get('expected_live_definition_sha256'):holds.add('HISTORICAL_LIVE_PREDICATE_NOT_LINKED')
@@ -10684,7 +10811,7 @@ def _v55_r7_build_or_read(doc,histories,library,digest,library_digest,gcs,bucket
     return bundle,verified,summary
 
 
-def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipts,*,digest,library_digest,r9_prices=None,r23_scopes=None):
+def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipts,*,digest,library_digest,r9_prices=None,r23_scopes=None,r25_methods=None):
     """Publish actual reviewed proofs, never substitute reference records.
 
     Optional external reviewed bundle is explicitly pinned. Existing approved
@@ -10714,6 +10841,7 @@ def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipt
         if p is None:continue
         if o not in verified:issues[key]=['R7_REFERENCE_INTEGRITY_NOT_VERIFIED'];continue
         sample,holds=_v55_r4_proof_validity(p,h,o[2],receipts)
+        if p.get('r25_oof_method_completed') is True and (not r25_methods or r25_methods.get(key)!=sha(p.get('historical_validation_audit'))):holds.add('R25_OOF_METHOD_NOT_RECOMPUTED_THIS_RUN')
         if (p.get('reference_repricing_audit') or {}).get('scope')=='R23_DIRECT_VERIFIED_EXACT_SIDE_LINE':
             if not r23_scopes or r23_scopes.get(key)!=sha(p):holds.add('R23_DIRECT_SCOPE_NOT_RECOMPUTED_THIS_RUN')
         if not holds:
@@ -10739,6 +10867,10 @@ def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipt
         if (len(components)<2 or len({o[0] for o in components})!=len(components)
                 or key!='COMBO|'+sha(components) or any(o not in samples for o in components)):
             issues[key]=['COMBINATION_COMPONENT_PROOF_MISSING'];continue
+        if any(not (accepted['|'.join(o)].get('source_independence_audit') or {}).get('dependency_groups') for o in components):
+            issues[key]=['COMBINATION_COMPONENT_DEPENDENCY_REVIEW_MISSING'];continue
+        if _v55_r24_directional_dependency([samples[o] for o in components]):
+            issues[key]=['R24_IDENTICAL_DIRECTIONAL_GAME_MEMBERSHIP'];continue
         fingerprints=[sha(_v55_r4_occurrence_rows(samples[o])) for o in components]
         if len(fingerprints)!=len(set(fingerprints)):
             issues[key]=['IDENTICAL_REVIEWED_COMPONENT_SAMPLES'];continue
@@ -10755,7 +10887,7 @@ def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipt
     audit={'status':'R7_NO_COMPLETE_REVIEWED_PROOFS' if not accepted else 'R7_REVIEWED_PROOFS_VALIDATED',
            'reviewed_input_records':len(candidate),'accepted_proof_records':len(accepted),'rejected_proof_records':issues,
            'current_json_written':False,'bet_authority':0}
-    if accepted and os.getenv('NCAAF_V55_R7_PUBLISH_REVIEWED_PROOFS','0')=='1' and not r23_scopes:
+    if accepted and os.getenv('NCAAF_V55_R7_PUBLISH_REVIEWED_PROOFS','0')=='1' and not r23_scopes and not r25_methods:
         # Never silently publish a partial replacement of a reviewed release.
         if issues or len(accepted)!=len(candidate):
             audit['status']='R7_REVIEWED_PROOF_RELEASE_INCOMPLETE_NOT_PUBLISHED'
@@ -11505,11 +11637,18 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
         r20_review={'status':'HOLD_R7_VERIFIED_REFERENCE_REQUIRED','bet_authority':0}
         if r7_bundle is not None and r7_verified is not None:
             r20_review=_v55_r20_original_evidence_review(gcs,doc,r7_bundle,histories,r7_verified,recovery,proofs,receipts,bucket=bucket)
+            r25_methods={}
+            for origin,history in histories.items():
+                key='|'.join(origin)
+                if key in r20_review.get('conflicting_records_withheld',[]):continue
+                completed,changed=_v55_r25_complete_model_method(proofs.get(key),origin,history,r7_verified,recipe_audit,receipts)
+                if changed:
+                    proofs[key]=completed;r25_methods[key]=sha(completed['historical_validation_audit'])
             r23_refs,r23_source=_v55_r23_original_reference_evidence(gcs,bucket,doc,r7_bundle,r7_audit.get('receipt'))
             r23_direct=_v55_r23_direct_qualification(histories,r7_verified,r7_bundle,r7_audit.get('receipt'),recovery,recipe_audit,proofs,receipts,original_refs=r23_refs,original_audit=r23_source)
             r23_scopes={k:sha(proofs[k]) for k in r23_direct['direct_price_scopes_completed']}
             proofs,r7_review=_v55_r7_compile_reviewed_proofs(proofs,histories,r7_verified,gcs,bucket,receipts,
-                digest=digest,library_digest=current_digest,r9_prices=r9_prices,r23_scopes=r23_scopes)
+                digest=digest,library_digest=current_digest,r9_prices=r9_prices,r23_scopes=r23_scopes,r25_methods=r25_methods)
         # Reviewed exact-definition proofs can link any family, but only when the proof
         # has passed the existing source, sample, vintage and selection review checks.
         for link in recovery.get('records',[]):
@@ -11525,7 +11664,8 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R24_MATRIX_CACHE_AND_DIRECTIONAL_DEPENDENCY_GATE'
+        qualification['backend_revision']='R25_SOURCE_SPECIFIC_QUALIFICATION_AND_REFERENCE_POOLING'
+        qualification['r25_completed_oof_methods']=sorted(locals().get('r25_methods',{}))
         qualification['r23_direct_qualification']=r23_direct
         from ncaaf_v55_research import v55_r22_direct_history_checks
         qualification['r22_direct_history_checks']=v55_r22_direct_history_checks(histories,r7_verified or {},recovery['records'])

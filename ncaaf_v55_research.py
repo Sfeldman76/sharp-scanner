@@ -1311,7 +1311,7 @@ def v55_validate_rolling_folds(folds, by_season, frozen_definition_sha256):
 
 
 
-def v55_assemble_existing_qualification_fragments(documents, history_keys, *, allow_direct_price=False):
+def v55_assemble_existing_qualification_fragments(documents, history_keys, *, allow_direct_price=False, allow_singleton_dependency=False):
     """Join reviewed proof fields already stored across pinned original research.
 
     The caller has checked source bytes against saved receipts. Each piece must
@@ -1362,7 +1362,8 @@ def v55_assemble_existing_qualification_fragments(documents, history_keys, *, al
         if key in conflicts:continue
         # This assembler is useful only when evidence is complete enough for
         # the existing proof validator; it does not manufacture any audit flag.
-        common=('pregame_feature_audit','multiple_testing_audit','source_independence_audit','live_recipe')
+        common=('pregame_feature_audit','multiple_testing_audit','live_recipe')
+        if not allow_singleton_dependency:common+=('source_independence_audit',)
         if not allow_direct_price:common+=('reference_repricing_audit',)
         if not all(isinstance(rec.get(f),dict) for f in common):continue
         if rec['validation_type']=='HISTORICAL_FULL_RECORD' and not isinstance(rec.get('historical_validation_audit'),dict):continue
@@ -1414,7 +1415,9 @@ def v55_verify_existing_qualification_methodology(origin, history, proof, receip
         v=proof.get('pregame_feature_audit') or {}; mult=proof.get('multiple_testing_audit') or {}; dep=proof.get('source_independence_audit') or {}; price=proof.get('reference_repricing_audit') or {}
         if not (v.get('status')=='PASS' and v.get('source_ref') and v.get('leakage_audit_ref') and v.get('all_features_available_before_game') is True):holds.add('PREGAME_FEATURE_VINTAGE_NOT_VERIFIED')
         if not (mult.get('status')=='PASS' and mult.get('audit_ref') and (mult.get('historical_search_adjustment_ref') if mode=='HISTORICAL_FULL_RECORD' else mult.get('selection_without_holdout_outcomes') is True)):holds.add('ORIGINAL_SELECTION_BIAS_CONTROL_NOT_VERIFIED')
-        if not (dep.get('status')=='PASS' and dep.get('audit_ref') and isinstance(dep.get('dependency_groups'),list) and any(str(x).strip() for x in dep['dependency_groups'])):holds.add('ORIGINAL_DEPENDENCY_GROUPS_NOT_VERIFIED')
+        # An individual system need not prove independence from a second system.
+        # An explicit failed review is never overridden; combination checks remain mandatory.
+        if proof.get('source_independence_audit') is not None and not (dep.get('status')=='PASS' and dep.get('audit_ref') and isinstance(dep.get('dependency_groups'),list) and any(str(x).strip() for x in dep['dependency_groups'])):holds.add('ORIGINAL_DEPENDENCY_GROUPS_NOT_VERIFIED')
         if not (price.get('status')=='PASS' and price.get('audit_ref')):holds.add('ORIGINAL_REFERENCE_PRICE_SCOPE_NOT_VERIFIED')
     return {'status':'PASS_EXISTING_METHODOLOGY' if not holds else 'HOLD_EXISTING_METHODOLOGY',
             'family':fam,'system_id':sid,'market':mkt,'sample_sha256':fingerprint,
@@ -5368,10 +5371,98 @@ def v55_r23_verify_core_stat_fold_matrices(historical_rows, manifest):
             for f in meta.get('folds') or []:
                 sy=int(f['season']);tr=np.where(years<sy)[0];te=np.where(years==sy)[0]
                 ids=_v55_r11_recipe_digest([[int(years[i]),str(rows[i]['game_id'])] for i in tr]);tids=_v55_r11_recipe_digest([[int(years[i]),str(rows[i]['game_id'])] for i in te]);mh=hashlib.sha256(X[tr].astype('<f8').tobytes()+y[tr].astype('<f8').tobytes()).hexdigest()
-                checks={'train_ids':ids==f.get('train_ids_sha256'),'train_matrix':mh==f.get('train_matrix_sha256'),'test_ids':tids==f.get('test_ids_sha256'),'train_count':len(tr)==f.get('train_games'),'test_count':len(te)==f.get('test_games'),'earlier_train_seasons':bool(len(tr)) and int(max(years[tr]))==f.get('train_end_season') and max(years[tr])<sy}
+                checks={'train_ids':ids==f.get('train_ids_sha256'),'train_matrix':mh==f.get('train_matrix_sha256'),'test_ids':tids==f.get('test_ids_sha256'),'train_count':len(tr)==f.get('train_games'),'test_count':len(te)==f.get('test_games'),'earlier_train_seasons':bool(len(tr) and int(max(years[tr]))==f.get('train_end_season') and int(max(years[tr]))<sy)}
                 folds.append({'season':sy,'checks':checks,'pass':all(checks.values()),'train_matrix_sha256':mh})
             results[name]={'status':'PASS_EXACT_ORIGINAL_FOLD_MATRICES' if folds and all(f['pass'] for f in folds) else 'HOLD_ORIGINAL_FOLD_MATRIX_DRIFT','folds':folds,'folds_matching':sum(f['pass'] for f in folds),'fold_count':len(folds)}
     return {'status':'R23_EXACT_FOLD_MATRIX_READBACK','models':results,'canonical_games':len(rows),'feature_vintage_inferred':False,'training_or_refit_performed':False,'bet_authority':0}
+
+
+def v55_r25_reconstruct_cfbd_prior_cells(rows, requested):
+    """Reconstruct raw per-game rolling averages with strict earlier calendar dates.
+
+    Only unambiguous CFBD raw columns and paired game identities are eligible.
+    No outcomes, model fitting or retrospective selection enter the calculation.
+    This verifies arithmetic/chronology, not original publication timestamps or
+    completeness of an independently unverified warehouse source.
+    """
+    import re
+    from collections import defaultdict
+    requested=sorted(set(requested)); grouped=defaultdict(list); pairs=defaultdict(dict); bad=set(); counts=Counter()
+    fields=set().union(*(set(r) for r in rows)) if rows else set()
+    recipes={}
+    for f in requested:
+        c=f.removeprefix('CFBD_DIFF_'); opp=c.startswith('CFBD_Opp_')
+        base='CFBD_'+c[len('CFBD_Opp_'):] if opp else c
+        m=re.fullmatch(r'CFBD_(Season|Recent3|Recent5)_(.+)_Prior',base)
+        if not m:continue
+        raw=m[2] if m[2].startswith('CFBD_') else 'CFBD_'+m[2]
+        if raw not in fields:continue
+        recipes[f]=(base,opp,raw,{'Season':None,'Recent3':3,'Recent5':5}[m[1]])
+    for r in rows:
+        try:
+            y=int(r['Season']);g=str(int(r['Game_ID']));team=_canonical_name(r['Team_Key']);day=datetime.fromisoformat(str(r['Game_Date'])[:10]).date()
+            if not 2013<=y<=2025 or not team:raise ValueError('bad identity')
+        except (KeyError,TypeError,ValueError,OverflowError):counts['invalid_identity']+=1;continue
+        k=(y,g); existing=pairs[k].get(team)
+        if existing is not None:
+            if digest(existing)!=digest(r):bad.add(k)
+            continue
+        pairs[k][team]=r;grouped[y,team].append((day,g,r))
+    reconstructed={}; unavailable=set()
+    specs=sorted({(base,raw,w) for base,_,raw,w in recipes.values()},key=lambda t:t[0])
+    for (y,team),games in grouped.items():
+        games.sort(key=lambda v:(v[0],v[1])); prior=[]
+        for day,g,r in games:
+            # Strictly earlier days; no same-day or future statistics.
+            before=[v for d,v in prior if d<day]
+            if (y,g) in bad or any(d==day for d,_ in prior):unavailable.add((y,g))
+            for base,raw,w in specs:
+                vals=[num(v.get(raw)) for v in (before if w is None else before[-w:])];vals=[v for v in vals if v is not None]
+                reconstructed[y,g,team,base]=sum(vals)/len(vals) if vals else None
+            prior.append((day,r))
+    result={f:Counter() for f in requested}
+    for (y,g),sides in pairs.items():
+        if (y,g) in bad or (y,g) in unavailable or len(sides)!=2:counts['ambiguous_game']+=1;continue
+        a,b=sorted(sides)
+        for f,(base,opp,raw,w) in recipes.items():
+            col=f.removeprefix('CFBD_DIFF_')
+            for team,other in ((a,b),(b,a)):
+                observed=num(sides[team].get(col)); expected=reconstructed.get((y,g,other if opp else team,base))
+                if observed is None and expected is None:result[f]['both_missing']+=1
+                elif observed is None or expected is None:result[f]['missing_mismatch']+=1
+                elif math.isclose(observed,expected,rel_tol=1e-8,abs_tol=1e-9):result[f]['matched_finite']+=1
+                else:result[f]['value_mismatch']+=1
+    report={}
+    for f in requested:
+        c=result[f];status=('NO_RAW_RECIPE_COLUMN' if f not in recipes else 'MATCHED_STRICT_PRIOR_ARITHMETIC' if c['matched_finite'] and not c['missing_mismatch'] and not c['value_mismatch'] else 'HOLD_PRIOR_ARITHMETIC_MISMATCH_OR_EMPTY')
+        report[f]={'status':status,'counts':dict(c),'raw_column':recipes[f][2] if f in recipes else None}
+    return {'status':'R25_STRICT_PRIOR_ARITHMETIC_CHECK','fields':report,'source_rows':len(rows),'identity_holds':dict(counts),
+            'matched_fields':sum(v['status']=='MATCHED_STRICT_PRIOR_ARITHMETIC' for v in report.values()),
+            'historical_feature_vintage_certified':False,'original_loader_recipe_verified':False,'bet_authority':0}
+
+
+def v55_r25_cfbd_prior_chronology_read(client, manifest):
+    """Read existing CFBD warehouse only; compare against raw columns when present."""
+    table='sharplogger.sharp_data.ncaaf_cfbd_archive_research_v1'
+    cols=set(f.name for f in client.get_table(table).schema)
+    requested=sorted({c for n,m in (manifest.get('full_history_score_research') or {}).get('models',{}).items()
+                      if n in ('FULL_CORE_margin','FULL_CORE_total','FULL_STAT_margin','FULL_STAT_total') for c in (m.get('recipe') or {}).get('features',[])})
+    import re
+    select={'Season','Game_ID','Game_Date','Team_Key'}
+    if not select<=cols:return {'status':'HOLD_R25_CHRONOLOGY_SOURCE_IDENTITY_COLUMNS_MISSING','source':table,'missing':sorted(select-cols),'bet_authority':0}
+    for f in requested:
+        c=f.removeprefix('CFBD_DIFF_');base='CFBD_'+c[len('CFBD_Opp_'):] if c.startswith('CFBD_Opp_') else c
+        m=re.fullmatch(r'CFBD_(Season|Recent3|Recent5)_(.+)_Prior',base)
+        if m:
+            raw=m[2] if m[2].startswith('CFBD_') else 'CFBD_'+m[2]
+            if raw in cols and c in cols:select.update((raw,c))
+    if len(select)==4:return {'status':'HOLD_R25_RAW_GAME_STAT_COLUMNS_NOT_IN_ARCHIVE','source':table,'requested_features':len(requested),'bet_authority':0}
+    sql='SELECT '+','.join('`'+c+'`' for c in sorted(select))+' FROM `'+table+'` WHERE SAFE_CAST(Season AS INT64) BETWEEN 2013 AND 2025'
+    rows=[dict(r.items()) for r in client.query(sql).result(page_size=10000)]
+    # Normalize dates and numeric values before duplicate comparison; no future data.
+    rows=[{k:(str(v) if k=='Game_Date' else v if isinstance(v,(str,int,float,bool)) or v is None else str(v)) for k,v in r.items()} for r in rows]
+    return dict(v55_r25_reconstruct_cfbd_prior_cells(rows,requested),source=table,raw_columns=sorted(select),
+                qualification_limitation='WAREHOUSE_ARITHMETIC_ONLY__ORIGINAL_RAW_SOURCE_AND_LOADER_RECIPE_NOT_INDEPENDENTLY_ATTESTED')
 
 
 def _v55_r11_score_recipe(name, cols, target, estimator, min_train, min_test):
