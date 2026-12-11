@@ -7037,7 +7037,8 @@ def _v55_cfbd_expert_bigal_rows(source, board, *, bq_client, storage_client, buc
     return out, {'status':'PASS_CFBD_BIGAL_RULE_EVALUATION','source':'CFBD_FINALS_AND_VERIFIED_SCORES_WITH_FEATURES',
                  'legacy_context_used':False,'prior_market_history':prior_audit,
                  'completed_game_history':counts,'held_team_seasons':len(held),
-                 'by_rule':{k:dict(v) for k,v in readiness.items()},'bet_authority':0}
+                 'by_rule':{k:dict(v) for k,v in readiness.items()},
+                 'r26d_rule_readiness':{name:('FULLY_EVALUATED_NO_FIRE' if readiness[name]['FALSE'] and not readiness[name]['TRUE'] and not readiness[name]['MISSING'] else 'FIRED' if readiness[name]['TRUE'] else 'INPUTS_INCOMPLETE') for name in names},'bet_authority':0}
 
 
 def produce_v55_verified_expert_signals(board, book_quotes, *, storage_client,
@@ -11564,6 +11565,7 @@ _V55_R26B_PREVIOUS_RECOVERY_SHA='ede211851c14ab303436cd9b63df7ea992c06ab935b5065
 
 
 _V55_R26C_BASELINE_SHA='e4ded4f7e49d055c385b8c4820d00424df1f3ea47da2be8fc7e31e97731d1f21'
+_V55_R26D_BASELINE_SHA='a44188fb8eedf2017853a2cd4b9abb68998708dd4cb431bb47953a5cbc362429'
 
 
 def _v55_r26b_source_catalog(bucket, source_pins):
@@ -11583,6 +11585,8 @@ def _v55_r26b_source_catalog(bucket, source_pins):
         'sha256':sha,'kind':'PERSISTED_RESEARCH_ONLY','seasons':[2013,2025]}
     sha=_V55_R26C_BASELINE_SHA
     entries['r26b:historical_reference_research']={'uris':['gs://'+bucket+'/'+V55_R7_ROOT+'r26_historical_reference_recovery/'+sha+'.json.gz'],'sha256':sha,'kind':'PERSISTED_RESEARCH_ONLY','seasons':[2013,2025]}
+    sha=_V55_R26D_BASELINE_SHA
+    entries['r26c:historical_reference_research']={'uris':['gs://'+bucket+'/'+V55_R7_ROOT+'r26_historical_reference_recovery/'+sha+'.json.gz'],'sha256':sha,'kind':'PERSISTED_RESEARCH_ONLY','seasons':[2013,2025]}
     return {'schema':'NCAAF_V55_HISTORICAL_SOURCE_CATALOG_V1','entries':entries,'historical_scope':[2013,2025],
         'warehouse_sources':{
             'api_archive':{'table':'sharplogger.sharp_data.ncaaf_cfbd_api_archive','role':'ORIGINAL_CFBD_PAYLOADS','mutable':True},
@@ -11689,9 +11693,134 @@ def _v55_r26_research_candidate_samples(histories,verified,replay,recovered,cand
     return reports
 
 
-def _v55_r26_historical_recovery(gcs,bucket,receipts,recipe_audit,library,evaluator,library_digest,history_digest,histories,verified,candidates,*,bq_client=None):
+def _v55_r26d_research_scope(recipe_audit,library_digest,history_digest):
+    scope={'pinned_history_sha256':history_digest,'miner_library_sha256':library_digest,'model_manifest_sha256':recipe_audit.get('manifest_sha256')}
+    if any(len(s(x))!=64 for x in scope.values()):raise ValueError('R26D_INVALID_RESEARCH_SCOPE')
+    return scope
+
+
+def _v55_r26d_read_research_doc(gcs,bucket,scope,checksum):
+    import gzip
+    if not isinstance(checksum,str) or len(checksum)!=64 or any(c not in '0123456789abcdef' for c in checksum):raise ValueError('R26D_INVALID_RESEARCH_PIN')
+    uri='gs://'+bucket+'/'+V55_R7_ROOT+'r26_historical_reference_recovery/'+checksum+'.json.gz'
+    raw,receipt=_v55_r26b_read_catalog_entry(gcs,{'uris':[uri],'sha256':checksum})
+    d=json.loads(gzip.decompress(raw))
+    if (d.get('schema')!='NCAAF_V55_R26_HISTORICAL_REFERENCE_RESEARCH_V1' or d.get('historical_scope')!=[2013,2025] or any(d.get(k)!=v for k,v in scope.items()) or d.get('research_only') is not True or d.get('uses_2026_outcomes') is not False or d.get('bet_authority')!=0 or d.get('production_proofs_created')!=0):raise ValueError('R26D_RESEARCH_SCOPE_OR_IDENTITY_MISMATCH')
+    return d,receipt
+
+
+def _v55_r26d_pointer_blob(gcs,bucket,scope):
+    return gcs.bucket(bucket).blob(V55_R7_ROOT+'historical_source_catalog/current_research/'+sha(scope)+'.json')
+
+
+def _v55_r26d_pointer_read(gcs,bucket,scope):
+    blob=_v55_r26d_pointer_blob(gcs,bucket,scope)
+    try:
+        blob.reload();generation=int(blob.generation)
+        raw=blob.download_as_bytes(if_generation_match=generation)
+    except Exception as exc:
+        if type(exc).__name__=='NotFound':return None,0
+        raise
+    ptr=json.loads(raw)
+    if ptr.get('schema')!='R26D_CURRENT_VERIFIED_RESEARCH_V1' or ptr.get('scope')!=scope or ptr.get('research_only') is not True or ptr.get('bet_authority')!=0:raise ValueError('R26D_INVALID_CURRENT_POINTER')
+    return ptr,generation
+
+
+def _v55_r26d_latest_research(gcs,bucket,scope,expected=None):
+    if expected:return (*_v55_r26d_read_research_doc(gcs,bucket,scope,expected),'EXPLICIT_PIN')
+    ptr,_=_v55_r26d_pointer_read(gcs,bucket,scope)
+    checksum=ptr['receipt']['sha256'] if ptr else _V55_R26D_BASELINE_SHA
+    d,receipt=_v55_r26d_read_research_doc(gcs,bucket,scope,checksum)
+    if ptr and ptr['receipt']!=receipt: # compare exact uri and digest; alias diagnostics are not identity
+        if any(ptr['receipt'].get(k)!=receipt.get(k) for k in ('uri','sha256')):raise ValueError('R26D_POINTER_RECEIPT_MISMATCH')
+    return d,receipt,'CURRENT_VALIDATED_POINTER' if ptr else 'PINNED_R26C_BASELINE'
+
+
+def _v55_r26d_publish_current(gcs,bucket,scope,receipt,*,started_at):
+    """Publish only an integrity-checked research receipt; never an authority index."""
+    doc,checked=_v55_r26d_read_research_doc(gcs,bucket,scope,receipt['sha256'])
+    if any(receipt.get(k)!=checked.get(k) for k in ('uri','sha256')):raise ValueError('R26D_CURRENT_RECEIPT_MISMATCH')
+    sel=doc.get('selection') or {}; src=doc.get('audit') or {}
+    if ((src.get('recovered_2022_lines') or {}).get('status')!='PASS_R26B_ORIGINAL_2022_LINES' or sel.get('current_rules_exact_match',0)<343 or len(sel.get('recorded_windows',[]))!=27 or sum(sel.get('recorded_evaluations_by_market',{}).values())!=22129 or sel.get('frozen_rule_season_records')!=1220 or not doc.get('replay_records')):raise ValueError('R26D_CURRENT_RESEARCH_BASELINE_INCOMPLETE')
+    for name,h in _V55_R26_ORIGINAL_RESEARCH_SHA.items():
+        if (doc.get('original_research_receipts',{}).get(name) or {}).get('sha256')!=h:raise ValueError('R26D_CURRENT_RESEARCH_ORIGINAL_RECEIPT_MISSING:'+name)
+    ptr,generation=_v55_r26d_pointer_read(gcs,bucket,scope)
+    if ptr:
+        old,_=_v55_r26d_read_research_doc(gcs,bucket,scope,ptr['receipt']['sha256'])
+        if clock(ptr.get('started_at')) is None or clock(ptr['started_at'])>started_at:return {'status':'R26D_NEWER_RESEARCH_PRESERVED','receipt':ptr['receipt']}
+        if ptr['receipt']['sha256']==receipt['sha256']:return {'status':'PASS_R26D_CURRENT_RESEARCH_ALREADY_REGISTERED','receipt':ptr['receipt']}
+    body={'schema':'R26D_CURRENT_VERIFIED_RESEARCH_V1','scope':scope,'receipt':{k:receipt[k] for k in ('uri','sha256')},'started_at':started_at.isoformat(),'research_only':True,'bet_authority':0}
+    raw=json.dumps(body,sort_keys=True,separators=(',',':')).encode()
+    blob=_v55_r26d_pointer_blob(gcs,bucket,scope)
+    blob.upload_from_string(raw,content_type='application/json',if_generation_match=generation)
+    if blob.download_as_bytes()!=raw:raise ValueError('R26D_CURRENT_POINTER_READBACK_MISMATCH')
+    return {'status':'PASS_R26D_CURRENT_RESEARCH_REGISTERED','receipt':body['receipt'],'prior_pointer_generation':generation,'research_only':True,'bet_authority':0}
+
+
+def _v55_r26d_decode_occurrences(records):
+    result={}
+    for origin,rows in records.items():
+        o=tuple(origin.split('|'))
+        if len(o)!=3 or o[0] not in BRAINS or not o[1] or o[2] not in ('spreads','totals','h2h'):raise ValueError('R26D_INVALID_ORIGIN')
+        h={}
+        for y,g,side,line,outcome in rows:
+            if type(y) is not int or not 2013<=y<=2025 or not str(g).isdigit() or outcome not in ('WIN','LOSS','PUSH') or side not in (('OVER','UNDER') if o[2]=='totals' else ('HOME','AWAY')) or (o[2]=='h2h' and line is not None) or (o[2]!='h2h' and (not isinstance(line,(int,float)) or isinstance(line,bool) or not math.isfinite(line))) or (y,str(g)) in h:raise ValueError('R26D_INVALID_HISTORICAL_OCCURRENCE')
+            h[y,str(g)]=(side,line,outcome)
+        result[o]=h
+    return result
+
+
+def _v55_r26d_reference_union(histories,verified,recovered,bundle,original_refs,library):
+    """Combine independent checks of the SAME recorded grade line, not grades
+    from a different line. Preserve whole cohorts. Row-level partial checks
+    are research-only; the R7 production full-system integrity map is untouched.
+    """
+    valid={};details=[];row_verified={};timed={};expected={(r['rule_id'],r['market']):('OVER' if r['direction']=='PLAY_ON' else 'UNDER') if r['market']=='totals' else ('HOME' if r['direction']=='PLAY_ON' else 'AWAY') for r in library}
+    for o,h in sorted(histories.items()):
+        if o[2] not in ('spreads','totals'):continue
+        record=(bundle.get('records') or {}).get('|'.join(o),{}) if bundle else {}
+        checks={};bad=False
+        if record.get('historical_occurrence_sha256')==sha(_v55_r4_occurrence_rows(h)) and record.get('record_sha256')==sha({k:v for k,v in record.items() if k!='record_sha256'}) and record.get('uses_2026_outcomes') is False:
+            for row in record.get('reference_row_checks') or []:
+                if not isinstance(row,list) or len(row)!=7:bad=True;break
+                y,g,side,line,outcome,kind,flags=row;k=(y,g)
+                if k in checks or h.get(k)!=(side,line,outcome):bad=True;break
+                checks[k]=(kind,set(flags))
+        if bad:checks={}
+        verified_rows={};out={};pre={};counts=Counter()
+        for k,v in h.items():
+            side,line,_=v
+            if line is None or (o[0]=='SYSTEM_MINER' and expected.get((o[1],o[2]))!=side):continue
+            if k not in checks and (verified or {}).get(o,{}).get(k)!=v:continue
+            verified_rows[k]=v
+            kind,flags=checks.get(k,('',set()));home_line=-line if o[2]=='spreads' and side=='AWAY' else line
+            reasons=set()
+            if (recovered or {}).get(o,{}).get(k)==v:reasons.add('EXACT_CFBD_ARCHIVE_CONTENT')
+            if kind=='CANONICAL_PAIRED_OPEN_REFERENCE' and 'CANONICAL_PAIRED_OPEN_REFERENCE_MATCH' in flags:reasons.add('EXACT_CANONICAL_PAIRED_OPEN')
+            if kind=='SAVED_VERIFIED_PREGAME_SNAPSHOT' and 'SAVED_PREKICK_REFERENCE_MATCH' in flags:reasons.add('EXACT_SAVED_PREKICK_REFERENCE');pre[k]=v
+            if num((original_refs or {}).get((*k,o[2]))) is not None and abs(original_refs[*k,o[2]]-home_line)<=1e-9:reasons.add('EXACT_R23_PREKICK_REFERENCE');pre[k]=v
+            if reasons:
+                out[k]=v;counts.update(reasons)
+        row_verified[o]=verified_rows;valid[o]=out;timed[o]=pre
+        details.append({'family':o[0],'system_id':o[1],'market':o[2],'full_cohort_games':len(h),'grade_checked_rows':len(verified_rows),'reference_checked_rows':len(out),'pre_kick_reference_rows':len(pre),'source_counts':dict(counts),'sample_sha256':sha(_v55_r4_occurrence_rows(out))})
+    return valid,row_verified,timed,{'status':'R26D_REFERENCE_COHORTS_UNION_RECONCILED','systems':details,'reference_checked_rows':sum(map(len,valid.values())),'reference_coverage_by_source':dict(sum((Counter(x['source_counts']) for x in details),Counter())),'whole_cohort_required':True,'research_only':True,'bet_authority':0}
+
+
+def _v55_r26d_attach_candidate_evidence(candidates,research):
+    def key(r):return (s(r.get('game_id')),r.get('market'),r.get('side'),r.get('line'),r.get('odds'),s(r.get('book')),s(r.get('quote_observed_at_utc')),tuple(tuple(o) for o in r.get('components',[])))
+    index=defaultdict(list)
+    for r in research.get('candidate_reference_research',[]):index[key(r)].append({k:r.get(k) for k in ('mode','status','sample_sha256','sample_games','screen','hypothetical_current_price_return','hold_reason')})
+    n=0
+    for c in candidates:
+        if key(c) in index:
+            c['r26d_reference_evidence']={'evaluations':index[key(c)],'research_receipt':research.get('receipt'),'authority_unchanged':True,'research_only':True};n+=1
+    return {'status':'R26D_RECOVERED_EVIDENCE_ATTACHED_TO_QUALIFICATION_CANDIDATES','linked_candidates':n,'production_proofs_created':0,'bet_authority':0}
+
+
+def _v55_r26_historical_recovery(gcs,bucket,receipts,recipe_audit,library,evaluator,library_digest,history_digest,histories,verified,candidates,*,bq_client=None,r7_bundle=None,original_refs=None):
     import gzip
     import ncaaf_v55_research as research
+    started_at=datetime.now(timezone.utc)
     if recipe_audit.get('status')!='R11_RECIPE_EXPORT_VERIFIED':raise ValueError('R26_VERIFIED_ORIGINAL_MODEL_RECIPE_REQUIRED')
     models=recipe_audit.get('models',{})
     if set(models)!={'FULL_CORE_margin','FULL_CORE_total','FULL_STAT_margin','FULL_STAT_total'} or not all(m.get('features') and len(s(m.get('recipe_sha256')))==64 for m in models.values()):raise ValueError('R26_ORIGINAL_MODEL_FEATURE_RECIPE_MISSING')
@@ -11730,9 +11859,16 @@ def _v55_r26_historical_recovery(gcs,bucket,receipts,recipe_audit,library,evalua
     for name in ('retrospective_game_decision_ledger_v5.csv','v65_system_universe_leaderboard.csv','source_dependency_components_v4.csv','source_dependency_game_states_v4.csv'):
         if name in files:
             rows=research._csv_bytes(files[name]);selection.setdefault('additional_records',{})[name]={'rows':len(rows),'columns':sorted(rows[0]) if rows else []}
-    del files
     replay,replay_audit=research.v55_r26_replay_frozen_rules(source,library,evaluator)
-    recovered,existing= _v55_r26_reconcile_saved_reference_history(histories,verified,source,library)
+    try:
+        original_rows,direction_audit=research.v55_r26d_reconcile_original_decisions(files,library,selection,source,canonical,replay)
+        selection['r26d_original_direction_reconciliation']=direction_audit
+    except Exception as exc:
+        original_rows={};selection['r26d_original_direction_reconciliation']={'status':'HOLD_R26D_ORIGINAL_DIRECTION_RECONCILIATION','error':type(exc).__name__+':'+str(exc)[:300]}
+    del files
+    _,checked_rows,_,_=_v55_r26d_reference_union(histories,verified,{},r7_bundle,original_refs,library)
+    recovered,existing=_v55_r26_reconcile_saved_reference_history(histories,checked_rows,source,library)
+    union,_,_,union_audit=_v55_r26d_reference_union(histories,verified,recovered,r7_bundle,original_refs,library)
     for r in replay_audit['rules']:
         origin=(r['family'],r['system_id'],r['market']);h=replay.get(origin,{})
         _,r['statistical_screen']=_v55_r4_history_screen(h)
@@ -11741,7 +11877,7 @@ def _v55_r26_historical_recovery(gcs,bucket,receipts,recipe_audit,library,evalua
         r['additional_pre2022_games_not_in_pinned_history']=sum(y<2022 and (y,g) not in old for y,g in h)
         r['same_game_original_exact_grade_matches']=sum(old.get(k)==v for k,v in h.items())
         r['same_game_original_different_line_or_direction']=sum(k in old and old[k]!=v for k,v in h.items())
-    candidate_research=_v55_r26_research_candidate_samples(histories,verified,replay,recovered,candidates)
+    candidate_research=_v55_r26_research_candidate_samples(histories,verified,replay,union,candidates)
     # Persist the actual reconstructed rows (not only aggregate diagnostics) in
     # a content-addressed GCS object. Do not change the pinned R2/R7 release.
     envelope={'schema':'NCAAF_V55_R26_HISTORICAL_REFERENCE_RESEARCH_V1','historical_scope':[2013,2025],
@@ -11749,42 +11885,29 @@ def _v55_r26_historical_recovery(gcs,bucket,receipts,recipe_audit,library,evalua
         'original_research_receipts':original_receipts,'reference_rows':source['provider_ledger'],
         'replay_records':{'|'.join(o):_v55_r4_occurrence_rows(h) for o,h in sorted(replay.items()) if h},
         'saved_exact_reference_matches':{'|'.join(o):_v55_r4_occurrence_rows(h) for o,h in sorted(recovered.items()) if h},
+        'r26d_original_replay_exact_matches':{'|'.join(o):_v55_r4_occurrence_rows(h) for o,h in sorted(original_rows.items()) if h},
+        'r26d_reference_union_audit':union_audit,
         'audit':source['audit'],'selection':selection,'replay_audit':replay_audit,
         'research_only':True,'original_quote_timestamp_verified':False,'production_proofs_created':0,'uses_2026_outcomes':False,'bet_authority':0}
     data=json.dumps(envelope,sort_keys=True,separators=(',',':'),allow_nan=False).encode();raw=gzip.compress(data,mtime=0);checksum=hashlib.sha256(raw).hexdigest()
     receipt=_v55_r7_write_immutable(gcs,bucket,V55_R7_ROOT+'r26_historical_reference_recovery/'+checksum+'.json.gz',raw,'application/gzip')
+    try:registered=_v55_r26d_publish_current(gcs,bucket,_v55_r26d_research_scope(recipe_audit,library_digest,history_digest),receipt,started_at=started_at)
+    except Exception as exc:registered={'status':'HOLD_R26D_CURRENT_RESEARCH_REGISTRATION','error':type(exc).__name__+':'+str(exc)[:300],'bet_authority':0}
     return {'status':'R26_RESEARCH_EVIDENCE_PERSISTED','receipt':receipt,'source':source['audit'],'selection':selection,'replay':replay_audit,
+        'r26d_current_registry':registered,'r26d_reference_union':union_audit,
         'saved_exact_reference_matches':existing,'candidate_reference_research':candidate_research,
         'candidate_numerical_passes':sum(r['status']=='PASS_R26_NUMERICAL_REFERENCE_RESEARCH' for r in candidate_research),
         'pinned_history_modified':False,'production_proofs_created':0,'research_only':True,'bet_authority':0}
 
 
-def _v55_r26c_read_persisted_research(gcs,bucket,source_pins,recipe_audit,library_digest,history_digest,histories,verified,candidates,*,expected=None):
-    """Routine refresh consumes pinned research evidence, never authority proofs.
-    An explicit newer receipt may replace the default only after identity checks."""
-    import gzip
-    checksum=expected or _V55_R26C_BASELINE_SHA
-    if len(checksum)!=64 or any(c not in '0123456789abcdef' for c in checksum):raise ValueError('R26C_INVALID_RESEARCH_PIN')
-    uri='gs://'+bucket+'/'+V55_R7_ROOT+'r26_historical_reference_recovery/'+checksum+'.json.gz'
-    raw,receipt=_v55_r26b_read_catalog_entry(gcs,{'uris':[uri],'sha256':checksum})
-    doc=json.loads(gzip.decompress(raw))
-    if (doc.get('schema')!='NCAAF_V55_R26_HISTORICAL_REFERENCE_RESEARCH_V1' or doc.get('historical_scope')!=[2013,2025] or doc.get('pinned_history_sha256')!=history_digest or doc.get('miner_library_sha256')!=library_digest or doc.get('model_manifest_sha256')!=recipe_audit.get('manifest_sha256') or doc.get('research_only') is not True or doc.get('uses_2026_outcomes') is not False or doc.get('bet_authority')!=0 or doc.get('production_proofs_created')!=0):raise ValueError('R26C_RESEARCH_RECEIPT_SCOPE_OR_IDENTITY_MISMATCH')
-    def load(records):
-        result={}
-        for origin,rows in records.items():
-            o=tuple(origin.split('|'))
-            if len(o)!=3 or o[2] not in ('spreads','totals','h2h'):raise ValueError('R26C_INVALID_ORIGIN')
-            h={}
-            for y,g,side,line,outcome in rows:
-                if type(y) is not int or not 2013<=y<=2025 or not str(g).isdigit() or outcome not in ('WIN','LOSS','PUSH') or side not in (('OVER','UNDER') if o[2]=='totals' else ('HOME','AWAY')) or (o[2]!='h2h' and (not isinstance(line,(int,float)) or not math.isfinite(line))) or (y,str(g)) in h:raise ValueError('R26C_INVALID_HISTORICAL_OCCURRENCE')
-                h[y,str(g)]=(side,line,outcome)
-            result[o]=h
-        return result
-    replay=load(doc['replay_records']);recovered=load(doc['saved_exact_reference_matches'])
-    # The saved lane must still match the current pinned historical cohort.
+def _v55_r26c_read_persisted_research(gcs,bucket,source_pins,recipe_audit,library_digest,history_digest,histories,verified,candidates,*,expected=None,r7_bundle=None,original_refs=None,library=()):
+    scope=_v55_r26d_research_scope(recipe_audit,library_digest,history_digest)
+    doc,receipt,mode=_v55_r26d_latest_research(gcs,bucket,scope,expected)
+    replay=_v55_r26d_decode_occurrences(doc['replay_records']);recovered=_v55_r26d_decode_occurrences(doc['saved_exact_reference_matches'])
     recovered={o:{k:v for k,v in h.items() if histories.get(o,{}).get(k)==v} for o,h in recovered.items()}
-    reports=_v55_r26_research_candidate_samples(histories,verified,replay,recovered,candidates)
-    return {'status':'R26C_PERSISTED_RESEARCH_REUSED','receipt':receipt,'source':doc['audit'],'selection':doc['selection'],'replay':doc['replay_audit'],'candidate_reference_research':reports,'candidate_numerical_passes':sum(r['status']=='PASS_R26_NUMERICAL_REFERENCE_RESEARCH' for r in reports),'research_only':True,'production_proofs_created':0,'bet_authority':0}
+    union,_,_,union_audit=_v55_r26d_reference_union(histories,verified,recovered,r7_bundle,original_refs,library)
+    reports=_v55_r26_research_candidate_samples(histories,verified,replay,union,candidates)
+    return {'status':'R26C_PERSISTED_RESEARCH_REUSED','receipt':receipt,'receipt_resolution':mode,'source':doc['audit'],'selection':doc['selection'],'replay':doc['replay_audit'],'r26d_reference_union':union_audit,'candidate_reference_research':reports,'candidate_numerical_passes':sum(r['status']=='PASS_R26_NUMERICAL_REFERENCE_RESEARCH' for r in reports),'research_only':True,'production_proofs_created':0,'bet_authority':0}
 
 
 def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), storage_client=None, boards=(), now=None, active_manifest=None):
@@ -11914,7 +12037,7 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R26C_SOURCE_VERSION_AND_RULE_LINKAGE_PERSISTED_RESEARCH'
+        qualification['backend_revision']='R26D_REFERENCE_COHORT_DIRECTION_AND_RESEARCH_REGISTRY'
         try:
             qualification['r26b_source_catalog']=_v55_r26b_catalog_receipt(gcs,bucket,_v55_r26b_source_catalog(bucket,doc.get('source_sha256') or {}),publish=True)
         except Exception as exc:
@@ -11922,16 +12045,17 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
         if os.getenv('NCAAF_V55_R26_RECOVER_HISTORY','0')=='1':
             try:
                 if r7_verified is None or r7_bundle is None:raise ValueError('R26_PINNED_R7_REQUIRED')
-                recovered_source=_v55_r26_historical_recovery(gcs,bucket,doc.get('source_sha256') or {},recipe_audit,library,r9_evaluator,current_digest,digest,histories,r7_verified,r4_candidates)
+                recovered_source=_v55_r26_historical_recovery(gcs,bucket,doc.get('source_sha256') or {},recipe_audit,library,r9_evaluator,current_digest,digest,histories,r7_verified,r4_candidates,r7_bundle=r7_bundle,original_refs=locals().get('r23_refs',{}))
                 qualification['r26_historical_source_recovery']=recovered_source
                 recipe_audit['r26_cfbd_prior_chronology']=recovered_source['source']['chronology']
             except Exception as exc:
                 qualification['r26_historical_source_recovery']={'status':'HOLD_R26_SOURCE_RECOVERY','error':type(exc).__name__+':'+str(exc)[:400],'bet_authority':0}
         else:
             try:
-                qualification['r26_historical_source_recovery']=_v55_r26c_read_persisted_research(gcs,bucket,doc.get('source_sha256') or {},recipe_audit,current_digest,digest,histories,r7_verified,r4_candidates,expected=os.getenv('NCAAF_V55_R26C_RESEARCH_SHA256','').strip() or None)
+                qualification['r26_historical_source_recovery']=_v55_r26c_read_persisted_research(gcs,bucket,doc.get('source_sha256') or {},recipe_audit,current_digest,digest,histories,r7_verified,r4_candidates,expected=os.getenv('NCAAF_V55_R26C_RESEARCH_SHA256','').strip() or None,r7_bundle=r7_bundle,original_refs=locals().get('r23_refs',{}),library=library)
             except Exception as exc:
                 qualification['r26_historical_source_recovery']={'status':'HOLD_R26C_PERSISTED_RESEARCH_READ','error':type(exc).__name__+':'+str(exc)[:400],'bet_authority':0}
+        qualification['r26d_candidate_evidence_handoff']=_v55_r26d_attach_candidate_evidence(r4_candidates,qualification.get('r26_historical_source_recovery',{}))
         qualification['r25_completed_oof_methods']=sorted(locals().get('r25_methods',{}))
         qualification['r23_direct_qualification']=r23_direct
         from ncaaf_v55_research import v55_r22_direct_history_checks
