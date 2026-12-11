@@ -11605,3 +11605,72 @@ def v55_power_publish(storage_client,bucket,artifact):
 
 
 if __name__=='__main__':raise SystemExit(main())
+
+
+def v55_r26f_system_feature_scope(qualification, recipe_audit, library, candidates):
+    """Trace each origin's actual frozen inputs. This is a scope assessment,
+    not a substitute for independent feature vintage/selection/price review.
+    Unknown atom recipes remain unknown, never assumed unaffected.
+    """
+    recovered=qualification.get('r26_historical_source_recovery') or {}
+    chrono=(recovered.get('source') or {}).get('chronology') or {}
+    field_checks=chrono.get('fields') or {}
+    rules={(r['rule_id'],r['market']):r for r in library}
+    replay={(r['system_id'],r['market']):r for r in (recovered.get('replay') or {}).get('rules',[])}
+    exact={tuple(x) for x in ((recovered.get('selection') or {}).get('rule_identity_reconciliation') or {}).get('exact_rule_keys',[])}
+    models=recipe_audit.get('models') or {}
+    reviews={(r['family'],r['system_id'],r['market']):r for r in qualification.get('systems',[])}
+    origins=set(reviews)|{tuple(o) for c in candidates for o in c.get('components',[])}|{('SYSTEM_MINER',sid,m) for sid,m in rules}
+    direct_review={(r['family'],r['system_id'],r['market']):r for r in (qualification.get('r20_original_evidence_review') or {}).get('systems',[])}
+    price_review={(r['family'],r['system_id'],r['market']):r for r in (qualification.get('r23_direct_qualification') or {}).get('systems',[])}
+    atom_fields={**_V55_R26_ATOM_FIELDS,'CFBD_CONFERENCE_STREAK_2PLUS':('CFBD_Same_Conference','CFBD_Conference_Game_Streak_Prior')}
+    reports={}
+    for o in sorted(origins):
+        family,sid,market=o;fields=set();unknown=[];identity=False
+        if family in ('CORE','STAT'):
+            name=f'FULL_{family}_{"total" if market=="totals" else "margin"}'
+            m=models.get(name) or {};link=(recipe_audit.get('links') or {}).get('|'.join(o)) or {}
+            if recipe_audit.get('status')=='R11_RECIPE_EXPORT_VERIFIED' and sid==('OOF_TOTAL_DIRECTION_V1' if market=='totals' else 'OOF_MARGIN_DIRECTION_V1') and m.get('features') and len(str(m.get('recipe_sha256') or ''))==64:
+                fields.update(m['features']);identity=link.get('status')=='RECIPE_AND_REFERENCE_SAMPLE_LINKED'
+            else:unknown.append('UNVERIFIED_MODEL_RECIPE')
+        elif family=='SYSTEM_MINER':
+            rule=rules.get((sid,market)); rr=replay.get((sid,market)) or {}
+            if rule:
+                fields.update(f for a in rule['atoms'] for f in atom_fields.get(a,()))
+                unknown.extend(a for a in rule['atoms'] if a not in atom_fields)
+                identity=(market,sid) in exact
+                # An unavailable replay does not establish the predicate inputs.
+                if not rr:unknown.append('REPLAY_RECORD_UNAVAILABLE')
+            else:unknown.append('FROZEN_RULE_NOT_AVAILABLE')
+        else:
+            unknown.append('ORIGINAL_EXPERT_OR_MARKET_RECIPE_REVIEW_REQUIRED')
+        defects=sorted(f for f in fields if 'Conference_Game_Streak_Prior' in f)
+        mismatched=[];uncompared=[];matched=[]
+        for f in sorted(fields):
+            # Only the exact field or corresponding frozen model DIFF field is
+            # used as comparison evidence; never claim proof of pregame vintage.
+            result=field_checks.get(f) if f.startswith('CFBD_DIFF_') else field_checks.get('CFBD_DIFF_'+f)
+            if not isinstance(result,dict):uncompared.append(f);continue
+            counts=result.get('counts') or {}
+            if counts.get('value_mismatch',0):mismatched.append(f)
+            elif counts.get('matched_finite',0):matched.append(f)
+            else:uncompared.append(f)
+        status='DEFECT_IN_DECLARED_FEATURE_SCOPE' if defects else 'UNKNOWN_DEPENDENCY_SCOPE' if unknown or not fields else 'NO_KNOWN_STREAK_DEPENDENCY'
+        reports[o]={'family':family,'system_id':sid,'market':market,'status':status,'declared_fields':sorted(fields),'unresolved_atoms_or_recipe':unknown,
+            'conference_streak_fields':defects,'reconstructed_fields_with_mismatches':mismatched,'fields_with_matching_available_comparisons':matched,'fields_without_comparable_arithmetic':uncompared,
+            'original_definition_or_model_sample_linked':identity,'proof_ready':bool(reviews.get(o,{}).get('historical_proof_ready')),
+            'proof_holds':reviews.get(o,{}).get('proof_holds',['NO_SAVED_DIRECTION_HISTORY']),
+            'original_review_holds':direct_review.get(o,{}).get('direct_review_holds',[]),
+            'missing_reference_review_evidence':price_review.get(o,{}).get('missing_evidence',[]),
+            'feature_vintage_inferred':False,'selection_validity_inferred':False,'bet_authority':0}
+    pass_origins={tuple(o) for r in recovered.get('candidate_reference_research',[]) if r.get('status')=='PASS_R26_NUMERICAL_REFERENCE_RESEARCH' for o in r.get('components',[])}
+    for c in candidates:
+        entries=[reports[tuple(o)] for o in c.get('components',[]) if tuple(o) in reports]
+        c['r26f_feature_scope']={'components':[{'family':e['family'],'system_id':e['system_id'],'market':e['market'],'status':e['status']} for e in entries],
+            'contains_declared_streak_dependency':any(e['conference_streak_fields'] for e in entries),'unknown_dependency':any(e['unresolved_atoms_or_recipe'] for e in entries),'qualification_unchanged_by_scope_report':True}
+    return {'status':'R26F_SYSTEM_SPECIFIC_FEATURE_AND_PROOF_SCOPE','system_count':len(reports),'scope_counts':dict(Counter(r['status'] for r in reports.values())),
+        'numerical_pass_component_scope_counts':dict(Counter(reports[o]['status'] for o in pass_origins if o in reports)),
+        'numerically_passing_systems_without_known_streak_dependency':[list(o) for o in sorted(pass_origins) if o in reports and reports[o]['status']=='NO_KNOWN_STREAK_DEPENDENCY'],
+        'already_proof_ready_unaffected_systems':[list(o) for o in sorted(reports) if reports[o]['proof_ready'] and reports[o]['status']=='NO_KNOWN_STREAK_DEPENDENCY'],
+        'original_approved_reviews_found':(qualification.get('r20_original_evidence_review') or {}).get('explicit_review_records_recovered',0),
+        'systems':[reports[o] for o in sorted(reports)],'no_global_feature_defect_veto':True,'no_proof_created_from_arithmetic_alone':True,'bet_authority':0}

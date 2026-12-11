@@ -886,6 +886,19 @@ def _v55_board_fixture_identity(row):
     return board_id,home,away,kick,method,kickoff_field
 
 
+def _v55_r26f_conference_streak_snapshot(home, away):
+    """Verify the new loader contract without inventing old feature vintage."""
+    if any(num(r.get('CFBD_Conference_Streak_Recipe_V2'))!=1 for r in (home,away)):
+        return 'LEGACY_OR_UNVERIFIED_STREAK_RECIPE'
+    field='CFBD_Conference_Game_Streak_Prior'
+    for row,opponent in ((home,away),(away,home)):
+        a=num(row.get(field)); n=num(row.get('CFBD_Conference_Games_Prior'))
+        mirror=num(row.get('CFBD_Opp_Conference_Game_Streak_Prior'))
+        if a is None or n is None or not 0<=a<=n or a!=int(a) or mirror!=num(opponent.get(field)):
+            return 'HOLD_R26F_INVALID_OR_UNPAIRED_STREAK'
+    return 'PASS_R26F_CORRECTED_STREAK_SNAPSHOT'
+
+
 def build_live_cfbd_feature_snapshots(board_rows, cfbd_rows, required_features, *, now=None):
     """Build live HOME-AWAY model inputs from 2026 CFBD prior-team rows.
 
@@ -1068,6 +1081,7 @@ def build_live_cfbd_feature_snapshots(board_rows, cfbd_rows, required_features, 
                     'cfbd_game_date_utc':cfbd_kick.isoformat(),
                     'verified_sportsbook_kickoff_utc':kick.isoformat(),
                     'core_features':features,
+                    'r26f_conference_streak_snapshot':_v55_r26f_conference_streak_snapshot(hr,ar),
                     # Preserve exact independently oriented team priors for the
                     # full-history Miner V5 (ML sees only aggregate differences).
                     'team_side_features':{
@@ -1099,6 +1113,7 @@ def build_live_cfbd_feature_snapshots(board_rows, cfbd_rows, required_features, 
                 'cfbd_conflict_examples':conflict_examples,
                 'capture_timestamp_available':any(r.get('feature_vintage_verified') for r in out),
                 'read_time_only_snapshots':sum(not r['feature_vintage_verified'] for r in out),
+                'r26f_conference_streak_snapshots':dict(Counter(r['r26f_conference_streak_snapshot'] for r in out)),
                 'identity_methods':dict(Counter(r['identity_match_method'] for r in out)),
                 'holds':dict(holds),'bet_authority':0}
 
@@ -1127,7 +1142,7 @@ def read_live_cfbd_rows_from_bq(bq_client, table_id, required_features, *,now=No
     now=clock(now or datetime.now(timezone.utc))
     if not now:raise ValueError('NOW_MUST_BE_TIMEZONE_AWARE')
     optional=[c for c in ('feature_asof_utc','Feature_AsOf_UTC','Is_Regular_Season',
-                          'Season_Type','Game_Type','Season_Stage') if c in fields]
+                          'Season_Type','Game_Type','Season_Stage','CFBD_Conference_Streak_Recipe_V2') if c in fields]
     if include_miner_priors:
         # The ML feature schema is only a subset of the published Miner's
         # inputs. Read available numeric priors from the approved source.
@@ -9698,11 +9713,20 @@ def _v55_r23_direct_reference_scope(proof, origin, history, verified, bundle, re
     """
     if not isinstance(proof,dict) or proof.get('reference_repricing_audit') is not None:return proof,False
     if not receipt or len(s(receipt.get('sha256')))!=64 or not s(receipt.get('uri')):return proof,False
-    if verified.get(origin)!=history:return proof,False
+    if not _v55_r26f_reviewed_grade_scope(origin,history,proof,verified,bundle):return proof,False
     sample,holds=_v55_r4_proof_validity(proof,history,origin[2],receipts)
     if holds or not sample:return proof,False
     if original_refs and not (original_receipt and len(s(original_receipt.get('sha256')))==64 and s(original_receipt.get('uri'))):return proof,False
     rows,_=_v55_r23_verified_reference_rows(origin,history,bundle,original_refs)
+    if verified.get(origin)!=history:
+        # Only rows from the already approved exact subset can enter this scope.
+        # R7 row integrity is checked above; independently observed prekick line required.
+        for y,g,side,line,outcome,kind,flags in bundle['records']['|'.join(origin)]['reference_row_checks']:
+            k=(y,g);v=(side,line,outcome)
+            if sample.get(k)!=v:continue
+            home_line=-line if origin[2]=='spreads' and side=='AWAY' else line
+            obs=(original_refs or {}).get((y,g,origin[2]))
+            if (origin[2]=='spreads' and kind=='SAVED_VERIFIED_PREGAME_SNAPSHOT' and 'SAVED_PREKICK_REFERENCE_MATCH' in flags) or (obs is not None and home_line is not None and abs(obs-home_line)<=1e-9):rows[k]=v
     rows={k:v for k,v in rows.items() if sample.get(k)==v}
     if not rows:return proof,False
     # A stratum with incomplete reference verification is not silently pruned.
@@ -9810,10 +9834,14 @@ def _v55_r23_direct_qualification(histories,verified,bundle,receipt,recovery,rec
     for i,(pv,o) in enumerate(sorted(tests)):
         running=max(running,min(1.,pv*(len(tests)-i)));adjusted[o]=(pv,running)
     for o,h in sorted(histories.items()):
-        if o[2] not in ('spreads','totals') or verified.get(o)!=h:continue
-        _,sc=_v55_r4_history_screen(h)
-        if not sc['pass']:continue
+        if o[2] not in ('spreads','totals'):continue
         key='|'.join(o);link=links.get(o,{})
+        existing=proofs.get(key)
+        scoped=_v55_r26f_reviewed_grade_scope(o,h,existing,verified,bundle)
+        if verified.get(o)!=h and not scoped:continue
+        review_sample,_err=_v55_r4_proof_history(h,existing) if scoped else (h,None)
+        _,sc=_v55_r4_history_screen(review_sample)
+        if not sc['pass'] and not existing:continue
         rows,basis=_v55_r23_verified_reference_rows(o,h,bundle,original_refs)
         stratum_total=Counter(v[:2] for v in h.values()); stratum_verified=Counter(v[:2] for v in rows.values())
         complete_strata=[{'side':sl[0],'line':sl[1],'games':n} for sl,n in sorted(stratum_total.items()) if n==stratum_verified.get(sl)]
@@ -10469,7 +10497,7 @@ def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, rec
                         if k in found and found[k]!=p:conflicted.add(k)
                         else:found[k]=p
             for k,p in found.items():
-                if not all(isinstance(p.get(field),dict) for field in ('pregame_feature_audit','multiple_testing_audit','source_independence_audit','live_recipe')):continue
+                if not all(isinstance(p.get(field),dict) for field in ('pregame_feature_audit','multiple_testing_audit','live_recipe')):continue
                 if k in conflicted:continue
                 old=recovered.get(k,proofs.get(k))
                 if old is not None and not all(isinstance(old.get(f),dict) for f in complete_fields):
@@ -10499,10 +10527,12 @@ def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, rec
     accepted={}; rejected={}; gates=[]
     for o,h in sorted(histories.items()):
         k='|'.join(o); link=links.get(o,{})
-        if o not in (verified or {}) or verified[o]!=h:continue
-        _,screen=_v55_r4_history_screen(h)
-        if not screen.get('pass') or o[2]=='h2h':continue
         p=recovered.get(k,proofs.get(k)); r=((bundle or {}).get('records') or {}).get(k,{})
+        scoped=_v55_r26f_reviewed_grade_scope(o,h,p,verified,bundle)
+        if not scoped and (o not in (verified or {}) or verified[o]!=h):continue
+        sample,_err=_v55_r4_proof_history(h,p) if scoped else (h,None)
+        _,screen=_v55_r4_history_screen(sample)
+        if not p and (not screen.get('pass') or o[2]=='h2h'):continue
         if p is not None:
             subset,holds=_v55_r4_proof_validity(p,h,o[2],receipts)
             expected=s(link.get('expected_live_definition_sha256'))
@@ -10524,9 +10554,9 @@ def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, rec
             if r.get('source_independence_certified') is not True:holds.add('DEPENDENCY_REVIEW_NOT_VERIFIED_IN_ORIGINAL_RESEARCH')
             if r.get('reference_not_original_executable_price') is not False:holds.add('ORIGINAL_REFERENCE_PRICE_SCOPE_NOT_REVIEWED')
             holds.add('NO_COMPLETE_APPROVED_ORIGINAL_REVIEW_RECORD')
-        gates.append({'family':o[0],'system_id':o[1],'market':o[2],'sample_sha256':sha(_v55_r4_occurrence_rows(h)),
+        gates.append({'family':o[0],'system_id':o[1],'market':o[2],'sample_sha256':sha(_v55_r4_occurrence_rows(sample)),
                       'definition_sha256':link.get('expected_live_definition_sha256'),'direct_review_holds':sorted(holds),
-                      'verified_historical_grades':True,'statistical_screen_pass':True,'complete_proof_contract':not holds})
+                      'verified_historical_grades':True,'statistical_screen_pass':bool(screen.get('pass')),'complete_proof_contract':not holds and (o[2]=='h2h' or bool(screen.get('pass')))})
     # Existing R7 compiler validates all reviews again, including price scope,
     # ML odds and combination dependencies. Never publish current.json here.
     proofs.update(accepted)
@@ -10903,7 +10933,37 @@ def _v55_r7_build_or_read(doc,histories,library,digest,library_digest,gcs,bucket
     return bundle,verified,summary
 
 
-def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipts,*,digest,library_digest,r9_prices=None,r23_scopes=None,r25_methods=None):
+def _v55_r26f_reviewed_grade_scope(origin, history, proof, verified, bundle=None):
+    """Verify only a previously reviewed exact sample; never pick winning rows.
+
+    Whole-system R7 verification remains the default. Partial R7 is usable only
+    for an explicitly approved, exact Miner subset and only where other rows
+    failed local score/line checks. Global identity or ledger conflicts block it.
+    The caller has verified the immutable R7 source and all proof source pins.
+    """
+    if not isinstance(proof,dict):return False
+    sample,err=_v55_r4_proof_history(history,proof)
+    if err or not sample or any(not 2013<=k[0]<=2025 for k in sample):return False
+    if all((verified or {}).get(origin,{}).get(k)==v for k,v in sample.items()):return True
+    if origin[0]!='SYSTEM_MINER' or origin[2] not in ('spreads','totals') or proof.get('operator_approved') is not True or proof.get('uses_2026_outcomes') is not False or not isinstance(proof.get('historical_occurrences'),list) or len(sample)>=len(history):return False
+    r=((bundle or {}).get('records') or {}).get('|'.join(origin),{})
+    if (r.get('uses_2026_outcomes') is not False or r.get('historical_occurrence_sha256')!=sha(_v55_r4_occurrence_rows(history))
+        or r.get('record_sha256')!=sha({k:v for k,v in r.items() if k!='record_sha256'}) or r.get('historical_occurrences')!=_v55_r4_occurrence_rows(history)):return False
+    local={'CFBD_FINAL_GRADE_MISMATCH_OR_MISSING','CANONICAL_OPEN_REFERENCE_MISMATCH','SAVED_PREKICK_REFERENCE_MISMATCH_OR_MISSING','REFERENCE_BASIS_MISSING_OR_AMBIGUOUS'}
+    issues=r.get('grade_integrity_holds')
+    if not isinstance(issues,dict) or set(issues)-local:return False
+    identity=r.get('frozen_rule_identity') or {}
+    if not identity.get('live_definition_sha256') or identity['live_definition_sha256']!=s(proof.get('live_definition_sha256') or proof.get('frozen_definition_sha256')):return False
+    checked={}
+    for row in r.get('reference_row_checks',[]):
+        if not isinstance(row,list) or len(row)!=7:return False
+        y,g,side,line,outcome,kind,flags=row;k=(y,g);v=(side,line,outcome)
+        if k in checked or history.get(k)!=v:return False
+        checked[k]=v
+    return all(checked.get(k)==v for k,v in sample.items())
+
+
+def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipts,*,digest,library_digest,r9_prices=None,r23_scopes=None,r25_methods=None,r26f_bundle=None,r26f_defect_holds=None):
     """Publish actual reviewed proofs, never substitute reference records.
 
     Optional external reviewed bundle is explicitly pinned. Existing approved
@@ -10931,8 +10991,9 @@ def _v55_r7_compile_reviewed_proofs(proofs,histories,verified,gcs,bucket,receipt
         key='|'.join(o);p=candidate.get(key)
         if p is None and o[2]=='spreads':p=candidate.get('|'.join(o[:2]))
         if p is None:continue
-        if o not in verified:issues[key]=['R7_REFERENCE_INTEGRITY_NOT_VERIFIED'];continue
+        if not _v55_r26f_reviewed_grade_scope(o,h,p,verified,r26f_bundle):issues[key]=['R7_REFERENCE_INTEGRITY_NOT_VERIFIED'];continue
         sample,holds=_v55_r4_proof_validity(p,h,o[2],receipts)
+        if (r26f_defect_holds or {}).get(o):holds.add(r26f_defect_holds[o])
         if p.get('r25_oof_method_completed') is True and (not r25_methods or r25_methods.get(key)!=sha(p.get('historical_validation_audit'))):holds.add('R25_OOF_METHOD_NOT_RECOMPUTED_THIS_RUN')
         if (p.get('reference_repricing_audit') or {}).get('scope')=='R23_DIRECT_VERIFIED_EXACT_SIDE_LINE':
             if not r23_scopes or r23_scopes.get(key)!=sha(p):holds.add('R23_DIRECT_SCOPE_NOT_RECOMPUTED_THIS_RUN')
@@ -11411,7 +11472,26 @@ def _v55_r18_direct_reference_qualification(histories, verified, recovery, candi
             'production_certification_inferred':False,'research_only':True,'bet_authority':0}
 
 
-def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, quotes, results, miner_rules, *, at, truncated=False, recovered_links=None, r7_verified=None, r9_prices=None, observed_signals=()):
+def _v55_r26f_defect_hold(origin, miner_rules, recipe_audit=None):
+    """The confirmed streak defect is local to its consumers, never a global veto."""
+    fam,sid,m=origin
+    if fam=='SYSTEM_MINER':
+        r=(miner_rules or {}).get(sid) or {}
+        if r.get('market')==m and 'CFBD_CONFERENCE_STREAK_2PLUS' in r.get('atoms',[]):
+            return 'R26F_LEGACY_CONFERENCE_STREAK_RULE_REQUIRES_TARGETED_REVIEW'
+    if fam in ('CORE','STAT') and sid==('OOF_TOTAL_DIRECTION_V1' if m=='totals' else 'OOF_MARGIN_DIRECTION_V1'):
+        name=f'FULL_{fam}_{"total" if m=="totals" else "margin"}'
+        model=((recipe_audit or {}).get('models') or {}).get(name) or {}
+        if any('Conference_Game_Streak_Prior' in f for f in model.get('features',[])):
+            return 'R26F_LEGACY_CONFERENCE_STREAK_MODEL_REQUIRES_TARGETED_REVIEW'
+        if fam=='CORE' and not model.get('features'):
+            # Both existing OOF CORE recipes are known affected. Missing recipe
+            # metadata is not a reason to allow the frozen CORE release.
+            return 'R26F_CORE_RECIPE_SCOPE_NOT_VERIFIED'
+    return None
+
+
+def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, quotes, results, miner_rules, *, at, truncated=False, recovered_links=None, r7_verified=None, r9_prices=None, observed_signals=(), r26f_bundle=None, r26f_recipe_audit=None):
     """Build actual decision candidates directly from reviewed history and live
     signals. No prior ROI candidate or legacy ROI certificate is a prerequisite.
     Missing evidence generates an explicit candidate HOLD, not disappearance.
@@ -11463,8 +11543,10 @@ def _v55_r4_build_candidates(histories, proofs, receipts, signals, proposals, qu
         proof=proofs.get('|'.join(origin))
         if proof is None and origin[2]=='spreads':proof=proofs.get('|'.join(origin[:2]))
         subset,holds=_v55_r4_proof_validity(proof,history,origin[2],receipts)
-        if r7_verified is not None and origin not in r7_verified:
+        if r7_verified is not None and (origin not in r7_verified or proof is not None) and not _v55_r26f_reviewed_grade_scope(origin,history,proof,r7_verified,r26f_bundle):
             holds.add('R7_REFERENCE_INTEGRITY_NOT_VERIFIED')
+        defect_hold=_v55_r26f_defect_hold(origin,miner_rules,r26f_recipe_audit)
+        if defect_hold:holds.add(defect_hold)
         by_year,screen=_v55_r4_history_screen(history)
         # This is proof readiness, not a ML price-qualified probability.
         # Identity can be linked independently of approval. Do not pass this
@@ -11658,6 +11740,9 @@ _V55_R26B_PREVIOUS_RECOVERY_SHA='ede211851c14ab303436cd9b63df7ea992c06ab935b5065
 _V55_R26C_BASELINE_SHA='e4ded4f7e49d055c385b8c4820d00424df1f3ea47da2be8fc7e31e97731d1f21'
 _V55_R26D_BASELINE_SHA='a44188fb8eedf2017853a2cd4b9abb68998708dd4cb431bb47953a5cbc362429'
 _V55_R26E_BASELINE_SHA='e01f01e512d856eb2420c795e1c689d95a8304f60ea38c4b3b136e20ef5aa930'
+_V55_R26F_BASELINE_SHA='e0aeb473295d912716025ed2976c853d25fd0a0c1ff6a47840e33541e0681292'
+_V55_R26F_CORRECTED_PRIORS_SHA='218ade5a0c4e23db0f4c21007d761e1fc33ba4570337b37882ece3d50a411a68'
+_V55_R26F_ADVANCED_PINS={'2023': 'ba8fbf2ef752be26d8fa7b84b761f5b2f4499df4d4b41be98b5cb47421310881', '2025': 'd5881097d7e96ed0001395daa560051e0b02b14f0012573e1ec35cf31a9a6e0c'}
 
 
 def _v55_r26b_source_catalog(bucket, source_pins):
@@ -11681,6 +11766,12 @@ def _v55_r26b_source_catalog(bucket, source_pins):
     entries['r26c:historical_reference_research']={'uris':['gs://'+bucket+'/'+V55_R7_ROOT+'r26_historical_reference_recovery/'+sha+'.json.gz'],'sha256':sha,'kind':'PERSISTED_RESEARCH_ONLY','seasons':[2013,2025]}
     sha=_V55_R26E_BASELINE_SHA
     entries['r26d:historical_reference_research']={'uris':['gs://'+bucket+'/'+V55_R7_ROOT+'r26_historical_reference_recovery/'+sha+'.json.gz'],'sha256':sha,'kind':'PERSISTED_RESEARCH_ONLY','seasons':[2013,2025]}
+    sha=_V55_R26F_BASELINE_SHA
+    entries['r26e:historical_reference_research']={'uris':['gs://'+bucket+'/'+V55_R7_ROOT+'r26_historical_reference_recovery/'+sha+'.json.gz'],'sha256':sha,'kind':'PERSISTED_RESEARCH_ONLY','seasons':[2013,2025]}
+    sha=_V55_R26F_CORRECTED_PRIORS_SHA
+    entries['r26e:corrected_priors']={'uris':['gs://'+bucket+'/'+V55_R7_ROOT+'r26e_corrected_priors/'+sha+'.json.gz'],'sha256':sha,'kind':'CORRECTED_PRIORS_RESEARCH_ONLY','seasons':[2013,2025]}
+    for year,sha in sorted(_V55_R26F_ADVANCED_PINS.items()):
+        entries['cfbd:'+year+':/stats/game/advanced:excludeGarbageTime=true']={'uris':['gs://'+bucket+'/'+V55_R7_ROOT+'r26e_advanced_source/'+year+'/'+sha+'.json'],'sha256':sha,'kind':'CFBD_EXACT_REQUEST_RECOVERY','season':int(year),'endpoint':'/stats/game/advanced'}
     return {'schema':'NCAAF_V55_HISTORICAL_SOURCE_CATALOG_V1','entries':entries,'historical_scope':[2013,2025],
         'warehouse_sources':{
             'api_archive':{'table':'sharplogger.sharp_data.ncaaf_cfbd_api_archive','role':'ORIGINAL_CFBD_PAYLOADS','mutable':True},
@@ -11823,11 +11914,11 @@ def _v55_r26d_pointer_read(gcs,bucket,scope):
 def _v55_r26d_latest_research(gcs,bucket,scope,expected=None):
     if expected:return (*_v55_r26d_read_research_doc(gcs,bucket,scope,expected),'EXPLICIT_PIN')
     ptr,_=_v55_r26d_pointer_read(gcs,bucket,scope)
-    checksum=ptr['receipt']['sha256'] if ptr else _V55_R26E_BASELINE_SHA
+    checksum=ptr['receipt']['sha256'] if ptr else _V55_R26F_BASELINE_SHA
     d,receipt=_v55_r26d_read_research_doc(gcs,bucket,scope,checksum)
     if ptr and ptr['receipt']!=receipt: # compare exact uri and digest; alias diagnostics are not identity
         if any(ptr['receipt'].get(k)!=receipt.get(k) for k in ('uri','sha256')):raise ValueError('R26D_POINTER_RECEIPT_MISMATCH')
-    return d,receipt,'CURRENT_VALIDATED_POINTER' if ptr else 'PINNED_R26D_BASELINE'
+    return d,receipt,'CURRENT_VALIDATED_POINTER' if ptr else 'PINNED_R26E_BASELINE'
 
 
 def _v55_r26e_regression(old,new):
@@ -11875,9 +11966,9 @@ def _v55_r26d_publish_current(gcs,bucket,scope,receipt,*,started_at):
         old,_=_v55_r26d_read_research_doc(gcs,bucket,scope,ptr['receipt']['sha256'])
         if clock(ptr.get('started_at')) is None or clock(ptr['started_at'])>started_at:return {'status':'R26D_NEWER_RESEARCH_PRESERVED','receipt':ptr['receipt']}
         if ptr['receipt']['sha256']==receipt['sha256']:return {'status':'PASS_R26D_CURRENT_RESEARCH_ALREADY_REGISTERED','receipt':ptr['receipt']}
-    baseline=old if ptr else _v55_r26d_read_research_doc(gcs,bucket,scope,_V55_R26E_BASELINE_SHA)[0]
+    baseline=old if ptr else _v55_r26d_read_research_doc(gcs,bucket,scope,_V55_R26F_BASELINE_SHA)[0]
     regression=_v55_r26e_regression(baseline,doc)
-    if regression['issues']:return {'status':'HOLD_R26E_HISTORICAL_REGRESSION','regression':regression,'receipt_preserved':ptr['receipt'] if ptr else {'sha256':_V55_R26E_BASELINE_SHA},'bet_authority':0}
+    if regression['issues']:return {'status':'HOLD_R26E_HISTORICAL_REGRESSION','regression':regression,'receipt_preserved':ptr['receipt'] if ptr else {'sha256':_V55_R26F_BASELINE_SHA},'bet_authority':0}
     body={'schema':'R26D_CURRENT_VERIFIED_RESEARCH_V1','scope':scope,'receipt':{k:receipt[k] for k in ('uri','sha256')},'started_at':started_at.isoformat(),'research_only':True,'bet_authority':0}
     raw=json.dumps(body,sort_keys=True,separators=(',',':')).encode()
     blob=_v55_r26d_pointer_blob(gcs,bucket,scope)
@@ -12249,7 +12340,8 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             r23_direct=_v55_r23_direct_qualification(histories,r7_verified,r7_bundle,r7_audit.get('receipt'),recovery,recipe_audit,proofs,receipts,original_refs=r23_refs,original_audit=r23_source)
             r23_scopes={k:sha(proofs[k]) for k in r23_direct['direct_price_scopes_completed']}
             proofs,r7_review=_v55_r7_compile_reviewed_proofs(proofs,histories,r7_verified,gcs,bucket,receipts,
-                digest=digest,library_digest=current_digest,r9_prices=r9_prices,r23_scopes=r23_scopes,r25_methods=r25_methods)
+                digest=digest,library_digest=current_digest,r9_prices=r9_prices,r23_scopes=r23_scopes,r25_methods=r25_methods,r26f_bundle=r7_bundle,
+                r26f_defect_holds={o:_v55_r26f_defect_hold(o,{r['rule_id']:r for r in library},recipe_audit) for o in histories})
         # Reviewed exact-definition proofs can link any family, but only when the proof
         # has passed the existing source, sample, vintage and selection review checks.
         for link in recovery.get('records',[]):
@@ -12262,10 +12354,10 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
                     link.update(identity_status='REVIEWED_EXACT_HISTORICAL_LIVE_DEFINITION',expected_live_definition_sha256=d)
         recovery['identity_counts']=dict(Counter(r['identity_status'] for r in recovery['records']))
         r4_candidates,qualification=_v55_r4_build_candidates(histories,proofs,receipts,signals,proposals,verified_quotes,results,
-            {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals)
+            {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals,r26f_bundle=r7_bundle,r26f_recipe_audit=recipe_audit)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R26E_HISTORICAL_REGRESSION_AND_EXACT_CFBD_RECOVERY'
+        qualification['backend_revision']='R26F_SYSTEM_SPECIFIC_REVIEWED_QUALIFICATION'
         try:
             qualification['r26b_source_catalog']=_v55_r26b_catalog_receipt(gcs,bucket,_v55_r26b_source_catalog(bucket,doc.get('source_sha256') or {}),publish=True)
         except Exception as exc:
@@ -12289,6 +12381,8 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
         from ncaaf_v55_research import v55_r22_direct_history_checks
         qualification['r22_direct_history_checks']=v55_r22_direct_history_checks(histories,r7_verified or {},recovery['records'])
         qualification['r20_original_evidence_review']=r20_review
+        from ncaaf_v55_research import v55_r26f_system_feature_scope
+        qualification['r26f_system_specific_qualification']=v55_r26f_system_feature_scope(qualification,recipe_audit,library,r4_candidates)
         from ncaaf_v55_research import v55_verify_existing_qualification_methodology
         method_results=[]
         for o,h in sorted(histories.items()):
@@ -12714,7 +12808,14 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
                         'research_residual_cdf_probability':round(hybrid,6) if hybrid is not None else None,
                         'research_residual_cdf_ev_per_unit':round(hybrid*net-(1-hybrid),6) if hybrid is not None and net is not None else None,
                         'research_calibration_status':'OOF_RESIDUAL_DISTRIBUTION_SHADOW_NOT_ATS_CERTIFIED' if hybrid is not None else 'NO_RESIDUAL_CDF_ARTIFACT'}
-            if capture_model_origins and brain in ('CORE','STAT'):
+            streak_dependency=any('Conference_Game_Streak_Prior' in f for f in cols)
+            if streak_dependency:
+                per[brain]['r26f_feature_parity']='HOLD_LEGACY_STREAK_MODEL_REQUIRES_TARGETED_REPAIR'
+                per[brain]['r26f_live_streak_contract']=r.get('r26f_conference_streak_snapshot','UNVERIFIED')
+                model_family_audit[brain]['r26f_streak_dependent_shadow_scores']+=1
+            if capture_model_origins and brain in ('CORE','STAT') and streak_dependency:
+                holds['R26F_AFFECTED_MODEL_ORIGINAL_CAPTURE_WITHHELD']+=1
+            if capture_model_origins and brain in ('CORE','STAT') and not streak_dependency:
                 holds['R13_MODEL_CAPTURE_POINT_DIRECTION_EVALUATIONS']+=1
                 if estimated_ev is not None and estimated_ev>0:
                     holds['R5_MODEL_CAPTURE_POSITIVE_EV_PROPOSALS']+=1

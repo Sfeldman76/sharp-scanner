@@ -952,7 +952,17 @@ def add_conference_schedule_context(df: pd.DataFrame) -> pd.DataFrame:
             if completed.iloc[i]:
                 if same.iloc[i]: count+=1; st+=1
                 else: st=0
-    x["CFBD_Conference_Games_Prior"]=pri; x["CFBD_Conference_Game_Streak_Prior"]=st
+    # R26F: store the per-game prior streak, not the final scalar for the
+    # last team-season group (which leaked later schedule state to every row).
+    if not (np.isfinite(pri).all() and np.isfinite(streak).all() and
+            (streak >= 0).all() and (streak <= pri).all()):
+        raise RuntimeError("R26F_CONFERENCE_STREAK_INVARIANT_FAILED")
+    x["CFBD_Conference_Games_Prior"]=pri
+    x["CFBD_Conference_Game_Streak_Prior"]=streak
+    # A numeric, non-_Prior marker distinguishes the corrected forward feed
+    # from archived/frozen model inputs. It is NOT a model training feature.
+    x["CFBD_Conference_Streak_Recipe_V2"]=1.0
+    print(f"[CFBD-CONFERENCE-STREAK] status=PASS_R26F_CONFERENCE_STREAK_CALCULATED rows={len(x)} invalid=0")
     return x.sort_index()
 
 
@@ -2841,7 +2851,24 @@ def _cfbd_verify_current_season(client, project: str, dataset: str, table: str, 
     r=next(iter(client.query(sql,job_config=cfg).result()))
     if not r.games or r.n!=2*r.games or r.sides!=r.n:
         raise RuntimeError(f"CFBD_CURRENT_SEASON_TWO_SIDE_VERIFICATION_FAILED rows={r.n} games={r.games} sides={r.sides}")
-    return {'games':int(r.games),'team_rows':int(r.n)}
+    fields={f.name for f in client.get_table(_qualified(project,dataset,table)).schema}
+    needed={'CFBD_Conference_Streak_Recipe_V2','CFBD_Conference_Games_Prior',
+            'CFBD_Conference_Game_Streak_Prior','CFBD_Opp_Conference_Games_Prior',
+            'CFBD_Opp_Conference_Game_Streak_Prior'}
+    audit={'status':'HOLD_R26F_CORRECTED_STREAK_COLUMNS_NOT_PRESENT','verified_rows':0}
+    if needed <= fields:
+        sql=(f"SELECT COUNTIF(CFBD_Conference_Streak_Recipe_V2=1 "
+             "AND CFBD_Conference_Game_Streak_Prior>=0 "
+             "AND CFBD_Conference_Game_Streak_Prior<=CFBD_Conference_Games_Prior "
+             "AND CFBD_Conference_Game_Streak_Prior=TRUNC(CFBD_Conference_Game_Streak_Prior) "
+             "AND CFBD_Opp_Conference_Game_Streak_Prior>=0 "
+             "AND CFBD_Opp_Conference_Game_Streak_Prior<=CFBD_Opp_Conference_Games_Prior "
+             "AND CFBD_Opp_Conference_Game_Streak_Prior=TRUNC(CFBD_Opp_Conference_Game_Streak_Prior)) AS verified "
+             f"FROM `{project}.{dataset}.{table}` WHERE Season=@season")
+        n=int(next(iter(client.query(sql,job_config=cfg).result())).verified)
+        audit={'status':'PASS_R26F_CONFERENCE_STREAK_WAREHOUSE_READBACK' if n==int(r.n) else 'HOLD_R26F_STREAK_RECIPE_OR_VALUE_READBACK',
+               'verified_rows':n,'expected_rows':int(r.n)}
+    return {'games':int(r.games),'team_rows':int(r.n),'r26f_conference_streak':audit}
 
 
 # The API archive is immutable/content-addressed by endpoint, params and payload.
@@ -2913,9 +2940,10 @@ def ensure_current_season_refresh(*, season: int, project: str, dataset: str,
     age_hours=(now-latest).total_seconds()/3600 if latest is not None else None
     if not force and age_hours is not None and 0 <= age_hours <= max_age_hours:
         fixtures=_cfbd_verify_current_season(bq_client,project,dataset,table,season)
-        return {'status':'PASS_ALREADY_FRESH','season':int(season),
-                'latest_games_pull_utc':latest.isoformat(),'age_hours':round(age_hours,3),
-                'freshness_source':freshness_source,**fixtures,'api_calls':0}
+        if fixtures['r26f_conference_streak']['status']=='PASS_R26F_CONFERENCE_STREAK_WAREHOUSE_READBACK':
+            return {'status':'PASS_ALREADY_FRESH','season':int(season),
+                    'latest_games_pull_utc':latest.isoformat(),'age_hours':round(age_hours,3),
+                    'freshness_source':freshness_source,**fixtures,'api_calls':0}
     if not os.getenv('CFBD_API_KEY'):
         raise RuntimeError('CFBD_API_KEY_MISSING_FOR_REQUIRED_REFRESH')
     lease=storage_client.bucket(bucket).blob('research/ncaaf/v55/cfbd_refresh/active_lease.json')
@@ -2941,9 +2969,10 @@ def ensure_current_season_refresh(*, season: int, project: str, dataset: str,
         age=(datetime.now(timezone.utc)-latest).total_seconds()/3600 if latest is not None else None
         if not force and age is not None and 0 <= age <= max_age_hours:
             fixtures=_cfbd_verify_current_season(bq_client,project,dataset,table,season)
-            return {'status':'PASS_ALREADY_FRESH','season':int(season),
-                    'latest_games_pull_utc':latest.isoformat(),'age_hours':round(age,3),
-                    'freshness_source':freshness_source,**fixtures,'api_calls':0}
+            if fixtures['r26f_conference_streak']['status']=='PASS_R26F_CONFERENCE_STREAK_WAREHOUSE_READBACK':
+                return {'status':'PASS_ALREADY_FRESH','season':int(season),
+                        'latest_games_pull_utc':latest.isoformat(),'age_hours':round(age,3),
+                        'freshness_source':freshness_source,**fixtures,'api_calls':0}
         ck=warehouse_preflight(bq_client,project,dataset,table,
                                require_features=True,require_travel=True,
                                require_archive_clear=True)
@@ -2958,6 +2987,8 @@ def ensure_current_season_refresh(*, season: int, project: str, dataset: str,
         if archived is None:
             raise RuntimeError('CFBD_AUTO_REFRESH_GAMES_SOURCE_NOT_ARCHIVED')
         fixtures=_cfbd_verify_current_season(bq_client,project,dataset,table,season)
+        if fixtures['r26f_conference_streak']['status']!='PASS_R26F_CONFERENCE_STREAK_WAREHOUSE_READBACK':
+            raise RuntimeError('R26F_CORRECTED_CONFERENCE_STREAK_NOT_VERIFIED_IN_WAREHOUSE')
         season_rows=result.loc[pd.to_numeric(result['Season'],errors='coerce').eq(int(season))]
         expected_games=int(season_rows['Game_ID'].nunique())
         if (expected_games<1 or len(season_rows)!=fixtures['team_rows'] or
