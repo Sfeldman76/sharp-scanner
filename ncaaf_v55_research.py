@@ -5849,7 +5849,64 @@ def _v55_r26c_compare_advanced_versions(groups,games,raw,raw_metrics,target,requ
         'production_inputs_changed':False,'original_recipe_certified':False}
 
 
-def v55_r26_read_historical_sources(client, manifest, canonical, *, recovered_api_rows=()):
+def _v55_r26e_streak_defect(target,states,stage1_matches):
+    """Original archived loader assigns final scalar st rather than streak array.
+    Correct state is already calculated by R26D. Do not certify or replace frozen inputs.
+    """
+    count=Counter(); by_year=defaultdict(Counter)
+    for k,row in target.items():
+        if not row or k[:2] not in stage1_matches:continue
+        a=row.get('CFBD_Conference_Games_Prior'); b=row.get('CFBD_Conference_Game_Streak_Prior')
+        if a is None or b is None:continue
+        count['observed']+=1;by_year[str(k[0])]['observed']+=1
+        if b<0 or b>a or b!=int(b):count['impossible_stored_streak']+=1;by_year[str(k[0])]['impossible_stored_streak']+=1
+        state=states.get(k,{})
+        correct=state.get('CFBD_Conference_Game_Streak_Prior')
+        if state.get('CFBD_Games_Prior')!=row.get('CFBD_Games_Prior') or correct is None:continue
+        count['correct_formula_comparable']+=1
+        count['correct_formula_matches' if correct==b else 'legacy_scalar_mismatch']+=1
+    return {'status':'HOLD_LEGACY_CONFERENCE_STREAK_SCALAR_ASSIGNMENT','original_assignment':'x[CFBD_Conference_Game_Streak_Prior]=st (scalar), not streak (array)','observed_archived_loader_sha256':'dc6bc85e6b58d370df26fd31eb72ca6d36a9452e9a3df8b9181048b8bf3688b2',
+            'counts':dict(count),'by_season':{k:dict(v) for k,v in by_year.items()},'correct_formula':'consecutive completed same-conference games prior to kickoff; reset after nonconference game',
+            'frozen_training_values_preserved':True,'production_feature_parity_certified':False,'bet_authority':0}
+
+
+def _v55_r26e_cell_fingerprints(matched):
+    # Streaming digest by field/season, deterministic game/team traversal.
+    # Avoid duplicating millions of matched cells in another in-memory list.
+    groups={};counts=Counter()
+    for (y,g,t),row in sorted(matched.items()):
+        for field,value in sorted(row.items()):
+            key=str(y)+'|'+field
+            if key not in groups:groups[key]=hashlib.sha256()
+            groups[key].update(json.dumps([str(g),t,value],separators=(',',':'),allow_nan=False).encode()+b'\n');counts[key]+=1
+    return {k:{'count':counts[k],'sha256':h.hexdigest()} for k,h in sorted(groups.items())}
+
+
+def _v55_r26e_corrected_priors(games,raw,advanced_groups,states,target,stage1_matches,conflict_teams):
+    """Separate corrected research data; preserve pinned training values.
+    No outcome-based choice between garbage-time populations. Only exact true contract.
+    """
+    exact=[r for (_,contract),rows in advanced_groups.items() if contract=='true' for r in rows]
+    _,_,advanced,check=_v55_r26_api_game_records(exact)
+    years={int(r['Season']) for r in exact}
+    subset={k:v for k,v in games.items() if k[0] in years}
+    corrected,_=_v55_r26_reconstruct_prior_state(subset,raw,advanced,set(_V55_R26_ADVANCED),conflict_teams=conflict_teams)
+    streak='CFBD_Conference_Game_Streak_Prior';fields=sorted({f for row in corrected.values() for f in row if f.startswith(('CFBD_Season_','CFBD_Recent3_','CFBD_Recent5_'))})
+    columns=[streak,*fields];out=[];counts=Counter()
+    for k,row in sorted(target.items()):
+        if not row or k[:2] not in stage1_matches:continue
+        base=states.get(k,{});fixed=corrected.get(k,{})
+        if base.get('CFBD_Games_Prior') is None or base['CFBD_Games_Prior']!=row.get('CFBD_Games_Prior'):continue
+        values=[base.get(streak)]
+        values.extend(fixed.get(f) if fixed.get('CFBD_Games_Prior')==row['CFBD_Games_Prior'] else None for f in fields)
+        if all(v is None for v in values):continue
+        out.append([k[0],k[1],k[2],*values]);counts[str(k[0])]+=1
+    return {'schema':'R26E_CORRECTED_CFBD_PRIOR_RESEARCH_V1','identity_columns':['season','cfbd_game_id','team_key'],'feature_columns':columns,'rows':out,
+            'rows_by_season':dict(counts),'advanced_request_contract':{'seasonType':'both','excludeGarbageTime':'true'},'advanced_seasons':sorted(years),
+            'advanced_conflicting_keys':check['holds']['CONFLICTING_ADVANCED_KEYS'],'research_only':True,'original_vintage_certified':False,'production_inputs_modified':False,'uses_2026_outcomes':False,'bet_authority':0}
+
+
+def v55_r26_read_historical_sources(client, manifest, canonical, *, recovered_api_rows=(), recovered_advanced_rows=()):
     requested=sorted({c for n,m in (manifest.get('full_history_score_research') or {}).get('models',{}).items()
                       if n in ('FULL_CORE_margin','FULL_CORE_total','FULL_STAT_margin','FULL_STAT_total') for c in (m.get('recipe') or {}).get('features',[])})
     if not requested:raise ValueError('R26_NO_ORIGINAL_MODEL_RECIPE_FEATURES')
@@ -5864,6 +5921,11 @@ def v55_r26_read_historical_sources(client, manifest, canonical, *, recovered_ap
     api_audit['actual_source_tags']=dict(Counter(str(x.get('Source_Tag') or 'MISSING') for x in api))
     api_audit['retrieval_timestamp_is_not_original_market_observation']=True
     advanced_versions=_v55_r26c_advanced_source_versions(api)
+    # New retrievals are a separate evidence population; never contaminate baseline.
+    for row in recovered_advanced_rows:
+        if _v55_r26d_advanced_request(row)!='true':raise ValueError('R26E_WRONG_ADVANCED_REQUEST')
+    for key,rows in _v55_r26c_advanced_source_versions(recovered_advanced_rows).items():
+        advanced_versions[key].extend(rows)
     del api
     stage1_matches=_v55_r26_stage1_matches(games,canonical)
     raw_cols={f.name for f in client.get_table(_V55_R26_BUILD).schema}
@@ -5882,12 +5944,16 @@ def v55_r26_read_historical_sources(client, manifest, canonical, *, recovered_ap
     states,state_audit=_v55_r26_reconstruct_prior_state(games,raw,advanced,raw_metrics|set(_V55_R26_ADVANCED),conflict_teams=api_audit['conflicting_schedule_team_keys'])
     matched,chronology=_v55_r26_compare_priors(target,states,games,requested,stage1_matches)
     chronology['r26c_advanced_source_versions']=_v55_r26c_compare_advanced_versions(advanced_versions,games,raw,raw_metrics,target,requested,stage1_matches,api_audit['conflicting_schedule_team_keys'])
+    chronology['r26e_conference_streak_defect']=_v55_r26e_streak_defect(target,states,stage1_matches)
+    # Immutable per-cell content fingerprints for future exact regression checks.
+    chronology['r26e_matched_cell_fingerprints']=_v55_r26e_cell_fingerprints(matched)
+    corrected_priors=_v55_r26e_corrected_priors(games,raw,advanced_versions,states,target,stage1_matches,api_audit['conflicting_schedule_team_keys'])
     chronology.update(source=_V55_R26_TARGET,raw_game_metric_source=_V55_R26_BUILD,advanced_payload_source=_V55_R26_ARCHIVE,
                       raw_game_metric_columns=sorted(raw_metrics),raw_game_metric_finite_population_by_season=raw_population,raw_build_source_tags=raw_source_tags,raw_side_identity_holds=raw_audit,target_side_identity_holds=target_audit,state_holds=state_audit,
                       exact_stage1_games=len(stage1_matches),raw_side_rows=len(raw),advanced_side_rows=len(advanced))
     quotes=read(_V55_R26_QUOTES,{'season','game_id','home_team','away_team','provider','source_endpoint','spread_quoted','total_quoted','spread_open','total_open'},year='season')
     refs,ledger,market_audit=_v55_r26_market_reference_rows(quotes,games,api_lines,stage1_matches)
-    return {'games':games,'states':states,'matched_cells':matched,'stage1_matches':stage1_matches,'references':refs,'provider_ledger':ledger,
+    return {'games':games,'states':states,'matched_cells':matched,'stage1_matches':stage1_matches,'references':refs,'provider_ledger':ledger,'r26e_corrected_priors':corrected_priors,
             'audit':{'api':api_audit,'chronology':chronology,'market':market_audit}}
 
 # Explicitly reviewed atom input contracts from the frozen evaluator. Unknown
@@ -6067,7 +6133,49 @@ def v55_r26_original_selection_records(files,rules):
       'independent_selection_certified':False,'bet_authority':0}
 
 
-def v55_r26d_reconcile_original_decisions(files,rules,selection,source,canonical,replay):
+def v55_r26e_away_anchor_replay(source,rules,evaluate_atoms):
+    """Separate away-team perspective; never rewrite the current HOME contract."""
+    import pandas as pd
+    import numpy as np
+    games=source['games'];states=source['states'];cells=source['matched_cells'];refs=source['references']
+    keys=[];rows=[]
+    for k in sorted(source['stage1_matches']):
+        g=games[k];ref=refs.get(k,{})
+        if not ref:continue
+        ownkey=(*k,g['away']);oppkey=(*k,g['home']);own=cells.get(ownkey,{});opp=cells.get(oppkey,{})
+        line=ref.get('spread_open')
+        row={**own,'Week':g['week'],'Is_Home':0. if g['neutral'] is False else None,
+             'Opponent_Subdivision':str(g.get('home_class') or '').upper() if str(g.get('home_class') or '').upper() in ('FBS','FCS','II','III','II/III') else None,
+             'Opening_Spread':-line if line is not None else None,'Opening_Total':ref.get('total_open')}
+        if g['away_elo'] is not None and g['home_elo'] is not None:row['CFBD_Matchup_Elo_Adv']=g['away_elo']-g['home_elo']
+        if own.get('CFBD_Games_Prior',0)>0:
+            for col in ('Team_Game_Number_Prior','Prev_Points_For','Prev_Points_Against','Pregame_Prev_SU_Margin','Team_WinPct_Prior','Days_Since_Last_Game_System'):
+                v=states.get(ownkey,{}).get(col)
+                if v is not None:row[col]=v
+        if opp.get('CFBD_Games_Prior',0)>0:
+            row['Opp_WinPct_Prior']=states.get(oppkey,{}).get('Team_WinPct_Prior')
+            row['Opp_Days_Since_Last_Game_System']=states.get(oppkey,{}).get('Days_Since_Last_Game_System')
+        for dest,base in _V55_R26_MATCHUP.items():
+            mirror='CFBD_Opp_'+base[len('CFBD_'):]
+            if own.get(base) is not None and own.get(mirror) is not None and opp.get(base) is not None and math.isclose(own[mirror],opp[base],rel_tol=1e-8,abs_tol=1e-9):row[dest]=own[base]-opp[base]
+        keys.append(k);rows.append(row)
+    if not rows:return {},{'status':'HOLD_NO_AWAY_ANCHOR_ROWS','evaluated_rules':0,'bet_authority':0}
+    frame=pd.DataFrame(rows);fires={};ready_counts={}
+    for market in ('spreads','h2h'):
+        masks={x['name']:np.asarray(x['mask'],dtype=bool) for x in evaluate_atoms(frame,for_live=True,market=market,enforce_support_floor=False)}
+        for r in rules:
+            if r['market']!=market:continue
+            atoms=r['atoms'];o=('SYSTEM_MINER',r['rule_id'],market)
+            if not atoms or set(atoms)-_V55_R26_ATOM_FIELDS.keys() or set(atoms)-masks.keys():continue
+            fields=sorted({f for atom in atoms for f in _V55_R26_ATOM_FIELDS[atom]})
+            if not set(fields)<=set(frame.columns):continue
+            ready=frame[fields].notna().all(axis=1).to_numpy();mask=np.logical_and.reduce([masks[a] for a in atoms])
+            fires[o]={k for i,k in enumerate(keys) if ready[i] and mask[i]};ready_counts['|'.join(o)]=int(ready.sum())
+    return fires,{'status':'R26E_AWAY_ANCHOR_FIXED_PREDICATES_EVALUATED','evaluated_rules':len(fires),'candidate_games':len(keys),'ready_counts':ready_counts,'away_anchor_firings':sum(map(len,fires.values())),
+                  'historical_generator_attested':False,'current_home_contract_changed':False,'research_only':True,'bet_authority':0}
+
+
+def v55_r26d_reconcile_original_decisions(files,rules,selection,source,canonical,replay,*,away_fires=None):
     """Exact native-id / canonical score / archived reference reconciliation.
     Original ledger side is preserved. A historical team-perspective selection
     differing from the current HOME recipe cannot become a current-rule result.
@@ -6084,7 +6192,7 @@ def v55_r26d_reconcile_original_decisions(files,rules,selection,source,canonical
     for x in source['provider_ledger']:
         if x.get('stage1_identity_and_final_match') and x['field'] in ('spread_open','total_open'):
             ref[x['season'],x['game_id'],x['field']].update(v for _,v in x['provider_values'])
-    reports=defaultdict(Counter); verified=defaultdict(dict); conflicted=defaultdict(set)
+    reports=defaultdict(Counter); verified=defaultdict(dict); conflicted=defaultdict(set);away_verified=defaultdict(dict);away_conflicted=defaultdict(set)
     for x in _csv_bytes(files['retrospective_game_decision_ledger_v5.csv']):
         m,sid=x['market'],x['rule_id']; y=int(x['test_season']); o=('SYSTEM_MINER',sid,m); c=reports[o];c['original_rows']+=1
         archive_expected=('OVER' if x['direction']=='PLAY_ON' else 'UNDER') if m=='totals' else ('HOME' if x['direction']=='PLAY_ON' else 'AWAY')
@@ -6116,7 +6224,14 @@ def v55_r26d_reconcile_original_decisions(files,rules,selection,source,canonical
         if grade(m,side,line,g['home_score'],g['away_score'])!=outcome or outcome not in ('WIN','LOSS','PUSH'):
             c['ORIGINAL_GRADE_UNVERIFIED']+=1;continue
         c['original_grade_reconciled']+=1
-        if not same:c['RECONCILED_DIFFERENT_PERSPECTIVE_NOT_TRANSFERRED']+=1;continue
+        if not same:
+            c['RECONCILED_DIFFERENT_PERSPECTIVE_NOT_TRANSFERRED']+=1
+            if k in (away_fires or {}).get(o,set()) and m in ('spreads','h2h'):
+                v=(side,line,outcome)
+                if k in away_verified[o] or k in away_conflicted[o]:
+                    away_verified[o].pop(k,None);away_conflicted[o].add(k);c['AWAY_ANCHOR_DUPLICATE_OCCURRENCE']+=1
+                else:away_verified[o][k]=v;c['R26E_AWAY_ANCHOR_PREDICATE_AND_GRADE_MATCH']+=1
+            continue
         v=(side,line,outcome)
         if replay.get(o,{}).get(k)!=v:c['CURRENT_PREDICATE_OR_LINE_NOT_EXACT_REPLAY_MATCH']+=1;continue
         c['current_replay_exact_match']+=1
@@ -6127,7 +6242,7 @@ def v55_r26d_reconcile_original_decisions(files,rules,selection,source,canonical
     total=Counter()
     for c in reports.values():total.update(c)
     return dict(verified),{'status':'R26D_ORIGINAL_DIRECTION_AND_REFERENCE_RECONCILED','totals':dict(total),'systems':summary,
-        'historical_side_rewritten':False,'original_generator_recipe_verified':False,'selection_bias_certified':False,'bet_authority':0}
+        'historical_side_rewritten':False,'original_generator_recipe_verified':False,'selection_bias_certified':False,'r26e_away_anchor_verified_occurrences':{'|'.join(o):sorted([[y,g,*v] for (y,g),v in h.items()]) for o,h in away_verified.items() if h},'bet_authority':0}
 
 
 def _v55_r11_score_recipe(name, cols, target, estimator, min_train, min_test):

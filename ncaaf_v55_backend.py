@@ -3451,6 +3451,51 @@ def _v55_miner_prior_meetings(storage_client,bucket,teams):
     return meetings
 
 
+def _v55_r26e_expand_prior_meetings(bq,meetings,fixtures,at):
+    """Recover additional actual CFBD finals for current matchup pairs.
+    Raw CFBD game ids and final scores must agree with any canonical counterpart.
+    Never infer no prior meeting from an incomplete archive.
+    """
+    pairs={frozenset(_v55_board_fixture_identity(f)[1:3]) for f in fixtures.values()}
+    pairs={p for p in pairs if len(p)==2 and '' not in p}
+    if not pairs:return meetings,{'status':'NO_TARGET_PAIRS','added':0}
+    from google.cloud import bigquery
+    cfg=bigquery.QueryJobConfig(query_parameters=[bigquery.ScalarQueryParameter('at','TIMESTAMP',at)])
+    sql="""SELECT Season,Payload_JSON,Retrieved_At FROM `sharplogger.sharp_data.ncaaf_cfbd_api_archive`
+       WHERE Season BETWEEN 2013 AND 2026 AND Endpoint='/games' AND Retrieved_At<=@at"""
+    raw=defaultdict(set); identity_pairs=defaultdict(set); rejected=Counter()
+    for row in bq.query(sql,job_config=cfg).result():
+        try:
+            y=int(row['Season']);p=json.loads(row['Payload_JSON']);gid=_v55_live_id(p.get('id'));kick=clock(p.get('startDate'));observed=clock(row['Retrieved_At'])
+            h,a=(_v55_cfbd_school_key(p.get(k)) for k in ('homeTeam','awayTeam'));pair=frozenset((h,a))
+            if int(p['season'])!=y or not gid or not kick or not observed or not kick<observed<=at:continue
+            identity_pairs[y,gid].add(pair)
+            if pair not in pairs:continue
+            hp,ap=num(p.get('homePoints')),num(p.get('awayPoints'))
+            if p.get('completed') is not True or hp is None or ap is None or hp<0 or ap<0 or hp!=int(hp) or ap!=int(ap):continue
+            raw[y,gid].add((kick,h,a,hp,ap))
+        except (ValueError,TypeError,KeyError,OverflowError):rejected['INVALID_RAW_GAME']+=1
+    merged=defaultdict(dict,{k:dict(v) for k,v in meetings.items()});existing={k:(pair,v) for pair,values in meetings.items() for k,v in values.items()}
+    added=upgraded=0;conflicted=set()
+    for k,versions in raw.items():
+        if len(versions)!=1 or len(identity_pairs[k])!=1:
+            conflicted.update(identity_pairs[k]);rejected['CONFLICTING_RAW_FINAL']+=1;continue
+        kick,h,a,hp,ap=next(iter(versions));pair=frozenset((h,a));scores={h:hp,a:ap}
+        old=existing.get(k)
+        if old:
+            op,(date,exact,previous)=old
+            if op!=pair or previous!=scores or (date!=kick if exact else date.date()!=kick.date()):
+                conflicted.add(pair);conflicted.add(op);rejected['CANONICAL_RAW_FINAL_CONFLICT']+=1;continue
+            if not exact:merged[pair][k]=(kick,True,scores);upgraded+=1
+        else:
+            # Different native game ids on same date for same teams are ambiguous.
+            if any(d.date()==kick.date() for d,_,_ in merged[pair].values()):
+                conflicted.add(pair);rejected['SAME_PAIR_DATE_DIFFERENT_GAME_ID']+=1;continue
+            merged[pair][k]=(kick,True,scores);added+=1
+    for pair in conflicted:merged.pop(pair,None)
+    return merged,{'status':'R26E_CFBD_RAW_MEETING_RECOVERY','added':added,'exact_kickoff_upgrades':upgraded,'conflicted_target_pairs':len(conflicted & pairs),'holds':dict(rejected),'absence_certified':False}
+
+
 def _v55_miner_rivalry_fields(meetings,fixture,canonical_id,kickoff,at):
     _,home,away,_,_,_=_v55_board_fixture_identity(fixture)
     if not canonical_id or not home or not away:
@@ -3627,9 +3672,9 @@ def _v55_miner_travel_inputs(bq_client, fixtures, features, seasons, at, provide
                    **dict(counts)}
 
 
-def _v55_r10_travel_from_cfbd(fixtures, features, seasons, at, index):
+def _v55_r10_travel_from_cfbd(fixtures, features, seasons, at, index, *, raw_geography=None):
     """Verified CFBD geography fallback, not a school-stadium guess."""
-    venues=_v55_cfbd_full_rows(index,'/venues',{})
+    venues=raw_geography.get('venues',[]) if raw_geography is not None else _v55_cfbd_full_rows(index,'/venues',{})
     def coordinate(x):
         if not isinstance(x,dict):return None
         lat,lon=num(x.get('latitude')),num(x.get('longitude'))
@@ -3644,8 +3689,8 @@ def _v55_r10_travel_from_cfbd(fixtures, features, seasons, at, index):
     vmap=distinct(venues,lambda r:_v55_live_id(r.get('id')),coordinate)
     result={}; holds=Counter()
     for y in seasons:
-        games=_v55_cfbd_full_rows(index,'/games',{'year':y,'seasonType':'both','classification':'fbs'})
-        teams=_v55_cfbd_full_rows(index,'/teams/fbs',{'year':y})
+        games=raw_geography.get(('games',y),[]) if raw_geography is not None else _v55_cfbd_full_rows(index,'/games',{'year':y,'seasonType':'both','classification':'fbs'})
+        teams=raw_geography.get(('teams',y),[]) if raw_geography is not None else _v55_cfbd_full_rows(index,'/teams/fbs',{'year':y})
         campuses=distinct(teams,lambda r:_v55_cfbd_school_key(r.get('school') or r.get('team')),lambda r:coordinate(r.get('location')))
         gmap=distinct(games,lambda r:_v55_live_id(r.get('id')),lambda r:(
             _v55_cfbd_school_key(r.get('homeTeam')),_v55_cfbd_school_key(r.get('awayTeam')),clock(r.get('startDate')),
@@ -3676,6 +3721,42 @@ def _v55_r10_travel_from_cfbd(fixtures, features, seasons, at, index):
                 Neutral_Site=int(game[4]) if game[4] is not None else None)
             result[gid]={k:v for k,v in rec.items() if v is not None}
     return result,{'status':'READ' if result else 'HOLD_CFBD_GEOGRAPHY','games':len(result),'holds':dict(holds),'source':'VERIFIED_CFBD_GAMES_VENUES_FBS_CAMPUSES'}
+
+
+def _v55_r26e_raw_travel_geography(bq,fixtures,features,seasons,at):
+    from google.cloud import bigquery
+    cfg=bigquery.QueryJobConfig(query_parameters=[bigquery.ArrayQueryParameter('years','INT64',sorted(seasons)),bigquery.ScalarQueryParameter('at','TIMESTAMP',at)])
+    sql="""SELECT Season,Endpoint,Params_JSON,Payload_JSON,Retrieved_At FROM `sharplogger.sharp_data.ncaaf_cfbd_api_archive`
+       WHERE Retrieved_At<=@at AND ((Endpoint='/venues') OR (Season IN UNNEST(@years) AND Endpoint IN ('/games','/teams/fbs')))"""
+    latest={};conflict=set()
+    for row in bq.query(sql,job_config=cfg).result():
+        try:
+            ep=row['Endpoint'];p=json.loads(row['Payload_JSON']);q=json.loads(row['Params_JSON']);observed=clock(row['Retrieved_At'])
+            if not observed or observed>at or not isinstance(p,dict) or not isinstance(q,dict):continue
+            if ep=='/venues':
+                if q!={}:continue
+                group='venues';ident=_v55_live_id(p.get('id'))
+            else:
+                y=int(row['Season'])
+                if int(q.get('year',0))!=y or y not in seasons:continue
+                if ep=='/games':
+                    if int(p.get('season',0))!=y or q.get('seasonType')!='both' or q.get('classification') not in (None,'fbs') or set(q)-{'year','seasonType','classification'}:continue
+                    group=('games',y);ident=_v55_live_id(p.get('id'))
+                elif ep=='/teams/fbs':
+                    if set(q)!={'year'}:continue
+                    group=('teams',y);ident=_v55_cfbd_school_key(p.get('school') or p.get('team'))
+                else:continue
+            if not ident:continue
+            k=(group,ident);old=latest.get(k)
+            if old is None or observed>old[0]:latest[k]=(observed,p);conflict.discard(k)
+            elif observed==old[0] and p!=old[1]:conflict.add(k)
+        except (ValueError,TypeError,KeyError,OverflowError):continue
+    groups=defaultdict(list)
+    for (group,ident),(_,p) in latest.items():
+        if (group,ident) not in conflict:groups[group].append(p)
+    result,audit=_v55_r10_travel_from_cfbd(fixtures,features,seasons,at,{},raw_geography=groups)
+    audit.update(source='LATEST_EXACT_CFBD_ARCHIVE_GEOGRAPHY',conflicting_identity_rows=len(conflict),batch_completeness_certified=False)
+    return result,audit
 
 
 def _v55_miner_returning_inputs(bq_client,seasons,at):
@@ -5855,6 +5936,12 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                 if travel_fields.get(gid,{}).get('Travel_Destination_Resolved')!=1:
                     travel_fields[gid]=values
             audit['r10_cfbd_travel_fallback']=geo_audit
+            unresolved={gid:f for gid,f in relevant.items() if travel_fields.get(gid,{}).get('Travel_Destination_Resolved')!=1}
+            if unresolved:
+                try:
+                    raw_geo,audit['r26e_raw_travel_geography']=_v55_r26e_raw_travel_geography(bq_client,unresolved,features,seasons,at)
+                    for gid,values in raw_geo.items():travel_fields[gid]=values
+                except Exception as exc:audit['r26e_raw_travel_geography']={'status':'HOLD_CFBD_ARCHIVE_GEOGRAPHY','error':type(exc).__name__+':'+str(exc)[:180]}
             try:
                 static_prior_fields,audit['static_prior_recovery']=_v55_miner_static_prior_inputs(bq_client,relevant,seasons,at)
                 try:
@@ -5950,6 +6037,10 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
         try:
             prior_meetings=_v55_miner_prior_meetings(storage_client,bucket,teams)
             audit['rivalry_history']={'status':'READ','pairs_in_source':len(prior_meetings)}
+            if bq_client is not None:
+                try:
+                    prior_meetings,audit['r26e_raw_meeting_recovery']=_v55_r26e_expand_prior_meetings(bq_client,prior_meetings,{gid:fixtures[gid] for gid,_ in pairs},at)
+                except Exception as exc:audit['r26e_raw_meeting_recovery']={'status':'HOLD_CFBD_RAW_MEETINGS','error':type(exc).__name__+':'+str(exc)[:180]}
         except Exception as exc:
             audit['rivalry_history']={'status':'HOLD_CFBD_MEETING_HISTORY',
                                       'error':type(exc).__name__+':'+str(exc)[:240]}
@@ -11566,6 +11657,7 @@ _V55_R26B_PREVIOUS_RECOVERY_SHA='ede211851c14ab303436cd9b63df7ea992c06ab935b5065
 
 _V55_R26C_BASELINE_SHA='e4ded4f7e49d055c385b8c4820d00424df1f3ea47da2be8fc7e31e97731d1f21'
 _V55_R26D_BASELINE_SHA='a44188fb8eedf2017853a2cd4b9abb68998708dd4cb431bb47953a5cbc362429'
+_V55_R26E_BASELINE_SHA='e01f01e512d856eb2420c795e1c689d95a8304f60ea38c4b3b136e20ef5aa930'
 
 
 def _v55_r26b_source_catalog(bucket, source_pins):
@@ -11587,6 +11679,8 @@ def _v55_r26b_source_catalog(bucket, source_pins):
     entries['r26b:historical_reference_research']={'uris':['gs://'+bucket+'/'+V55_R7_ROOT+'r26_historical_reference_recovery/'+sha+'.json.gz'],'sha256':sha,'kind':'PERSISTED_RESEARCH_ONLY','seasons':[2013,2025]}
     sha=_V55_R26D_BASELINE_SHA
     entries['r26c:historical_reference_research']={'uris':['gs://'+bucket+'/'+V55_R7_ROOT+'r26_historical_reference_recovery/'+sha+'.json.gz'],'sha256':sha,'kind':'PERSISTED_RESEARCH_ONLY','seasons':[2013,2025]}
+    sha=_V55_R26E_BASELINE_SHA
+    entries['r26d:historical_reference_research']={'uris':['gs://'+bucket+'/'+V55_R7_ROOT+'r26_historical_reference_recovery/'+sha+'.json.gz'],'sha256':sha,'kind':'PERSISTED_RESEARCH_ONLY','seasons':[2013,2025]}
     return {'schema':'NCAAF_V55_HISTORICAL_SOURCE_CATALOG_V1','entries':entries,'historical_scope':[2013,2025],
         'warehouse_sources':{
             'api_archive':{'table':'sharplogger.sharp_data.ncaaf_cfbd_api_archive','role':'ORIGINAL_CFBD_PAYLOADS','mutable':True},
@@ -11729,11 +11823,43 @@ def _v55_r26d_pointer_read(gcs,bucket,scope):
 def _v55_r26d_latest_research(gcs,bucket,scope,expected=None):
     if expected:return (*_v55_r26d_read_research_doc(gcs,bucket,scope,expected),'EXPLICIT_PIN')
     ptr,_=_v55_r26d_pointer_read(gcs,bucket,scope)
-    checksum=ptr['receipt']['sha256'] if ptr else _V55_R26D_BASELINE_SHA
+    checksum=ptr['receipt']['sha256'] if ptr else _V55_R26E_BASELINE_SHA
     d,receipt=_v55_r26d_read_research_doc(gcs,bucket,scope,checksum)
     if ptr and ptr['receipt']!=receipt: # compare exact uri and digest; alias diagnostics are not identity
         if any(ptr['receipt'].get(k)!=receipt.get(k) for k in ('uri','sha256')):raise ValueError('R26D_POINTER_RECEIPT_MISMATCH')
-    return d,receipt,'CURRENT_VALIDATED_POINTER' if ptr else 'PINNED_R26C_BASELINE'
+    return d,receipt,'CURRENT_VALIDATED_POINTER' if ptr else 'PINNED_R26D_BASELINE'
+
+
+def _v55_r26e_regression(old,new):
+    """Exact preserved occurrence checks and baseline feature counts. No silent promotion."""
+    issues=[]; differences={}; oldc=old['audit']['chronology'];newc=new['audit']['chronology']
+    for key in ('target_side_count','raw_side_rows','exact_stage1_games','requested_features'):
+        if newc.get(key,0)<oldc.get(key,0):issues.append('COVERAGE_REGRESSION:'+key)
+    for field,entry in oldc.get('fields',{}).items():
+        a=entry['counts'];b=newc.get('fields',{}).get(field,{}).get('counts',{})
+        delta={k:b.get(k,0)-a.get(k,0) for k in set(a)|set(b)}
+        if any(delta.values()):differences[field]=delta
+        if delta.get('matched_finite',0)<0:issues.append('MATCHED_CELL_COUNT_REGRESSION:'+field)
+    for k,v in oldc.get('r26e_matched_cell_fingerprints',{}).items():
+        nv=newc.get('r26e_matched_cell_fingerprints',{}).get(k)
+        if not nv or nv!=v:issues.append('CELL_FINGERPRINT_CHANGED_REVIEW_REQUIRED:'+k)
+    occurrence={}
+    for lane in ('replay_records','saved_exact_reference_matches','r26d_original_replay_exact_matches','r26e_original_away_anchor_matches'):
+        a=_v55_r26d_decode_occurrences(old.get(lane,{}));b=_v55_r26d_decode_occurrences(new.get(lane,{}));removed=changed=added=0
+        for o,h in a.items():
+            nh=b.get(o,{})
+            removed+=sum(k not in nh for k in h);changed+=sum(k in nh and nh[k]!=v for k,v in h.items())
+        for o,h in b.items():added+=sum(k not in a.get(o,{}) for k in h)
+        occurrence[lane]={'removed':removed,'changed':changed,'added':added}
+        if removed or changed:issues.append('OCCURRENCE_REGRESSION:'+lane)
+    # provider ledger exact key/value identities; additions allowed, replacement requires review.
+    def refs(d):return {(r['season'],r['game_id'],r['field']):sha(r) for r in d.get('reference_rows',[])}
+    a,b=refs(old),refs(new);ref_missing=sum(k not in b for k in a);ref_changed=sum(k in b and b[k]!=v for k,v in a.items())
+    if ref_missing or ref_changed:issues.append('REFERENCE_LEDGER_REGRESSION')
+    if any(new.get('original_research_receipts',{}).get(k)!=v for k,v in old.get('original_research_receipts',{}).items()):issues.append('ORIGINAL_RECEIPT_CHANGE')
+    return {'status':'PASS_R26E_NO_HISTORICAL_REGRESSION' if not issues else 'HOLD_R26E_HISTORICAL_REGRESSION',
+            'issues':issues,'feature_count_changes':differences,'occurrences':occurrence,'reference_removed':ref_missing,'reference_changed':ref_changed,
+            'exact_cell_comparison_available':bool(oldc.get('r26e_matched_cell_fingerprints')),'research_only':True,'bet_authority':0}
 
 
 def _v55_r26d_publish_current(gcs,bucket,scope,receipt,*,started_at):
@@ -11749,12 +11875,15 @@ def _v55_r26d_publish_current(gcs,bucket,scope,receipt,*,started_at):
         old,_=_v55_r26d_read_research_doc(gcs,bucket,scope,ptr['receipt']['sha256'])
         if clock(ptr.get('started_at')) is None or clock(ptr['started_at'])>started_at:return {'status':'R26D_NEWER_RESEARCH_PRESERVED','receipt':ptr['receipt']}
         if ptr['receipt']['sha256']==receipt['sha256']:return {'status':'PASS_R26D_CURRENT_RESEARCH_ALREADY_REGISTERED','receipt':ptr['receipt']}
+    baseline=old if ptr else _v55_r26d_read_research_doc(gcs,bucket,scope,_V55_R26E_BASELINE_SHA)[0]
+    regression=_v55_r26e_regression(baseline,doc)
+    if regression['issues']:return {'status':'HOLD_R26E_HISTORICAL_REGRESSION','regression':regression,'receipt_preserved':ptr['receipt'] if ptr else {'sha256':_V55_R26E_BASELINE_SHA},'bet_authority':0}
     body={'schema':'R26D_CURRENT_VERIFIED_RESEARCH_V1','scope':scope,'receipt':{k:receipt[k] for k in ('uri','sha256')},'started_at':started_at.isoformat(),'research_only':True,'bet_authority':0}
     raw=json.dumps(body,sort_keys=True,separators=(',',':')).encode()
     blob=_v55_r26d_pointer_blob(gcs,bucket,scope)
     blob.upload_from_string(raw,content_type='application/json',if_generation_match=generation)
     if blob.download_as_bytes()!=raw:raise ValueError('R26D_CURRENT_POINTER_READBACK_MISMATCH')
-    return {'status':'PASS_R26D_CURRENT_RESEARCH_REGISTERED','receipt':body['receipt'],'prior_pointer_generation':generation,'research_only':True,'bet_authority':0}
+    return {'status':'PASS_R26D_CURRENT_RESEARCH_REGISTERED','receipt':body['receipt'],'prior_pointer_generation':generation,'regression':regression,'research_only':True,'bet_authority':0}
 
 
 def _v55_r26d_decode_occurrences(records):
@@ -11809,12 +11938,86 @@ def _v55_r26d_reference_union(histories,verified,recovered,bundle,original_refs,
 def _v55_r26d_attach_candidate_evidence(candidates,research):
     def key(r):return (s(r.get('game_id')),r.get('market'),r.get('side'),r.get('line'),r.get('odds'),s(r.get('book')),s(r.get('quote_observed_at_utc')),tuple(tuple(o) for o in r.get('components',[])))
     index=defaultdict(list)
-    for r in research.get('candidate_reference_research',[]):index[key(r)].append({k:r.get(k) for k in ('mode','status','sample_sha256','sample_games','screen','hypothetical_current_price_return','hold_reason')})
+    for r in research.get('candidate_reference_research',[]):index[key(r)].append({k:r.get(k) for k in ('mode','status','sample_sha256','sample_games','screen','hypothetical_current_price_return','hold_reason','r26e_sample_dependency')})
     n=0
     for c in candidates:
         if key(c) in index:
             c['r26d_reference_evidence']={'evaluations':index[key(c)],'research_receipt':research.get('receipt'),'authority_unchanged':True,'research_only':True};n+=1
     return {'status':'R26D_RECOVERED_EVIDENCE_ATTACHED_TO_QUALIFICATION_CANDIDATES','linked_candidates':n,'production_proofs_created':0,'bet_authority':0}
+
+
+def _v55_r26e_recover_advanced(gcs,bucket,bq,*,reader=None):
+    """Resolve exact 2023/25 request populations; explicit API opt-in, immutable cache.
+    Newly retrieved historical values are not original-vintage evidence.
+    """
+    import ncaaf_v55_research as research
+    endpoint='/stats/game/advanced'; rows=[]; report={}
+    for year in (2023,2025):
+        calls=0
+        params={'year':year,'seasonType':'both','excludeGarbageTime':'true'}
+        try:
+            sql=("SELECT Season, Endpoint, Params_JSON, Payload_JSON, Source_Tag, Retrieved_At FROM `sharplogger.sharp_data.ncaaf_cfbd_api_archive` "
+                 f"WHERE Season={year} AND Endpoint='/stats/game/advanced'")
+            existing=[dict(r.items()) for r in bq.query(sql).result()]
+            exact=[r for r in existing if research._v55_r26d_advanced_request(r)=='true']
+            if exact:
+                _,_,keys,check=research._v55_r26_api_game_records(exact)
+                if keys and not check['holds']['CONFLICTING_ADVANCED_KEYS']:
+                    report[str(year)]={'status':'EXACT_REQUEST_IN_WAREHOUSE','records':len(exact),'api_calls':0};continue
+            prefix=V55_R7_ROOT+'r26e_advanced_source/'+str(year)+'/'
+            candidates=sorted(b.name for b in gcs.list_blobs(bucket,prefix=prefix) if b.name.endswith('.json'))
+            cached=None
+            for name in candidates:
+                raw=gcs.bucket(bucket).blob(name).download_as_bytes();checksum=name.rsplit('/',1)[-1][:-5]
+                if hashlib.sha256(raw).hexdigest()!=checksum:continue
+                doc=json.loads(raw)
+                if doc.get('endpoint')==endpoint and doc.get('params')==params and doc.get('schema')=='R26E_CFBD_ADVANCED_RESPONSE_V1':cached=(doc,{'uri':'gs://'+bucket+'/'+name,'sha256':checksum});break
+            # Also inspect existing complete-response bundles for the exact request before API use.
+            if not cached:
+                for blob in gcs.list_blobs(bucket,prefix=V55_CFBD_FULL_SOURCE_PREFIX+str(year)+'/'):
+                    if not blob.name.endswith('.json'):continue
+                    raw=blob.download_as_bytes();check=blob.name.rsplit('_',1)[-1][:-5]
+                    if hashlib.sha256(raw).hexdigest()!=check:continue
+                    bundle=json.loads(raw)
+                    for item in bundle.get('responses',[]):
+                        if item.get('endpoint')==endpoint and item.get('params')==params and item.get('status')=='SUCCESS' and sha(item.get('rows'))==item.get('payload_sha256'):
+                            cached=({'schema':'R26E_CFBD_ADVANCED_RESPONSE_V1','endpoint':endpoint,'params':params,'retrieved_at':item['retrieved_at'],'rows':item['rows']},{'uri':'gs://'+bucket+'/'+blob.name,'sha256':check});break
+                    if cached:break
+            calls=0
+            if not cached:
+                token=os.getenv('CFBD_API_KEY','')
+                if os.getenv('NCAAF_V55_R26E_FETCH_ADVANCED','0')!='1' or not token:
+                    report[str(year)]={'status':'HOLD_EXACT_REQUEST_NOT_LOCATED_API_NOT_ENABLED','api_calls':0};continue
+                calls=1;payload=(reader or _v55_qb_cfbd_read)(endpoint,params,token)
+                doc={'schema':'R26E_CFBD_ADVANCED_RESPONSE_V1','endpoint':endpoint,'params':params,'retrieved_at':datetime.now(timezone.utc).isoformat(),'rows':payload}
+                receipt=None
+            else:doc,receipt=cached
+            payload=doc.get('rows');retrieved=clock(doc.get('retrieved_at'))
+            if not retrieved or not isinstance(payload,list) or not payload or not all(isinstance(r,dict) and r.get('season')==year and r.get('gameId') is not None and r.get('team') and r.get('opponent') for r in payload):raise ValueError('INVALID_ADVANCED_RESPONSE')
+            batch=[{'Season':year,'Endpoint':endpoint,'Params_JSON':json.dumps(params,sort_keys=True),'Payload_JSON':json.dumps(r,sort_keys=True,allow_nan=False),'Source_Tag':'CFBD_R26E_EXACT_REQUEST_RECOVERY','Retrieved_At':retrieved.isoformat()} for r in payload]
+            _,_,keys,check=research._v55_r26_api_game_records(batch)
+            if len(keys)!=len(payload) or check['holds']['CONFLICTING_ADVANCED_KEYS']:raise ValueError('ADVANCED_RESPONSE_DUPLICATE_OR_INVALID_KEYS')
+            if receipt is None:
+                raw=json.dumps(doc,sort_keys=True,separators=(',',':'),allow_nan=False).encode();checksum=hashlib.sha256(raw).hexdigest()
+                receipt=_v55_r7_write_immutable(gcs,bucket,prefix+checksum+'.json',raw,'application/json')
+            rows.extend(batch);report[str(year)]={'status':'PASS_R26E_EXACT_ADVANCED_RESPONSE','records':len(batch),'receipt':receipt,'api_calls':calls,'retrieved_at':retrieved.isoformat(),'original_vintage_certified':False}
+        except Exception as exc:report[str(year)]={'status':'HOLD_R26E_ADVANCED_SOURCE','error_type':type(exc).__name__,'error':str(exc)[:180],'api_calls':calls}
+    return rows,report
+
+
+def _v55_r26e_deduplicate_research(reports):
+    # Exact sample identity is a dependency, not an additional independent vote.
+    groups=defaultdict(list)
+    for i,r in enumerate(reports):
+        if r.get('sample_sha256'):
+            key=(str(r.get('game_id')),r.get('market'),r.get('side'),r.get('line'),r['sample_sha256'])
+            groups[key].append(i)
+    for key,indices in groups.items():
+        component_sets={tuple(sorted(tuple(o) for o in reports[i].get('components',[]))) for i in indices}
+        for i in indices:
+            reports[i]['r26e_sample_dependency']={'group_sha256':sha(key),'distinct_component_sets':len(component_sets),'same_sample_not_independent':len(component_sets)>1}
+    passing=[r for r in reports if r.get('status')=='PASS_R26_NUMERICAL_REFERENCE_RESEARCH']
+    return {'passing_evaluations':len(passing),'distinct_passing_samples':len({r['sample_sha256'] for r in passing if r.get('sample_sha256')}),'shared_sample_groups':sum(len({tuple(sorted(tuple(o) for o in reports[i].get('components',[]))) for i in v})>1 for v in groups.values()),'bet_authority':0}
 
 
 def _v55_r26_historical_recovery(gcs,bucket,receipts,recipe_audit,library,evaluator,library_digest,history_digest,histories,verified,candidates,*,bq_client=None,r7_bundle=None,original_refs=None):
@@ -11839,7 +12042,21 @@ def _v55_r26_historical_recovery(gcs,bucket,receipts,recipe_audit,library,evalua
         recovery_audit={'status':'PASS_R26B_ORIGINAL_2022_LINES','receipt':original_receipt,'payload_rows':len(recovery_rows)}
     except Exception as exc:
         recovery_audit={'status':'HOLD_R26B_ORIGINAL_2022_LINES','error':type(exc).__name__+':'+str(exc)[:1000]}
-    source=research.v55_r26_read_historical_sources(bq_client,manifest,canonical,recovered_api_rows=recovery_rows)
+    advanced_rows,advanced_audit=_v55_r26e_recover_advanced(gcs,bucket,bq_client)
+    source=research.v55_r26_read_historical_sources(bq_client,manifest,canonical,recovered_api_rows=recovery_rows,recovered_advanced_rows=advanced_rows)
+    source['audit']['r26e_advanced_recovery']=advanced_audit
+    # Store corrected derived data separately, never overwrite frozen matrices.
+    corrected=source.pop('r26e_corrected_priors')
+    corrected_raw=gzip.compress(json.dumps(corrected,sort_keys=True,separators=(',',':'),allow_nan=False).encode(),mtime=0)
+    corrected_sha=hashlib.sha256(corrected_raw).hexdigest()
+    corrected_receipt=_v55_r7_write_immutable(gcs,bucket,V55_R7_ROOT+'r26e_corrected_priors/'+corrected_sha+'.json.gz',corrected_raw,'application/gzip')
+    source['audit']['r26e_corrected_prior_receipt']={'receipt':corrected_receipt,'rows':len(corrected['rows']),'rows_by_season':corrected['rows_by_season'],'feature_columns':corrected['feature_columns'],'advanced_seasons':corrected['advanced_seasons'],'production_inputs_modified':False,'research_only':True}
+    catalog['entries']['r26e:corrected_priors']={'uris':[corrected_receipt['uri']],'sha256':corrected_receipt['sha256'],'kind':'CORRECTED_PRIORS_RESEARCH_ONLY','seasons':[2013,2025]}
+    for year,entry in advanced_audit.items():
+        pin=entry.get('receipt')
+        if pin:catalog['entries']['cfbd:'+year+':/stats/game/advanced:excludeGarbageTime=true']={'uris':[pin['uri']],'sha256':pin['sha256'],'kind':'CFBD_EXACT_REQUEST_RECOVERY','season':int(year),'endpoint':'/stats/game/advanced'}
+    catalog_audit=_v55_r26b_catalog_receipt(gcs,bucket,catalog,publish=True)
+    del corrected,corrected_raw
     source['audit']['source_catalog']=catalog_audit
     source['audit']['recovered_2022_lines']=recovery_audit
     # The user's uploaded original research supplies content pins. Read back
@@ -11860,9 +12077,17 @@ def _v55_r26_historical_recovery(gcs,bucket,receipts,recipe_audit,library,evalua
         if name in files:
             rows=research._csv_bytes(files[name]);selection.setdefault('additional_records',{})[name]={'rows':len(rows),'columns':sorted(rows[0]) if rows else []}
     replay,replay_audit=research.v55_r26_replay_frozen_rules(source,library,evaluator)
+    away_rows={}
     try:
-        original_rows,direction_audit=research.v55_r26d_reconcile_original_decisions(files,library,selection,source,canonical,replay)
+        away_fires,away_audit=research.v55_r26e_away_anchor_replay(source,library,evaluator)
+        selection['r26e_away_anchor_replay']=away_audit
+    except Exception as exc:
+        away_fires={};selection['r26e_away_anchor_replay']={'status':'HOLD_R26E_AWAY_ANCHOR_REPLAY','error':type(exc).__name__+':'+str(exc)[:200]}
+    try:
+        original_rows,direction_audit=research.v55_r26d_reconcile_original_decisions(files,library,selection,source,canonical,replay,away_fires=away_fires)
+        away_rows=direction_audit.pop('r26e_away_anchor_verified_occurrences',{})
         selection['r26d_original_direction_reconciliation']=direction_audit
+        selection['r26e_away_anchor_reconciled_games']=sum(map(len,away_rows.values()))
     except Exception as exc:
         original_rows={};selection['r26d_original_direction_reconciliation']={'status':'HOLD_R26D_ORIGINAL_DIRECTION_RECONCILIATION','error':type(exc).__name__+':'+str(exc)[:300]}
     del files
@@ -11878,6 +12103,7 @@ def _v55_r26_historical_recovery(gcs,bucket,receipts,recipe_audit,library,evalua
         r['same_game_original_exact_grade_matches']=sum(old.get(k)==v for k,v in h.items())
         r['same_game_original_different_line_or_direction']=sum(k in old and old[k]!=v for k,v in h.items())
     candidate_research=_v55_r26_research_candidate_samples(histories,verified,replay,union,candidates)
+    dedup=_v55_r26e_deduplicate_research(candidate_research)
     # Persist the actual reconstructed rows (not only aggregate diagnostics) in
     # a content-addressed GCS object. Do not change the pinned R2/R7 release.
     envelope={'schema':'NCAAF_V55_R26_HISTORICAL_REFERENCE_RESEARCH_V1','historical_scope':[2013,2025],
@@ -11886,6 +12112,7 @@ def _v55_r26_historical_recovery(gcs,bucket,receipts,recipe_audit,library,evalua
         'replay_records':{'|'.join(o):_v55_r4_occurrence_rows(h) for o,h in sorted(replay.items()) if h},
         'saved_exact_reference_matches':{'|'.join(o):_v55_r4_occurrence_rows(h) for o,h in sorted(recovered.items()) if h},
         'r26d_original_replay_exact_matches':{'|'.join(o):_v55_r4_occurrence_rows(h) for o,h in sorted(original_rows.items()) if h},
+        'r26e_original_away_anchor_matches':away_rows,
         'r26d_reference_union_audit':union_audit,
         'audit':source['audit'],'selection':selection,'replay_audit':replay_audit,
         'research_only':True,'original_quote_timestamp_verified':False,'production_proofs_created':0,'uses_2026_outcomes':False,'bet_authority':0}
@@ -11894,7 +12121,7 @@ def _v55_r26_historical_recovery(gcs,bucket,receipts,recipe_audit,library,evalua
     try:registered=_v55_r26d_publish_current(gcs,bucket,_v55_r26d_research_scope(recipe_audit,library_digest,history_digest),receipt,started_at=started_at)
     except Exception as exc:registered={'status':'HOLD_R26D_CURRENT_RESEARCH_REGISTRATION','error':type(exc).__name__+':'+str(exc)[:300],'bet_authority':0}
     return {'status':'R26_RESEARCH_EVIDENCE_PERSISTED','receipt':receipt,'source':source['audit'],'selection':selection,'replay':replay_audit,
-        'r26d_current_registry':registered,'r26d_reference_union':union_audit,
+        'r26d_current_registry':registered,'r26d_reference_union':union_audit,'r26e_sample_dependencies':dedup,
         'saved_exact_reference_matches':existing,'candidate_reference_research':candidate_research,
         'candidate_numerical_passes':sum(r['status']=='PASS_R26_NUMERICAL_REFERENCE_RESEARCH' for r in candidate_research),
         'pinned_history_modified':False,'production_proofs_created':0,'research_only':True,'bet_authority':0}
@@ -11907,7 +12134,8 @@ def _v55_r26c_read_persisted_research(gcs,bucket,source_pins,recipe_audit,librar
     recovered={o:{k:v for k,v in h.items() if histories.get(o,{}).get(k)==v} for o,h in recovered.items()}
     union,_,_,union_audit=_v55_r26d_reference_union(histories,verified,recovered,r7_bundle,original_refs,library)
     reports=_v55_r26_research_candidate_samples(histories,verified,replay,union,candidates)
-    return {'status':'R26C_PERSISTED_RESEARCH_REUSED','receipt':receipt,'receipt_resolution':mode,'source':doc['audit'],'selection':doc['selection'],'replay':doc['replay_audit'],'r26d_reference_union':union_audit,'candidate_reference_research':reports,'candidate_numerical_passes':sum(r['status']=='PASS_R26_NUMERICAL_REFERENCE_RESEARCH' for r in reports),'research_only':True,'production_proofs_created':0,'bet_authority':0}
+    dedup=_v55_r26e_deduplicate_research(reports)
+    return {'status':'R26C_PERSISTED_RESEARCH_REUSED','receipt':receipt,'receipt_resolution':mode,'source':doc['audit'],'selection':doc['selection'],'replay':doc['replay_audit'],'r26d_reference_union':union_audit,'candidate_reference_research':reports,'r26e_sample_dependencies':dedup,'candidate_numerical_passes':sum(r['status']=='PASS_R26_NUMERICAL_REFERENCE_RESEARCH' for r in reports),'research_only':True,'production_proofs_created':0,'bet_authority':0}
 
 
 def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), storage_client=None, boards=(), now=None, active_manifest=None):
@@ -12037,7 +12265,7 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R26D_REFERENCE_COHORT_DIRECTION_AND_RESEARCH_REGISTRY'
+        qualification['backend_revision']='R26E_HISTORICAL_REGRESSION_AND_EXACT_CFBD_RECOVERY'
         try:
             qualification['r26b_source_catalog']=_v55_r26b_catalog_receipt(gcs,bucket,_v55_r26b_source_catalog(bucket,doc.get('source_sha256') or {}),publish=True)
         except Exception as exc:
