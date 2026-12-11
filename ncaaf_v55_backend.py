@@ -4828,10 +4828,15 @@ def _v55_miner_fill_matchup_fields(row,team,opponent):
     recovered=[]
     for raw in ('CFBD_QB_Game_PPA_SeasonPrior','CFBD_QB_Game_Pass_Success_SeasonPrior'):
         other='CFBD_Opp_'+raw.removeprefix('CFBD_')
-        for dst,alternate in ((raw,opponent.get(other)),(other,opponent.get(raw))):
-            if dst not in row and (value:=num(alternate)) is not None:
-                row[dst]=value
-                recovered.append(dst)
+        for dst,values in ((raw,(team.get(raw),opponent.get(other))),
+                           (other,(opponent.get(raw),team.get(other)))):
+            vals=[v for x in values if (v:=num(x)) is not None]
+            current=num(row.get(dst))
+            if current is not None:vals.append(current)
+            if vals and not all(math.isclose(v,vals[0],rel_tol=1e-8,abs_tol=1e-9) for v in vals):
+                row.pop(dst,None)  # conflicting team and opponent mirror: no guessed value
+            elif vals and current is None:
+                row[dst]=vals[0];recovered.append(dst)
     if num(row.get('CFBD_Matchup_PriorYear_CORE_Adv')) is None:
         away_core=num(opponent.get('CFBD_Matchup_PriorYear_CORE_Adv'))
         if away_core is not None:
@@ -10308,7 +10313,8 @@ def _v55_r11_model_history_links(gcs,bucket,doc,histories,signals,recovery,verif
             from google.cloud import bigquery
             chronology=research.v55_r25_cfbd_prior_chronology_read(bigquery.Client(project='sharplogger'),manifest)
         except Exception as exc:chronology={'status':'HOLD_R25_CFBD_CHRONOLOGY_READ','error':type(exc).__name__+':'+str(exc)[:200],'bet_authority':0}
-    return {'status':'R11_RECIPE_EXPORT_VERIFIED','manifest_uri':uri,'manifest_sha256':manifest_digest,'manifest_digest_kind':('CANONICAL_JSON' if active_manifest is not None and manifest_recovery['status']!='R14_ISOLATED_RECIPE_MANIFEST_EXACT_ARTIFACT_MATCH' else 'TRANSPORT_BYTES'),'r14_manifest_recovery':manifest_recovery,
+    estimator_scope=_v55_r26g_read_estimator_scope(gcs,bucket,manifest,models)
+    return {'status':'R11_RECIPE_EXPORT_VERIFIED','r26g_estimator_scope':estimator_scope,'manifest_uri':uri,'manifest_sha256':manifest_digest,'manifest_digest_kind':('CANONICAL_JSON' if active_manifest is not None and manifest_recovery['status']!='R14_ISOLATED_RECIPE_MANIFEST_EXACT_ARTIFACT_MATCH' else 'TRANSPORT_BYTES'),'r14_manifest_recovery':manifest_recovery,
             'oof_receipt':{'uri':audit['uri'],'sha256':rec['sha256']},'models':models,'links':summary,'issues':issues,
             'original_pregame_vintage_certified':False,'r23_original_matrix_readback':matrix_audit,'r25_cfbd_prior_chronology':chronology,'bet_authority':0},overlays,links
 
@@ -11472,6 +11478,84 @@ def _v55_r18_direct_reference_qualification(histories, verified, recovery, candi
             'production_certification_inferred':False,'research_only':True,'bet_authority':0}
 
 
+def _v55_r26g_estimator_streak_scope(spec, expected_features, expected_recipe):
+    """Inspect the fitted final HGB tree structures, not feature importance.
+    Only the known direct numeric estimator is supported; no pipeline guessing.
+    This certifies final-estimator invariance, not historical OOF fold parity.
+    """
+    import numpy as np
+    from sklearn.ensemble import HistGradientBoostingRegressor
+    cols=list(spec.get('features',[])); model=spec.get('model')
+    if cols!=list(expected_features) or not cols or len(set(cols))!=len(cols) or spec.get('recipe_sha256')!=expected_recipe or len(s(expected_recipe))!=64:
+        raise ValueError('R26G_ESTIMATOR_RECIPE_MISMATCH')
+    if type(model) is not HistGradientBoostingRegressor or model.n_features_in_!=len(cols):
+        raise ValueError('R26G_UNSUPPORTED_ESTIMATOR')
+    if getattr(model,'feature_names_in_',None) is not None and list(model.feature_names_in_)!=cols:
+        raise ValueError('R26G_ESTIMATOR_FEATURE_ORDER_MISMATCH')
+    affected={i for i,f in enumerate(cols) if 'Conference_Game_Streak_Prior' in f}
+    counts=Counter(); trees=0; tree_digests=[]
+    for iteration in model._predictors:
+        if len(iteration)!=1:raise ValueError('R26G_UNSUPPORTED_TREE_LAYOUT')
+        for tree in iteration:
+            nodes=tree.nodes
+            if not {'is_leaf','feature_idx'}<=set(nodes.dtype.names or ()):raise ValueError('R26G_UNKNOWN_NODE_SCHEMA')
+            if not len(nodes):raise ValueError('R26G_EMPTY_TREE')
+            for n in nodes:
+                if int(n['is_leaf']) not in (0,1):raise ValueError('R26G_INVALID_LEAF_FLAG')
+                if not n['is_leaf']:
+                    idx=int(n['feature_idx'])
+                    if not 0<=idx<len(cols):raise ValueError('R26G_INVALID_SPLIT_INDEX')
+                    counts[idx]+=1
+            tree_digests.append(hashlib.sha256(nodes.tobytes()+str(nodes.dtype.descr).encode()).hexdigest())
+            trees+=1
+    if not trees or trees!=int(model.n_iter_):raise ValueError('R26G_INCOMPLETE_TREE_SCAN')
+    used=sorted(affected & set(counts)); checks=0; max_delta=None
+    if not used:
+        # Structural non-use is the proof; perturbation is an additional sanity check.
+        rng=np.random.default_rng(2607)
+        X=rng.normal(size=(12,len(cols))); X[::3,:]=np.nan
+        base=model.predict(X); max_delta=0.0
+        if not np.isfinite(base).all():raise ValueError('R26G_NONFINITE_PREDICTION')
+        for val in (np.nan,-1000.,0.,1.,6.,1000.):
+            variant=X.copy()
+            for idx in affected:variant[:,idx]=val
+            result=model.predict(variant)
+            if not np.isfinite(result).all():raise ValueError('R26G_NONFINITE_PERTURBED_PREDICTION')
+            max_delta=max(max_delta,float(np.max(np.abs(result-base))));checks+=len(X)
+            if not np.array_equal(result,base):raise ValueError('R26G_PREDICTION_INVARIANCE_FAILED')
+    return {'status':'HOLD_R26G_STREAK_SPLITS_USED' if used else 'PASS_R26G_FINAL_ESTIMATOR_STREAK_INVARIANT',
+            'recipe_sha256':expected_recipe,'feature_count':len(cols),'tree_count':trees,'split_count':sum(counts.values()),
+            'tree_structure_sha256':sha([tree_digests,model._baseline_prediction.tolist()]),'used_feature_count':len(counts),'streak_fields':[cols[i] for i in sorted(affected)],
+            'streak_split_counts':{cols[i]:counts[i] for i in used},'used_features':[cols[i] for i in sorted(counts)],
+            'prediction_checks':checks,'max_prediction_delta':max_delta,'historical_fold_invariance_inferred':False,'bet_authority':0}
+
+
+def _v55_r26g_read_estimator_scope(gcs,bucket,manifest,recipe_models):
+    """Read hash-pinned deployed estimator bytes for each independently scoped model."""
+    import joblib
+    out={}
+    for name in ('FULL_CORE_margin','FULL_CORE_total','FULL_STAT_margin','FULL_STAT_total'):
+        try:
+            record=recipe_models[name]; ref=(manifest.get('artifacts') or {})[name]
+            expected=record['model_artifact_sha256'];uri=s(ref.get('uri'))
+            if len(expected)!=64 or ref.get('sha256')!=expected or not uri.startswith('gs://'):raise ValueError('R26G_MODEL_ARTIFACT_NOT_LINKED')
+            b,k=uri[5:].split('/',1);raw=gcs.bucket(b).blob(k).download_as_bytes()
+            if hashlib.sha256(raw).hexdigest()!=expected:raise ValueError('R26G_MODEL_ARTIFACT_HASH_MISMATCH')
+            spec=joblib.load(io.BytesIO(raw))
+            result=_v55_r26g_estimator_streak_scope(spec,record['features'],record['recipe_sha256'])
+            out[name]={**result,'model_artifact_sha256':expected,'uri':uri,'artifact_bytes_verified':True}
+        except Exception as exc:
+            out[name]={'status':'HOLD_R26G_ESTIMATOR_INSPECTION','error':type(exc).__name__+':'+str(exc)[:180],'bet_authority':0}
+    return out
+
+
+def _v55_r26g_invariant_model_record(record, model):
+    return bool(record and model and record.get('status')=='PASS_R26G_FINAL_ESTIMATOR_STREAK_INVARIANT' and record.get('artifact_bytes_verified') is True
+                and record.get('model_artifact_sha256')==model.get('model_artifact_sha256') and record.get('recipe_sha256')==model.get('recipe_sha256')
+                and len(s(model.get('model_artifact_sha256')))==64 and len(s(model.get('recipe_sha256')))==64
+                and record.get('streak_split_counts')=={} and record.get('max_prediction_delta')==0.0 and record.get('prediction_checks',0)>0)
+
+
 def _v55_r26f_defect_hold(origin, miner_rules, recipe_audit=None):
     """The confirmed streak defect is local to its consumers, never a global veto."""
     fam,sid,m=origin
@@ -11483,7 +11567,9 @@ def _v55_r26f_defect_hold(origin, miner_rules, recipe_audit=None):
         name=f'FULL_{fam}_{"total" if m=="totals" else "margin"}'
         model=((recipe_audit or {}).get('models') or {}).get(name) or {}
         if any('Conference_Game_Streak_Prior' in f for f in model.get('features',[])):
-            return 'R26F_LEGACY_CONFERENCE_STREAK_MODEL_REQUIRES_TARGETED_REVIEW'
+            scope=((recipe_audit or {}).get('r26g_estimator_scope') or {}).get(name)
+            if not _v55_r26g_invariant_model_record(scope,model):
+                return 'R26F_LEGACY_CONFERENCE_STREAK_MODEL_REQUIRES_TARGETED_REVIEW'
         if fam=='CORE' and not model.get('features'):
             # Both existing OOF CORE recipes are known affected. Missing recipe
             # metadata is not a reason to allow the frozen CORE release.
@@ -12229,6 +12315,126 @@ def _v55_r26c_read_persisted_research(gcs,bucket,source_pins,recipe_audit,librar
     return {'status':'R26C_PERSISTED_RESEARCH_REUSED','receipt':receipt,'receipt_resolution':mode,'source':doc['audit'],'selection':doc['selection'],'replay':doc['replay_audit'],'r26d_reference_union':union_audit,'candidate_reference_research':reports,'r26e_sample_dependencies':dedup,'candidate_numerical_passes':sum(r['status']=='PASS_R26_NUMERICAL_REFERENCE_RESEARCH' for r in reports),'research_only':True,'production_proofs_created':0,'bet_authority':0}
 
 
+def _v55_r26g_bigal_historical_samples(histories,games,stage1_matches,reference_union,original_refs,*,conflict_teams=()):
+    """Reconstruct original saved Big Al occurrences with the actual live predicate.
+    Historical CFBD final/metadata observations are retrospective. Missing games,
+    ambiguous chronology and missing prior spread references are not a negative flag.
+    The saved sample is not selected again using the results of this review.
+    """
+    names={'BigAl_CF1_Week2Home42Win','BigAl_CF2_LateSeasonRevengeDog','BigAl_CF3_Fade19PlusFavoriteUpsetLoss'}
+    team_games=defaultdict(list); meetings=defaultdict(list); conflicts=set(conflict_teams)
+    for k,g in games.items():
+        if not g or not 2013<=k[0]<=2025:continue
+        kick=clock(g.get('kick'))
+        if not kick:continue
+        for t,o,pf,pa in ((g['home'],g['away'],g.get('home_score'),g.get('away_score')),(g['away'],g['home'],g.get('away_score'),g.get('home_score'))):
+            team_games[k[0],t].append((kick,k,pf,pa,g.get('completed') is True))
+        meetings[frozenset((g['home'],g['away']))].append((kick,k,g))
+    records=[]
+    for o,h in sorted(histories.items()):
+        if o[0]!='BIG_AL' or o[1] not in names or o[2]!='spreads':continue
+        rows=[];counts=Counter()
+        for k,v in sorted(h.items()):
+            side,line,grade=v;g=games.get(k);ctx={};holds=[];flag=None
+            if k not in stage1_matches or not g or side not in ('HOME','AWAY'):
+                holds.append('CANONICAL_RAW_GAME_NOT_LINKED')
+            else:
+                kick=clock(g['kick']);team,opp=(g['home'],g['away']) if side=='HOME' else (g['away'],g['home'])
+                ctx['Is_Regular_Season']=int(g['season_type']=='regular') if g.get('season_type') in ('regular','postseason') else None
+                ctx['Is_Home']=int(side=='HOME') if g.get('neutral') is False else None
+                ctx['Is_Conference_Game']=int(g['conference_game']) if type(g.get('conference_game')) is bool else None
+                # Use only independently corroborated saved reference, not an arbitrary current spread.
+                if reference_union.get(o,{}).get(k)==v:ctx['Current_Spread']=line
+                else:holds.append('SAVED_REFERENCE_NOT_CORROBORATED')
+                for t,prefix in ((team,''),(opp,'Opp_')):
+                    prior=sorted((r for r in team_games[k[0],t] if r[0]<kick),key=lambda r:r[0],reverse=True)
+                    tied=bool(prior and len(prior)>1 and prior[0][0]==prior[1][0]);all_complete=bool(prior and all(r[4] and r[2] is not None and r[3] is not None for r in prior))
+                    if (k[0],t) in conflicts or tied or not all_complete:
+                        holds.append(prefix+'PRIOR_GAMES_INCOMPLETE_OR_CONFLICTING');continue
+                    last=prior[0];ctx[prefix+'Pregame_Prev_SU_Margin']=last[2]-last[3];ctx[prefix+'Prev_Points_For']=last[2]
+                    if not prefix:ctx['Team_Game_Number_Prior']=len(prior)
+                    else:
+                        # An independently paired recorded prekick reference is required for CF3.
+                        ref=num(original_refs.get((*last[1],'spreads')))
+                        prev=games.get(last[1])
+                        if ref is not None and prev and last[1] in stage1_matches:
+                            ctx['Opp_Prev_Spread_Value']=ref if prev['home']==t else -ref if prev['away']==t else None
+                prior_meetings=sorted((r for r in meetings[frozenset((team,opp))] if r[0]<kick),key=lambda r:r[0],reverse=True)
+                if prior_meetings and (len(prior_meetings)==1 or prior_meetings[0][0]!=prior_meetings[1][0]):
+                    _,mk,mg=prior_meetings[0]
+                    if mg.get('completed') is True and not any((y,t) in conflicts for y in range(max(2013,k[0]-1),k[0]+1) for t in (team,opp)):
+                        margin=mg['home_score']-mg['away_score'];margin=margin if mg['home']==team else -margin
+                        ctx['Revenge_Flag']=int(margin<0)
+                        # Older last meetings do not prove absence of a recent meeting in an incomplete archive.
+                        if mk[0] in (k[0],k[0]-1):ctx['Opp_Revenge_Flag_CurrentOrPriorSeason']=int(margin>0)
+                flag=_v55_miner_bigal_inputs(ctx).get(o[1])
+            status=('PREDICATE_REFERENCE_MATCH' if flag==1 and reference_union.get(o,{}).get(k)==v else
+                    'PREDICATE_TRUE_REFERENCE_UNVERIFIED' if flag==1 else
+                    'PREDICATE_REFERENCE_FALSE' if flag==0 else 'PREDICATE_INPUT_UNAVAILABLE')
+            counts[status]+=1
+            rows.append({'season':k[0],'game_id':k[1],'side':side,'line':line,'grade':grade,'status':status,'observed_context':ctx,'input_holds':holds})
+        records.append({'family':o[0],'system_id':o[1],'market':o[2],'saved_sample_games':len(h),'sample_sha256':sha(_v55_r4_occurrence_rows(h)),
+                        'counts':dict(counts),'rows':rows,'complete_schedule_vintage_certified':False,'original_expert_selection_certified':False,'reference_predicate_review_only':True,'bet_authority':0})
+    return records
+
+
+def _v55_r26g_read_bigal_samples(gcs,bucket,source_pins,histories,reference_union,original_refs):
+    from google.cloud import bigquery
+    import ncaaf_v55_research as research
+    canonical=tuple(_v55_r7_read_source(gcs,source_pins,n) for n in V55_R7_CANONICAL)
+    query="SELECT Season, Endpoint, Payload_JSON FROM `sharplogger.sharp_data.ncaaf_cfbd_api_archive` WHERE Season BETWEEN 2013 AND 2025 AND Endpoint='/games'"
+    rows=[dict(r.items()) for r in bigquery.Client(project='sharplogger').query(query).result()]
+    games,_,_,audit=research._v55_r26_api_game_records(rows)
+    matches=research._v55_r26_stage1_matches(games,canonical)
+    records=_v55_r26g_bigal_historical_samples(histories,games,matches,reference_union,original_refs,conflict_teams=[tuple(x) for x in audit.get('conflicting_schedule_team_keys',[])])
+    return {'status':'R26G_BIG_AL_SAVED_PREDICATES_RECHECKED','systems':records,'raw_game_records':len(rows),'canonical_game_matches':len(matches),'raw_game_audit':audit,'research_only':True,'bet_authority':0}
+
+
+def _v55_r26g_review_existing_samples(gcs,bucket,scope,receipt,histories,verified,library,r7_bundle,original_refs,source_pins,proofs):
+    """Actual per-system sample comparisons against pinned replay and original ledger.
+    Review all current rules, not just winning samples. Never promote a partial
+    review to a production proof. Store evidence for later source/control review.
+    """
+    doc,_=_v55_r26d_read_research_doc(gcs,bucket,scope,receipt['sha256'])
+    replay=_v55_r26d_decode_occurrences(doc['replay_records']);original=_v55_r26d_decode_occurrences(doc['r26d_original_replay_exact_matches'])
+    recovered=_v55_r26d_decode_occurrences(doc['saved_exact_reference_matches'])
+    union,_,_,_=_v55_r26d_reference_union(histories,verified,recovered,r7_bundle,original_refs,library)
+    exact={tuple(x) for x in doc['selection']['rule_identity_reconciliation']['exact_rule_keys']}
+    rules={('SYSTEM_MINER',r['rule_id'],r['market']):r for r in library}
+    selection=doc['selection']; records=[]
+    for o in sorted(set(rules)|set(histories)):
+        h=histories.get(o,{});rr=replay.get(o,{});old=original.get(o,{});refs=union.get(o,{})
+        overlap={k:v for k,v in h.items() if rr.get(k)==v and old.get(k)==v and refs.get(k)==v}
+        screen=_v55_r4_history_screen(h)[1]; r=rules.get(o);holds=[]
+        if not h:holds.append('NO_SAVED_HISTORY')
+        if o[0]=='SYSTEM_MINER':
+            if (o[2],o[1]) not in exact:holds.append('ORIGINAL_RULE_DEFINITION_NOT_LINKED')
+            if len(overlap)!=len(h) or not h:holds.append('ORIGINAL_CURRENT_REPLAY_REFERENCE_SAMPLE_NOT_FULLY_MATCHED')
+            if selection.get('complete_original_discovery_universe_certified') is not True or selection.get('independent_selection_certified') is not True:holds.append('ORIGINAL_SELECTION_CONTROLS_NOT_CERTIFIED')
+        if o[2] in ('spreads','totals') and (not h or refs!=h):holds.append('SAVED_REFERENCE_COHORT_INCOMPLETE')
+        if o[2] in ('spreads','totals') and not screen['pass']:holds.append(screen['reason'])
+        if '|'.join(o) not in proofs:holds.append('NO_COMPLETE_APPROVED_PRODUCTION_PROOF')
+        records.append({'family':o[0],'system_id':o[1],'market':o[2],'atoms':r.get('atoms',[]) if r else [],
+            'saved_games':len(h),'saved_sample_sha256':sha(_v55_r4_occurrence_rows(h)),
+            'replay_games':len(rr),'original_reconciled_games':len(old),'reference_games':len(refs),
+            'exact_three_way_saved_games':len(overlap),'exact_three_way_sample_sha256':sha(_v55_r4_occurrence_rows(overlap)),
+            'exact_three_way_rows':_v55_r4_occurrence_rows(overlap),'statistical_screen':screen,'holds':sorted(set(holds)),
+            'existing_production_proof_present':('|'.join(o) in proofs),'operator_approved':False,'bet_authority':0})
+    bigal={'status':'NOT_REQUESTED','bet_authority':0}
+    if os.getenv('NCAAF_V55_R26G_VERIFY_BIGAL','0')=='1':
+        try:bigal=_v55_r26g_read_bigal_samples(gcs,bucket,source_pins,histories,union,original_refs)
+        except Exception as exc:bigal={'status':'HOLD_R26G_BIG_AL_HISTORICAL_REVIEW','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0}
+    envelope={'schema':'NCAAF_V55_R26G_SYSTEM_EVIDENCE_REVIEW_V1','scope':scope,'historical_receipt':receipt,
+        'systems':records,'big_al':bigal,'uses_2026_outcomes':False,'operator_approved':False,'bet_authority':0}
+    import gzip
+    raw=gzip.compress(json.dumps(envelope,sort_keys=True,separators=(',',':'),allow_nan=False).encode(),mtime=0)
+    checksum=hashlib.sha256(raw).hexdigest();saved=_v55_r7_write_immutable(gcs,bucket,V55_R7_ROOT+'r26g_system_evidence_review/'+checksum+'.json.gz',raw,'application/gzip')
+    return {'status':'R26G_SYSTEM_SAMPLE_REVIEW_PERSISTED','receipt':saved,'historical_receipt':receipt,
+        'system_count':len(records),'systems':[{k:v for k,v in r.items() if k!='exact_three_way_rows'} for r in records],
+        'big_al':{**bigal,'systems':[{k:v for k,v in r.items() if k!='rows'} for r in bigal.get('systems',[])]},
+        'production_proofs_created':0,'bet_authority':0}
+
+
 def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), storage_client=None, boards=(), now=None, active_manifest=None):
     """Read a pinned library, match exact current quotes; no authority mutation."""
     uri=os.getenv('NCAAF_V55_SAVED_HISTORY_URI','').strip()
@@ -12357,7 +12563,7 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals,r26f_bundle=r7_bundle,r26f_recipe_audit=recipe_audit)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R26F_SYSTEM_SPECIFIC_REVIEWED_QUALIFICATION'
+        qualification['backend_revision']='R26G_PINNED_ESTIMATOR_AND_SYSTEM_EVIDENCE_REVIEW'
         try:
             qualification['r26b_source_catalog']=_v55_r26b_catalog_receipt(gcs,bucket,_v55_r26b_source_catalog(bucket,doc.get('source_sha256') or {}),publish=True)
         except Exception as exc:
@@ -12376,6 +12582,12 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             except Exception as exc:
                 qualification['r26_historical_source_recovery']={'status':'HOLD_R26C_PERSISTED_RESEARCH_READ','error':type(exc).__name__+':'+str(exc)[:400],'bet_authority':0}
         qualification['r26d_candidate_evidence_handoff']=_v55_r26d_attach_candidate_evidence(r4_candidates,qualification.get('r26_historical_source_recovery',{}))
+        if os.getenv('NCAAF_V55_R26G_REVIEW_SYSTEMS','0')=='1':
+            try:
+                receipt=qualification['r26_historical_source_recovery']['receipt']
+                qualification['r26g_system_evidence_review']=_v55_r26g_review_existing_samples(gcs,bucket,_v55_r26d_research_scope(recipe_audit,current_digest,digest),receipt,histories,r7_verified,library,r7_bundle,locals().get('r23_refs',{}),doc.get('source_sha256') or {},proofs)
+            except Exception as exc:qualification['r26g_system_evidence_review']={'status':'HOLD_R26G_SYSTEM_EVIDENCE_REVIEW','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0}
+
         qualification['r25_completed_oof_methods']=sorted(locals().get('r25_methods',{}))
         qualification['r23_direct_qualification']=r23_direct
         from ncaaf_v55_research import v55_r22_direct_history_checks
@@ -12577,6 +12789,9 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
                 _,r14_capture_recipe_models,issues=_v55_r11_validate_recipe_export(candidate,csv.DictReader(io.StringIO(gzip.decompress(raw).decode('utf-8-sig'))))
                 r14_capture_recipe_audit.update(verified_models=sorted(r14_capture_recipe_models),validation_issues=issues)
         except Exception as exc:r14_capture_recipe_audit={'status':'HOLD_R14_RECIPE_CAPTURE_LINK','error':type(exc).__name__+':'+str(exc)[:180]};r14_capture_recipe_models={}
+    r26g_capture_estimator_scope={};r26g_in_memory_scope={}
+    if capture_model_origins and storage_client is not None:
+        r26g_capture_estimator_scope=_v55_r26g_read_estimator_scope(storage_client,os.getenv('MODEL_BUCKET','sharp-models'),manifest,r14_capture_recipe_models)
     by_id={str(r.get('game_id') or r.get('Game_ID')):r for r in inputs if isinstance(r,dict)}
     # The input may contain one quote claiming paired_source_verified without
     # its other side. Accept only genuinely same-book paired line/odds rows.
@@ -12809,6 +13024,17 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
                         'research_residual_cdf_ev_per_unit':round(hybrid*net-(1-hybrid),6) if hybrid is not None and net is not None else None,
                         'research_calibration_status':'OOF_RESIDUAL_DISTRIBUTION_SHADOW_NOT_ATS_CERTIFIED' if hybrid is not None else 'NO_RESIDUAL_CDF_ARTIFACT'}
             streak_dependency=any('Conference_Game_Streak_Prior' in f for f in cols)
+            if streak_dependency and brain in ('CORE','STAT') and _v55_r26g_invariant_model_record(r26g_capture_estimator_scope.get(name),r14_capture_recipe_models.get(name)):
+                # Confirm that the estimator actually used for scoring also has
+                # the same verified recipe and structural non-use. Fail closed.
+                try:
+                    current=_v55_r26g_estimator_streak_scope(spec,cols,r14_capture_recipe_models[name]['recipe_sha256']) if name not in r26g_in_memory_scope else r26g_in_memory_scope[name]
+                    r26g_in_memory_scope[name]=current
+                    if current['status']=='PASS_R26G_FINAL_ESTIMATOR_STREAK_INVARIANT' and current['tree_structure_sha256']==r26g_capture_estimator_scope[name]['tree_structure_sha256']:
+                        streak_dependency=False
+                        per[brain]['r26g_feature_parity']='PASS_R26G_FINAL_ESTIMATOR_STREAK_INVARIANT'
+                except Exception:
+                    pass
             if streak_dependency:
                 per[brain]['r26f_feature_parity']='HOLD_LEGACY_STREAK_MODEL_REQUIRES_TARGETED_REPAIR'
                 per[brain]['r26f_live_streak_contract']=r.get('r26f_conference_streak_snapshot','UNVERIFIED')
@@ -12976,6 +13202,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
     model_capture_audit['r19_market_artifacts']=shared_artifact_audit
     captured=list(captured)+shared_pt
     model_capture_audit['r14_recipe_manifest_recovery']=r14_capture_recipe_audit
+    model_capture_audit['r26g_estimator_scope']=r26g_capture_estimator_scope
     model_capture_audit['attempted']=bool(capture_model_origins)
     model_capture_audit['by_family']=dict(Counter(e.get('source_family') for e in captured))
     model_capture_audit['contract_counts']={k:v for k,v in holds.items() if k.startswith(('R5_MODEL_CAPTURE_','R13_MODEL_CAPTURE_'))}

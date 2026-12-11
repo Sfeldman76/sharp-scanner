@@ -11645,6 +11645,11 @@ def v55_r26f_system_feature_scope(qualification, recipe_audit, library, candidat
         else:
             unknown.append('ORIGINAL_EXPERT_OR_MARKET_RECIPE_REVIEW_REQUIRED')
         defects=sorted(f for f in fields if 'Conference_Game_Streak_Prior' in f)
+        estimator_scope={}
+        if family in ('CORE','STAT'):
+            estimator_scope=(recipe_audit.get('r26g_estimator_scope') or {}).get(name,{})
+        # Keep the declared training fields and OOF review scope unchanged.
+        # Final-estimator non-use resolves only the live compatibility concern.
         mismatched=[];uncompared=[];matched=[]
         for f in sorted(fields):
             # Only the exact field or corresponding frozen model DIFF field is
@@ -11657,7 +11662,7 @@ def v55_r26f_system_feature_scope(qualification, recipe_audit, library, candidat
             else:uncompared.append(f)
         status='DEFECT_IN_DECLARED_FEATURE_SCOPE' if defects else 'UNKNOWN_DEPENDENCY_SCOPE' if unknown or not fields else 'NO_KNOWN_STREAK_DEPENDENCY'
         reports[o]={'family':family,'system_id':sid,'market':market,'status':status,'declared_fields':sorted(fields),'unresolved_atoms_or_recipe':unknown,
-            'conference_streak_fields':defects,'reconstructed_fields_with_mismatches':mismatched,'fields_with_matching_available_comparisons':matched,'fields_without_comparable_arithmetic':uncompared,
+            'conference_streak_fields':defects,'r26g_final_estimator_scope':estimator_scope,'reconstructed_fields_with_mismatches':mismatched,'fields_with_matching_available_comparisons':matched,'fields_without_comparable_arithmetic':uncompared,
             'original_definition_or_model_sample_linked':identity,'proof_ready':bool(reviews.get(o,{}).get('historical_proof_ready')),
             'proof_holds':reviews.get(o,{}).get('proof_holds',['NO_SAVED_DIRECTION_HISTORY']),
             'original_review_holds':direct_review.get(o,{}).get('direct_review_holds',[]),
