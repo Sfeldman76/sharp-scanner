@@ -8330,6 +8330,7 @@ def _v55_r21_compact_qualification(history, shadow):
         'qualified_current_edges':q.get('qualified_current_edges',0),
         'verified_methodology_count':meth.get('verified_methodology_count',0),
         'historical_hold_counts':q.get('hold_counts',{}),
+        'r26j_live_grading':q.get('r26j_live_grading',{}),
         'exact_current_capture_counts':(shadow.get('r20_final_seven_brain_reconciliation') or {}).get('exact_current_capture_counts',{}),
         'scored_market_sides':shadow.get('scored_market_sides',0),
         'scored_games':shadow.get('scored_games',0)}
@@ -8361,7 +8362,7 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None):
     bygame=defaultdict(list)
     for c in (history or {}).get('r4_candidates',[]):
         if not isinstance(c,dict):continue
-        bygame[s(c.get('game_id'))].append({k:c.get(k) for k in ('market','side','book','line','odds','quote_observed_at_utc','kickoff_utc','components','status','eligible','holds','historical_price_screen','expected_current_return','r6_reference_diagnostic','r18_direct_reference_qualification')})
+        bygame[s(c.get('game_id'))].append({k:c.get(k) for k in ('market','side','book','line','odds','quote_observed_at_utc','kickoff_utc','components','status','eligible','holds','historical_price_screen','expected_current_return','r6_reference_diagnostic','r18_direct_reference_qualification','r26j_live_grade')})
     forecasts=defaultdict(list)
     for f in shadow.get('records',[]):
         forecasts[s(f.get('game_id'))].append({k:f.get(k) for k in ('market','side','book','quoted_line','quoted_odds','quote_observed_at_utc','oldest_pair_quote_observed_at_utc','models','brain_signal_families')})
@@ -12328,15 +12329,127 @@ def _v55_r26_historical_recovery(gcs,bucket,receipts,recipe_audit,library,evalua
         'pinned_history_modified':False,'production_proofs_created':0,'research_only':True,'bet_authority':0}
 
 
+# R26J: independently corroborated same-contract reference rows; separate
+# prospective research grading. A held aggregate receipt is never an approval.
+_V55_R26J_R26I_PIN='00cb295c59ef977d16b189af803225ee2dee988c59360fc086c238dffa7e8773'
+
+
+def _v55_r26j_reference_overlay(histories, row_verified, existing, baseline_rows, new_rows, exact_rules):
+    from ncaaf_v55_research import v55_r26j_same_contract_overlay
+    return v55_r26j_same_contract_overlay(histories,row_verified,existing,baseline_rows,new_rows,exact_rules)
+
+
+def _v55_r26j_read_crosswalk_overlay(gcs,bucket,scope,receipt,source_pins,old,histories,row_verified,existing):
+    import gzip
+    import ncaaf_v55_research as research
+    identity={'scope':scope,'historical_receipt_sha256':receipt['sha256'],
+        'r26h_review_sha256':_V55_R26I_R26H_REVIEW_SHA,
+        'source_pins':{n:source_pins[n] for n in V55_R7_CANONICAL},'contract':research.R26I_VOTE_CONTRACT}
+    iuri='gs://'+bucket+'/'+V55_R7_ROOT+'r26i_phase1/'+_V55_R26J_R26I_PIN+'.json.gz'
+    huri='gs://'+bucket+'/'+V55_R7_ROOT+'r26h_original_window_review/'+_V55_R26I_R26H_REVIEW_SHA+'.json.gz'
+    iraw,irec=_v55_r26b_read_catalog_entry(gcs,{'uris':[iuri],'sha256':_V55_R26J_R26I_PIN})
+    hraw,hrec=_v55_r26b_read_catalog_entry(gcs,{'uris':[huri],'sha256':_V55_R26I_R26H_REVIEW_SHA})
+    i=json.loads(gzip.decompress(iraw));h=json.loads(gzip.decompress(hraw))
+    if (i.get('schema')!='NCAAF_V55_R26I_PHASE1_V1' or i.get('identity')!=identity or i.get('bet_authority')!=0 or i.get('research_only') is not True or i.get('uses_2026_outcomes') is not False or h.get('scope')!=scope or h.get('bet_authority')!=0 or h.get('historical_receipt',{}).get('sha256')!=receipt['sha256']):
+        raise ValueError('R26J_CROSSWALK_RECEIPT_SCOPE_MISMATCH')
+    exact={tuple(k) for k in old.get('selection',{}).get('rule_identity_reconciliation',{}).get('exact_rule_keys',[])}
+    if not exact:raise ValueError('R26J_EXACT_RULE_SCOPE_UNAVAILABLE')
+    merged,report,added=_v55_r26j_reference_overlay(histories,row_verified,existing,h['records'],i['records'],exact)
+    body={'schema':'R26J_SAME_CONTRACT_REFERENCE_OVERLAY_V1','identity':identity,'r26h_receipt':hrec,'r26i_receipt':irec,'report':report,'added_records':{'|'.join(o):_v55_r4_occurrence_rows(v) for o,v in added.items()},'research_only':True,'bet_authority':0}
+    raw=gzip.compress(json.dumps(body,sort_keys=True,separators=(',',':'),allow_nan=False).encode(),mtime=0)
+    checksum=hashlib.sha256(raw).hexdigest();saved=_v55_r7_write_immutable(gcs,bucket,V55_R7_ROOT+'r26j_reference_overlay/'+checksum+'.json.gz',raw,'application/gzip')
+    return merged,{**report,'receipt':saved,'r26h_receipt':hrec,'r26i_receipt':irec,'active_historical_pointer_changed':False,'production_proofs_created':0,'bet_authority':0}
+
+
+def _v55_r26j_live_grade_rows(candidates,reference_reports,original_picks,quotes,*,at,history_receipt,overlay_receipt=None):
+    """Materialize exact current capture+quote+reference grade for every lane.
+    No best-lane selection; no authority, stake, or wager. Unknown stays held.
+    Existing independent qualification decisions are not changed.
+    """
+    def qkey(r):return (_v55_r4_quote_key(r),clock(r.get('kickoff_utc') or r.get('kickoff')))
+    def ckey(r):return (_v55_r4_quote_key(r),tuple(sorted(tuple(o) for o in r.get('components',[]))))
+    valid={};ambiguous=set();kickoffs=defaultdict(set)
+    for raw in quotes:
+        q=quote_normal(raw,at)
+        if q is None:continue
+        k=qkey(q);valid[k]=q;kickoffs[k[0]].add(k[1])
+    ambiguous={k for k,v in kickoffs.items() if len(v)!=1}
+    picks=defaultdict(set)
+    for p in original_picks:
+        key=qkey(p);o=(p.get('source_family'),p.get('system_id'),p.get('market'))
+        ref=s(p.get('signal_capture_ref'))
+        if key not in valid or key[0] in ambiguous or not ref or p.get('bet_authority')!=0:continue
+        if o[0] in ('CORE','STAT') and p.get('model_recipe_linked') is not True:continue
+        picks[key,o].add(ref)
+    reports=defaultdict(list)
+    for r in reference_reports:
+        if r.get('research_only') is True and r.get('bet_authority')==0:reports[ckey(r)].append(r)
+    rows=[];counts=Counter();by_family=defaultdict(Counter);identities=set()
+    for c in candidates:
+        key=qkey(c);origins=tuple(sorted(tuple(o) for o in c.get('components',[])));q=valid.get(key)
+        reasons=[]
+        if q is None or key[0] in ambiguous:reasons.append('EXACT_CURRENT_VERIFIED_QUOTE_REQUIRED')
+        if not origins or any(not picks.get((key,o)) for o in origins):reasons.append('EXACT_ORIGINAL_CAPTURE_REQUIRED_FOR_EACH_COMPONENT')
+        if any(h in c.get('holds',[]) for h in ('CONFLICTING_LIVE_COMPONENT_DEFINITION','NO_ORIGINAL_LIVE_DIRECTIONAL_CAPTURE','HISTORICAL_RULE_DEFINITION_NOT_LINKED','LIVE_RULE_DEFINITION_DRIFT','LIVE_RULE_DEFINITION_MISSING','LIVE_SIGNAL_CHRONOLOGY_INVALID','LIVE_SIGNAL_EXACT_PRICE_OR_KICKOFF_MISMATCH','LIVE_QUOTE_CAPTURE_PROVENANCE_MISSING','ORIGINAL_LIVE_SIGNAL_PROVENANCE_MISSING','MODEL_FORECAST_CAPTURE_NOT_VERIFIED','PATHI_RECORDED_OPENER_REQUIRED','RECOVERED_MARKET_CONTEXT_NOT_ORIGINAL_DIRECTION')):reasons.append('CURRENT_CAPTURE_OR_DEFINITION_HOLD')
+        rr=list(reports.get(ckey(c),[]))
+        # Include the existing independently checked R18/R7 direct lane, and
+        # the R9 moneyline price-band lane. No unconditional 50% ML baseline.
+        direct=c.get('r18_direct_reference_qualification') or {}; diag=c.get('r6_reference_diagnostic') or {}
+        if (direct.get('research_only') is True and direct.get('bet_authority')==0 and diag.get('research_only') is True and diag.get('bet_authority')==0
+                and direct.get('status') in ('DIRECT_REFERENCE_CURRENT_SCREEN_PASS','DIRECT_REFERENCE_CURRENT_HOLD')
+                and not (set(direct.get('holds',[]))-{'CURRENT_REFERENCE_PRICE_SCREEN_NOT_PASSED'})
+                and len(s(diag.get('sample_sha256')))==64 and direct.get('historical_reference_sample_sha256')==diag.get('sample_sha256')
+                and diag.get('hypothetical_current_price_return')):
+            ml=c['market']=='h2h'; net=profit(c['odds']); screen=diag.get('screen') or {}
+            if not ml or (net is not None and len(s(diag.get('price_sample_sha256')))==64 and diag.get('historical_price_source')==V55_R9_MARKET_TABLE and num(screen.get('baseline_rate')) is not None and math.isclose(screen['baseline_rate'],1/(1+net),rel_tol=1e-9,abs_tol=1e-9)):
+                rr.append({**diag,'mode':'R9_ARCHIVED_MONEYLINE_PRICE_BAND' if ml else 'R18_PINNED_DIRECT_REFERENCE','status':'PASS_R26_NUMERICAL_REFERENCE_RESEARCH' if direct['status']=='DIRECT_REFERENCE_CURRENT_SCREEN_PASS' and s(diag.get('status')).startswith('PASS_') else 'HOLD_R26_NUMERICAL_REFERENCE_RESEARCH'})
+        if not rr:reasons.append('NO_VERIFIED_HISTORICAL_REFERENCE_LANE')
+        results=[]
+        for r in rr:
+            sc=r.get('screen') or {};ev=r.get('hypothetical_current_price_return') or {};sample=s(r.get('sample_sha256'))
+            grade_ok=(r.get('status')=='PASS_R26_NUMERICAL_REFERENCE_RESEARCH' and sc.get('pass') is True and num(sc.get('posterior_prob')) is not None and sc['posterior_prob']>=.8 and len(sample)==64 and num(ev.get('repriced_roi')) is not None and ev['repriced_roi']>=V55_R4_MIN_EV and num(ev.get('repriced_lower_roi')) is not None and ev['repriced_lower_roi']>0)
+            lane={'mode':r.get('mode'),'sample_sha256':sample or None,'sample_games':r.get('sample_games'),'screen':sc,'hypothetical_current_price_return':ev or None,'hold_reason':r.get('hold_reason'),'numerical_pass':grade_ok,'sample_dependency':r.get('r26e_sample_dependency'),'price_sample_sha256':r.get('price_sample_sha256'),'historical_price_source':r.get('historical_price_source')}
+            results.append(lane)
+        status=('HOLD_R26J_LIVE_GRADE_CONNECTION' if reasons else 'R26J_LIVE_REFERENCE_GRADED' if any(r['hypothetical_current_price_return'] for r in results) else 'HOLD_R26J_REFERENCE_SAMPLE')
+        c['r26j_live_grade']={'status':status,'connection_holds':reasons,'lanes':results,'research_only':True,'bet_authority':0,'production_eligibility_unchanged':True}
+        counts[status]+=1
+        if status!='R26J_LIVE_REFERENCE_GRADED':continue
+        captures=[{'component':list(o),'capture_refs':sorted(picks[key,o])} for o in origins]
+        age=(at-clock(q['oldest_pair_quote_observed_at_utc'])).total_seconds()/60
+        row={k:c.get(k) for k in ('game_id','market','side','book','line','odds','quote_observed_at_utc','kickoff_utc','components')}
+        row.update(capture_evidence=captures,quote_capture_ref=q.get('quote_capture_ref'),quote_age_minutes=age,within_15_minute_quote_window=0<=age<=15,grade_lanes=results,qualification_holds=c.get('holds',[]),existing_qualified=bool(c.get('eligible')),research_only=True,bet_authority=0,not_a_placed_bet=True)
+        row['grade_id']=sha({k:row[k] for k in ('game_id','market','side','book','line','odds','quote_observed_at_utc','kickoff_utc','components','capture_evidence')})
+        if row['grade_id'] in identities:continue
+        identities.add(row['grade_id']);rows.append(row)
+        for fam in {o[0] for o in origins}:by_family[fam]['graded']+=1
+        if any(r['numerical_pass'] for r in results):
+            for fam in {o[0] for o in origins}:by_family[fam]['numerical_pass']+=1
+    return {'schema':'R26J_LIVE_REFERENCE_GRADE_SNAPSHOT_V1','evaluated_at_utc':at.isoformat(),'history_receipt':history_receipt,'overlay_receipt':overlay_receipt,'counts':dict(counts),'by_family':{f:dict(v) for f,v in by_family.items()},'graded_candidates':len(rows),'numerically_passing_candidates':sum(any(l['numerical_pass'] for l in r['grade_lanes']) for r in rows),'distinct_passing_samples':len({l['sample_sha256'] for r in rows for l in r['grade_lanes'] if l['numerical_pass']}),'passing_candidates_with_15_minute_quote':sum(r['within_15_minute_quote_window'] and any(l['numerical_pass'] for l in r['grade_lanes']) for r in rows),'records':rows,'research_only':True,'bet_authority':0,'production_proofs_created':0}
+
+
+def _v55_r26j_persist_live_grades(gcs,bucket,candidates,qualification,quotes,*,at):
+    import gzip
+    recovery=qualification.get('r26_historical_source_recovery',{})
+    if not recovery.get('receipt'):return {'status':'HOLD_R26J_HISTORICAL_RECEIPT_MISSING','bet_authority':0}
+    doc=_v55_r26j_live_grade_rows(candidates,recovery.get('candidate_reference_research',[]),qualification.get('r14_original_capture_reference_grades',{}).get('picks',[]),quotes,at=at,history_receipt=recovery['receipt'],overlay_receipt=recovery.get('r26j_crosswalk_overlay',{}).get('receipt'))
+    raw=gzip.compress(json.dumps(doc,sort_keys=True,separators=(',',':'),allow_nan=False).encode(),mtime=0)
+    checksum=hashlib.sha256(raw).hexdigest();receipt=_v55_r7_write_immutable(gcs,bucket,V55_R7_ROOT+'r26j_live_grades/'+at.strftime('%Y%m%d')+'/'+checksum+'.json.gz',raw,'application/gzip')
+    return {**{k:v for k,v in doc.items() if k!='records'},'receipt':receipt,'status':'PASS_R26J_LIVE_REFERENCE_GRADES_PERSISTED' if doc['graded_candidates'] else 'HOLD_R26J_NO_EXACT_LIVE_REFERENCE_GRADES'}
+
+
 def _v55_r26c_read_persisted_research(gcs,bucket,source_pins,recipe_audit,library_digest,history_digest,histories,verified,candidates,*,expected=None,r7_bundle=None,original_refs=None,library=()):
     scope=_v55_r26d_research_scope(recipe_audit,library_digest,history_digest)
     doc,receipt,mode=_v55_r26d_latest_research(gcs,bucket,scope,expected)
     replay=_v55_r26d_decode_occurrences(doc['replay_records']);recovered=_v55_r26d_decode_occurrences(doc['saved_exact_reference_matches'])
     recovered={o:{k:v for k,v in h.items() if histories.get(o,{}).get(k)==v} for o,h in recovered.items()}
-    union,_,_,union_audit=_v55_r26d_reference_union(histories,verified,recovered,r7_bundle,original_refs,library)
+    union,row_verified,_,union_audit=_v55_r26d_reference_union(histories,verified,recovered,r7_bundle,original_refs,library)
+    overlay_audit={'status':'R26J_CROSSWALK_OVERLAY_DISABLED','bet_authority':0}
+    if os.getenv('NCAAF_V55_R26J_LIVE_GRADING','1')=='1':
+        try:union,overlay_audit=_v55_r26j_read_crosswalk_overlay(gcs,bucket,scope,receipt,source_pins,doc,histories,row_verified,union)
+        except Exception as exc:overlay_audit={'status':'HOLD_R26J_CROSSWALK_OVERLAY','error':type(exc).__name__+':'+str(exc)[:300],'bet_authority':0}
     reports=_v55_r26_research_candidate_samples(histories,verified,replay,union,candidates)
     dedup=_v55_r26e_deduplicate_research(reports)
-    return {'status':'R26C_PERSISTED_RESEARCH_REUSED','receipt':receipt,'receipt_resolution':mode,'source':doc['audit'],'selection':doc['selection'],'replay':doc['replay_audit'],'r26d_reference_union':union_audit,'candidate_reference_research':reports,'r26e_sample_dependencies':dedup,'candidate_numerical_passes':sum(r['status']=='PASS_R26_NUMERICAL_REFERENCE_RESEARCH' for r in reports),'research_only':True,'production_proofs_created':0,'bet_authority':0}
+    return {'status':'R26C_PERSISTED_RESEARCH_REUSED','receipt':receipt,'receipt_resolution':mode,'source':doc['audit'],'selection':doc['selection'],'replay':doc['replay_audit'],'r26d_reference_union':union_audit,'r26j_crosswalk_overlay':overlay_audit,'candidate_reference_research':reports,'r26e_sample_dependencies':dedup,'candidate_numerical_passes':sum(r['status']=='PASS_R26_NUMERICAL_REFERENCE_RESEARCH' for r in reports),'research_only':True,'production_proofs_created':0,'bet_authority':0}
 
 
 def _v55_r26g_bigal_historical_samples(histories,games,stage1_matches,reference_union,original_refs,*,conflict_teams=()):
@@ -12893,7 +13006,7 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals,r26f_bundle=r7_bundle,r26f_recipe_audit=recipe_audit)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R26I_PHASE1_IDENTITY_AND_PAIRED_PERSPECTIVE'
+        qualification['backend_revision']='R26J_EXACT_LIVE_REFERENCE_GRADING'
         try:
             qualification['r26b_source_catalog']=_v55_r26b_catalog_receipt(gcs,bucket,_v55_r26b_source_catalog(bucket,doc.get('source_sha256') or {}),publish=True)
         except Exception as exc:
@@ -12956,6 +13069,10 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             reference_receipts={'r7':r7_audit.get('receipt'),'totals_overlay':overlay_audit.get('receipt'),
                 'r9_market':r9_audit.get('receipt'),'model_recipe':recipe_audit.get('oof_receipt'),
                 'miner_library':receipts['CURRENT_EXECUTABLE_MINER']})
+        if os.getenv('NCAAF_V55_R26J_LIVE_GRADING','1')=='1':
+            try:qualification['r26j_live_grading']=_v55_r26j_persist_live_grades(gcs,bucket,r4_candidates,qualification,verified_quotes,at=at)
+            except Exception as exc:qualification['r26j_live_grading']={'status':'HOLD_R26J_LIVE_GRADE_PERSISTENCE','error':type(exc).__name__+':'+str(exc)[:300],'bet_authority':0}
+
         direct=qualification['r18_direct_historical_qualification']
         eligible=[r for r in direct['systems'] if r['live_definition_linked'] and r['status']=='REFERENCE_STATISTICALLY_QUALIFIED']
         proof_index={(r['family'],r['system_id'],r['market']):r for r in qualification['systems']}

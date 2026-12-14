@@ -11996,3 +11996,45 @@ def v55_r26i_compare_historical_pair_votes(decisions,crosswalk,fixtures,raw_game
             else:reason=status
         w[reason]+=1;compared[reason]+=1
     return {'status':'R26I_HISTORICAL_PAIRED_VOTES_COMPARED','games':len(keys),'by_market':by_market,'original_decision_comparison':dict(compared),'windows':[{'market':m,'season':y,'rule_id':sid,'counts':dict(c)} for (m,y,sid),c in sorted(windows.items())],'selected_sample_only':True,'original_population_membership_certified':False,'historical_feature_vintage_certified':False,'bet_authority':0}
+
+
+def v55_r26j_same_contract_overlay(histories,row_verified,existing,baseline_rows,new_rows,exact_rules):
+    """Only bridge independently regraded R26I rows that corroborate the exact
+    current saved rule occurrence and its independent R7 grade check. R26H-only
+    records are not restored by assumption. No old receipt is overwritten.
+    Conflicting new rows are isolated at physical rule/game key and source key.
+    This supplies reference evidence only, not selection or vintage proof.
+    """
+    from collections import Counter,defaultdict
+    fields=('market','rule_id','season','game_id','side','line','grade','anchor','aligned_home_contract')
+    baseline=defaultdict(set);incoming=defaultdict(list);source_keys=defaultdict(set)
+    for raw in baseline_rows:
+        if len(raw)!=len(fields):raise ValueError('R26J_BAD_R26H_RECORD')
+        r=dict(zip(fields,raw));k=(r['market'],r['rule_id'],int(r['season']),str(r['game_id']))
+        baseline[k].add(tuple(r[f] for f in fields[4:]))
+    for r in new_rows:
+        k=(r['market'],r['rule_id'],int(r['season']),str(r['game_id']))
+        incoming[k].append(r)
+        source_keys[k[:3]+(str(r['source_game_id']),)].add(k)
+    merged={o:dict(v) for o,v in existing.items()};added=defaultdict(dict);counts=Counter();conflicts=[]
+    for k,rs in incoming.items():
+        m,sid,y,g=k;o=('SYSTEM_MINER',sid,m);hk=(y,g)
+        values={tuple(r[f] for f in fields[4:]) for r in rs}
+        source_conflict=any(len(source_keys[k[:3]+(str(r['source_game_id']),)])!=1 for r in rs)
+        if len(rs)!=1 or len(values)!=1 or source_conflict or (k in baseline and baseline[k]!=values):
+            counts['CONFLICTING_OR_DUPLICATE_REGRADES']+=len(rs)
+            if len(conflicts)<30:conflicts.append(list(k))
+            continue
+        r=rs[0];v=(r['side'],r['line'],r['grade'])
+        if not (2013<=y<=2025 and (m,sid) in exact_rules and r.get('aligned_home_contract') is True and r.get('identity_status') in ('MATCHED_PINNED_CANONICAL','MATCHED_CFBD_RAW_ONLY')):
+            counts['DIFFERENT_OR_UNVERIFIED_CONTRACT']+=1;continue
+        if m not in ('spreads','totals'):
+            counts['MONEYLINE_PRICE_SCOPE_NOT_INFERRED']+=1;continue
+        if histories.get(o,{}).get(hk)!=v or row_verified.get(o,{}).get(hk)!=v:
+            counts['NO_EXACT_CURRENT_SAVED_AND_VERIFIED_OCCURRENCE']+=1;continue
+        if hk in merged.get(o,{}):
+            if merged[o][hk]!=v:counts['EXISTING_REFERENCE_CONFLICT']+=1
+            else:counts['ALREADY_CORROBORATED']+=1
+            continue
+        merged.setdefault(o,{})[hk]=v;added[o][hk]=v;counts['NEW_SAME_CONTRACT_REFERENCE']+=1
+    return merged,{'status':'R26J_SAME_CONTRACT_REFERENCE_ROWS_CONNECTED','counts':dict(counts),'prior_baseline_records':sum(map(len,baseline.values())),'new_receipt_records':len(new_rows),'baseline_only_keys_retained_in_immutable_source':sum(k not in incoming for k in baseline),'conflict_examples':conflicts,'added_reference_rows':sum(map(len,added.values())),'affected_systems':len(added),'previous_reference_rows_preserved':sum(map(len,existing.values())),'result_reference_rows':sum(map(len,merged.values())),'regression_hold_not_cleared':True,'whole_cohort_required':True,'selection_certified':False,'research_only':True,'bet_authority':0},dict(added)
