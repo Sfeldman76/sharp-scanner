@@ -12427,6 +12427,54 @@ def _v55_r26j_live_grade_rows(candidates,reference_reports,original_picks,quotes
     return {'schema':'R26J_LIVE_REFERENCE_GRADE_SNAPSHOT_V1','evaluated_at_utc':at.isoformat(),'history_receipt':history_receipt,'overlay_receipt':overlay_receipt,'counts':dict(counts),'by_family':{f:dict(v) for f,v in by_family.items()},'graded_candidates':len(rows),'numerically_passing_candidates':sum(any(l['numerical_pass'] for l in r['grade_lanes']) for r in rows),'distinct_passing_samples':len({l['sample_sha256'] for r in rows for l in r['grade_lanes'] if l['numerical_pass']}),'passing_candidates_with_15_minute_quote':sum(r['within_15_minute_quote_window'] and any(l['numerical_pass'] for l in r['grade_lanes']) for r in rows),'records':rows,'research_only':True,'bet_authority':0,'production_proofs_created':0}
 
 
+def _v55_r26j_individual_review(qualification, histories, proofs, recovery, signals):
+    """System-local review packets. Declared identity is not feature parity.
+    Never create approvals from reference statistics or omit losing rows.
+    Existing validated proofs are consumed independently by R4.
+    """
+    links={(r['family'],r['system_id'],r['market']):r for r in recovery.get('records',[])}
+    reviews={(r['family'],r['system_id'],r['market']):r for r in qualification.get('r26g_system_evidence_review',{}).get('systems',[])}
+    live=defaultdict(set)
+    for e in signals:
+        if not isinstance(e,dict) or e.get('producer')==V55_RECOVERED_MARKET_PRODUCER:continue
+        o=(family(e.get('source_family')),s(e.get('system_id')),market(e.get('market')))
+        d=s(e.get('frozen_definition_sha256'))
+        if len(d)==64:live[o].add(d)
+    rows=[]
+    for r in qualification.get('systems',[]):
+        o=(r['family'],r['system_id'],r['market']); h=histories.get(o,{})
+        link=links.get(o,{}); review=reviews.get(o,{}); p=proofs.get('|'.join(o))
+        expected=link.get('expected_live_definition_sha256'); observed=sorted(live[o]); holds=set(r.get('proof_holds',[]))
+        if not p:holds.add('NO_VALIDATED_SYSTEM_PROOF')
+        if not h or r.get('historical_occurrence_sha256')!=sha(_v55_r4_occurrence_rows(h)):holds.add('HISTORICAL_SAMPLE_IDENTITY_UNVERIFIED')
+        if not expected:holds.add('EXACT_LIVE_DEFINITION_UNLINKED')
+        if observed and observed!=[expected]:holds.add('CURRENT_CAPTURE_DEFINITION_MISMATCH')
+        ready=bool(p and r.get('historical_proof_ready') is True and not holds)
+        rows.append({'family':o[0],'system_id':o[1],'market':o[2],
+            'historical_occurrence_sha256':sha(_v55_r4_occurrence_rows(h)), 'historical_games':len(h),
+            'historical_review':review or None,'expected_live_definition_sha256':expected,
+            'observed_live_definition_sha256':observed,'identity_match_observed':bool(expected and observed==[expected]),
+            'live_feature_parity_attested_by_validated_proof':bool(ready and (p.get('live_recipe') or {}).get('feature_parity_ref')),
+            'historical_proof_ready':ready,'proof_sha256':sha(p) if p else None,
+            'statistical_screen':r.get('statistical_screen'), 'holds':sorted(holds),
+            'status':'VALIDATED_SYSTEM_PROOF_READY' if ready else 'HOLD_SYSTEM_SPECIFIC_EVIDENCE',
+            'bet_authority':0})
+    return {'schema':'R26J_INDIVIDUAL_QUALIFICATION_REVIEW_V1','systems':rows,
+        'systems_reviewed':len(rows),'validated_system_proofs_ready':sum(r['historical_proof_ready'] for r in rows),
+        'hold_counts':dict(Counter(h for r in rows for h in r['holds'])),
+        'no_new_approvals':True,'bet_authority':0}
+
+
+def _v55_r26j_persist_individual_review(gcs,bucket,qualification,histories,proofs,recovery,signals):
+    import gzip
+    doc=_v55_r26j_individual_review(qualification,histories,proofs,recovery,signals)
+    doc['history_receipt']=qualification.get('r26_historical_source_recovery',{}).get('receipt')
+    raw=gzip.compress(json.dumps(doc,sort_keys=True,separators=(',',':'),allow_nan=False).encode(),mtime=0)
+    digest=hashlib.sha256(raw).hexdigest()
+    receipt=_v55_r7_write_immutable(gcs,bucket,V55_R7_ROOT+'r26j_individual_review/'+digest+'.json.gz',raw,'application/gzip')
+    return {**doc,'receipt':receipt,'status':'PASS_R26J_INDIVIDUAL_REVIEW_PERSISTED'}
+
+
 def _v55_r26j_persist_live_grades(gcs,bucket,candidates,qualification,quotes,*,at):
     import gzip
     recovery=qualification.get('r26_historical_source_recovery',{})
@@ -13006,7 +13054,7 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals,r26f_bundle=r7_bundle,r26f_recipe_audit=recipe_audit)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R26J_EXACT_LIVE_REFERENCE_GRADING'
+        qualification['backend_revision']='R26J2_LIVE_GRADING_AND_INDIVIDUAL_QUALIFICATION'
         try:
             qualification['r26b_source_catalog']=_v55_r26b_catalog_receipt(gcs,bucket,_v55_r26b_source_catalog(bucket,doc.get('source_sha256') or {}),publish=True)
         except Exception as exc:
@@ -13069,6 +13117,8 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             reference_receipts={'r7':r7_audit.get('receipt'),'totals_overlay':overlay_audit.get('receipt'),
                 'r9_market':r9_audit.get('receipt'),'model_recipe':recipe_audit.get('oof_receipt'),
                 'miner_library':receipts['CURRENT_EXECUTABLE_MINER']})
+        try:qualification['r26j_individual_qualification']=_v55_r26j_persist_individual_review(gcs,bucket,qualification,histories,proofs,recovery,signals)
+        except Exception as exc:qualification['r26j_individual_qualification']={'status':'HOLD_R26J_INDIVIDUAL_REVIEW','error':type(exc).__name__+':'+str(exc)[:300],'bet_authority':0}
         if os.getenv('NCAAF_V55_R26J_LIVE_GRADING','1')=='1':
             try:qualification['r26j_live_grading']=_v55_r26j_persist_live_grades(gcs,bucket,r4_candidates,qualification,verified_quotes,at=at)
             except Exception as exc:qualification['r26j_live_grading']={'status':'HOLD_R26J_LIVE_GRADE_PERSISTENCE','error':type(exc).__name__+':'+str(exc)[:300],'bet_authority':0}
