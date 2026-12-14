@@ -8339,6 +8339,39 @@ def _v55_r21_compact_qualification(history, shadow):
         'scored_games':shadow.get('scored_games',0)}
 
 
+# R26J2 publication hotfix: project only the fields consumed by the existing
+# R21/R22 dashboard readers. The full audit and immutable research receipts
+# remain untouched. No candidate selection, qualification or authority changes.
+def _v55_r26j2_board_candidate(c):
+    def pick(obj, keys):
+        return {k:obj[k] for k in keys if k in obj} if isinstance(obj,dict) else None
+    screen_keys=('wins','losses','pushes','posterior_prob','pass','reason','baseline_rate','participating_seasons')
+    ev_keys=('repriced_roi','repriced_lower_roi','win_probability','push_probability','lose_probability','conditional_win_probability','conditional_win_lower_80','wins','losses','pushes','n')
+    out=pick(c,('market','side','book','line','odds','quote_observed_at_utc','kickoff_utc','components','status','eligible','holds'))
+    out['historical_price_screen']=pick(c.get('historical_price_screen'),screen_keys)
+    out['expected_current_return']=pick(c.get('expected_current_return'),ev_keys)
+    diag=c.get('r6_reference_diagnostic') or {}
+    out['r6_reference_diagnostic']=pick(diag,('status','sample_sha256','sample_games','research_only','bet_authority'))
+    out['r6_reference_diagnostic']['screen']=pick(diag.get('screen'),screen_keys)
+    # Keep the direct screen status and its complete hold list for R21/R22.
+    out['r18_direct_reference_qualification']=pick(c.get('r18_direct_reference_qualification'),('status','holds','historical_reference_sample_sha256','research_only','bet_authority'))
+    # The lane-by-lane details already live in the immutable grading receipt
+    # and the full audit. Keep only a count and the connection status here.
+    live=c.get('r26j_live_grade')
+    if isinstance(live,dict):
+        out['r26j_live_grade']=pick(live,('status','connection_holds','research_only','bet_authority','production_eligibility_unchanged'))
+        lanes=live.get('lanes') or []
+        out['r26j_live_grade']['lane_count']=len(lanes)
+        out['r26j_live_grade']['numerical_pass_count']=sum(l.get('numerical_pass') is True for l in lanes)
+    return out
+
+
+def _v55_r26j2_board_forecast(f):
+    out={k:f.get(k) for k in ('market','side','book','quoted_line','quoted_odds','quote_observed_at_utc','oldest_pair_quote_observed_at_utc','brain_signal_families')}
+    out['models']={brain:{k:model.get(k) for k in ('predicted_home_margin_or_total','shadow_probability','shadow_ev_per_unit')} for brain,model in (f.get('models') or {}).items()}
+    return out
+
+
 def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None):
     """Explicit research publication; no wager or authority promotion.
 
@@ -8365,20 +8398,25 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None):
     bygame=defaultdict(list)
     for c in (history or {}).get('r4_candidates',[]):
         if not isinstance(c,dict):continue
-        bygame[s(c.get('game_id'))].append({k:c.get(k) for k in ('market','side','book','line','odds','quote_observed_at_utc','kickoff_utc','components','status','eligible','holds','historical_price_screen','expected_current_return','r6_reference_diagnostic','r18_direct_reference_qualification','r26j_live_grade')})
+        bygame[s(c.get('game_id'))].append(_v55_r26j2_board_candidate(c))
     forecasts=defaultdict(list)
     for f in shadow.get('records',[]):
-        forecasts[s(f.get('game_id'))].append({k:f.get(k) for k in ('market','side','book','quoted_line','quoted_odds','quote_observed_at_utc','oldest_pair_quote_observed_at_utc','models','brain_signal_families')})
+        forecasts[s(f.get('game_id'))].append(_v55_r26j2_board_forecast(f))
     display_rows=[]
     for r in rows:
         if r.get('V55_Bet_Decision') in ('BET','STRONG BET'):raise RuntimeError('R21_RESEARCH_ROW_HAS_BET_ACTION')
         for c in json.loads(r.get('V55_Unified_Candidates_JSON') or '[]'):
             if c.get('bet_authority'):raise RuntimeError('R21_RESEARCH_CANDIDATE_AUTHORITY_NONZERO')
         display={k:v for k,v in r.items() if k not in ('V55_ML_Full_History_Shadow_JSON','V55_Current_Pick_Historical_Grades_JSON','V55_R21_Historical_Candidates_JSON')}
-        display['V55_R21_Historical_Candidates_JSON']=json.dumps(bygame.get(s(r.get('Game_ID') or r.get('game_id')),[]),sort_keys=True,allow_nan=False,default=str)
-        display['V55_R22_Forecasts_JSON']=json.dumps(forecasts.get(s(r.get('Game_ID') or r.get('game_id')),[]),sort_keys=True,allow_nan=False,default=str)
+        display['V55_R21_Historical_Candidates_JSON']=json.dumps(bygame.get(s(r.get('Game_ID') or r.get('game_id')),[]),sort_keys=True,separators=(',',':'),allow_nan=False,default=str)
+        display['V55_R22_Forecasts_JSON']=json.dumps(forecasts.get(s(r.get('Game_ID') or r.get('game_id')),[]),sort_keys=True,separators=(',',':'),allow_nan=False,default=str)
         display_rows.append(display)
     frame=pd.DataFrame(display_rows)
+    # Use the board publisher's actual serialization to measure the projected
+    # payload before publishing. Keep the original 8 MB and atomicity guards.
+    display_bytes=len(frame.copy().replace([float('inf'),-float('inf')],None).to_json(orient='records',date_format='iso',date_unit='ms').encode('utf-8'))
+    compact['r26j2_display_projection']={'schema':'R26J2_COMPACT_DISPLAY_V1','payload_bytes':display_bytes,'historical_candidate_rows':sum(map(len,bygame.values())),'forecast_rows':sum(map(len,forecasts.values())),'full_evidence_in_audit_and_receipts':True,'candidate_truncation':False}
+    print('[NCAAF-V55-R26J2-BOARD-PROJECTION] '+json.dumps(compact['r26j2_display_projection'],sort_keys=True))
     return publish_dataframe(frame,compact,bq_client=client,publication_type='MARKET_REFRESH')
 
 
@@ -13124,7 +13162,7 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals,r26f_bundle=r7_bundle,r26f_recipe_audit=recipe_audit)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R26K_UNIFIED_QUALIFICATION_GRADING_HANDOFF'
+        qualification['backend_revision']='R26K1_UNIFIED_HANDOFF_COMPACT_PUBLICATION'
         try:
             qualification['r26b_source_catalog']=_v55_r26b_catalog_receipt(gcs,bucket,_v55_r26b_source_catalog(bucket,doc.get('source_sha256') or {}),publish=True)
         except Exception as exc:
