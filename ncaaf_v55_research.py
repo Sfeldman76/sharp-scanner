@@ -11604,6 +11604,84 @@ def v55_power_publish(storage_client,bucket,artifact):
     return v55_power_load(storage_client,bucket)
 
 
+
+
+# R26H: original selected-side contract. Never reinterpret a saved side as
+# a current home-anchored firing; the original generator votes by source row.
+def v55_r26h_original_vote(market, direction, rows):
+    if market not in ('spreads','totals','h2h') or direction not in ('PLAY_ON','FADE'):
+        raise ValueError('R26H_INVALID_VOTE_CONTRACT')
+    if len(rows) not in (1,2) or len({r[0] for r in rows})!=len(rows) or any(r[0] not in ('HOME','AWAY') for r in rows):
+        return None,'UNVERIFIED_SOURCE_ROW_MEMBERSHIP'
+    if any(type(r[1]) is not bool for r in rows):return None,'UNKNOWN_PREDICATE'
+    votes=set()
+    for side,fired in rows:
+        if not fired:continue
+        if market=='totals':votes.add('OVER' if direction=='PLAY_ON' else 'UNDER')
+        else:votes.add(side if direction=='PLAY_ON' else {'HOME':'AWAY','AWAY':'HOME'}[side])
+    return (next(iter(votes)),'SELECTED') if len(votes)==1 else (None,'CONFLICT_ABSTAIN' if votes else 'NO_FIRE')
+
+
+def v55_r26h_original_window_evidence(files, rules, native, fixtures, reference_rows):
+    """Regrade the original *entire* selected windows, independently of current
+    home-anchored replay. No outcome-dependent subset or orientation choice.
+    Original row membership/atom values are not inferred from the selected side.
+    """
+    windows=v55_r26_original_selection_records(files,rules)
+    frozen={}; exact={tuple(k) for k in windows['rule_identity_reconciliation']['exact_rule_keys']}
+    for r in _csv_bytes(files['season_forward_frozen_rules_v5.csv']):
+        m,y,sid=r['market'],int(r['test_season']),r['rule_id'];key=(m,y,sid)
+        expected='UNIFIED-'+hashlib.sha256(json.dumps((m.lower(),r['direction'].upper(),tuple(sorted(r['condition_atoms'].split(' AND '))))).encode()).hexdigest()[:24].upper()
+        if key in frozen or sid!=expected:raise ValueError('R26H_FROZEN_FINGERPRINT_OR_DUPLICATE')
+        frozen[key]=r
+    refs=defaultdict(set)
+    for r in reference_rows:
+        if r.get('stage1_identity_and_final_match') and r.get('field') in ('spread_open','total_open'):
+            refs[(int(r['season']),str(r['game_id']),r['field'])].update(v for _,v in r['provider_values'] if num(v) is not None)
+    seen=set(); counts=defaultdict(Counter); records=[]; samples=defaultdict(dict); conflicts=set()
+    for r in _csv_bytes(files['retrospective_game_decision_ledger_v5.csv']):
+        m,y,sid=r['market'],int(r['test_season']),r['rule_id'];key=(m,y,sid); f=frozen.get(key)
+        ident=(*key,r['source_game_id']); side=r['rule_decision_side']; direction=r['direction']; c=counts[key]
+        if ident in seen or not f or not 2013<=y<=2025 or direction!=f['direction'] or not yes(r['rule_selected_before_test_year']):raise ValueError('R26H_ORIGINAL_WINDOW_MEMBERSHIP_INVALID')
+        seen.add(ident);c['original']+=1
+        home_side=('OVER' if direction=='PLAY_ON' else 'UNDER') if m=='totals' else ('HOME' if direction=='PLAY_ON' else 'AWAY')
+        if side not in (('OVER','UNDER') if m=='totals' else ('HOME','AWAY')):raise ValueError('R26H_ORIGINAL_SIDE_INVALID')
+        c['different_home_contract']+=int(side!=home_side)
+        anchor=None if m=='totals' else side if direction=='PLAY_ON' else {'HOME':'AWAY','AWAY':'HOME'}[side]
+        gid=native.get((y,r['source_game_id']));k=(y,str(gid)); g=fixtures.get(k);line=num(r['archived_market_open_price_unverified']); reason=None
+        if not g or g['date']!=r['kickoff_date_unverified'][:10]:reason='CANONICAL_IDENTITY_OR_DATE_UNMATCHED'
+        elif m=='h2h':line=None
+        elif m=='totals':
+            if line is None or line not in refs.get((*k,'total_open'),set()):reason='OPEN_TOTAL_NOT_CORROBORATED'
+        elif m=='spreads':
+            # Source generator exports a home-preferred row (singletons may be away).
+            # Only independently corroborated orientation is accepted; grade is not used to choose.
+            options={line,-line} if line is not None else set()
+            possible=options & refs.get((*k,'spread_open'),set())
+            if g.get('open_spread') is not None and g['open_spread'] in options:possible.add(g['open_spread'])
+            if len(possible)!=1:reason='OPEN_SPREAD_ORIENTATION_UNVERIFIED'
+            else:line=next(iter(possible))*(1 if side=='HOME' else -1)
+        if reason is None:
+            calculated=grade(m,side,line,g['hp'],g['ap'])
+            if calculated!=r['retrospective_rule_result'] or calculated not in ('WIN','LOSS','PUSH'):reason='GRADE_NOT_RECONCILED'
+        if reason is None:
+            c['grade_verified']+=1;c['different_contract_grade_verified']+=int(side!=home_side)
+            origin=(m,sid);v=(side,line,calculated)
+            if k in samples[origin]:conflicts.add((origin,k))
+            samples[origin][k]=v
+            records.append([m,sid,y,str(gid),side,line,calculated,anchor,side==home_side])
+        else:c[reason]+=1
+    if conflicts:raise ValueError('R26H_CANONICAL_SAMPLE_COLLISION')
+    reports=[]
+    for (m,y,sid),r in sorted(frozen.items()):
+        c=counts[m,y,sid]
+        if c['original']!=int(r['test_unique_games']):raise ValueError('R26H_WINDOW_COUNT_MISMATCH')
+        reports.append({'market':m,'rule_id':sid,'season':y,'current_definition_exact':(m,sid) in exact,'counts':dict(c),'complete_original_grade_window':bool(c['original']) and c['grade_verified']==c['original'],'original_row_membership_verified':False,'selection_certified':False})
+    totals=Counter()
+    for c in counts.values():totals.update(c)
+    return {'status':'R26H_ORIGINAL_SELECTED_SIDE_WINDOWS_REVIEWED','windows':reports,'totals':dict(totals),'original_frozen_rule_fingerprints':len(frozen),'original_unique_decisions':len(seen),'original_selection_summary':windows,'records':records,'source_row_membership_certified':False,'selection_certified':False,'bet_authority':0}
+
+
 if __name__=='__main__':raise SystemExit(main())
 
 
