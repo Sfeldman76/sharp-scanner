@@ -1311,7 +1311,7 @@ def v55_validate_rolling_folds(folds, by_season, frozen_definition_sha256):
 
 
 
-def v55_assemble_existing_qualification_fragments(documents, history_keys, *, allow_direct_price=False, allow_singleton_dependency=False):
+def v55_assemble_existing_qualification_fragments(documents, history_keys, *, allow_direct_price=False, allow_singleton_dependency=False, allow_partial_model_validation=False):
     """Join reviewed proof fields already stored across pinned original research.
 
     The caller has checked source bytes against saved receipts. Each piece must
@@ -1366,7 +1366,11 @@ def v55_assemble_existing_qualification_fragments(documents, history_keys, *, al
         if not allow_singleton_dependency:common+=('source_independence_audit',)
         if not allow_direct_price:common+=('reference_repricing_audit',)
         if not all(isinstance(rec.get(f),dict) for f in common):continue
-        if rec['validation_type']=='HISTORICAL_FULL_RECORD' and not isinstance(rec.get('historical_validation_audit'),dict):continue
+        if rec['validation_type']=='HISTORICAL_FULL_RECORD' and not isinstance(rec.get('historical_validation_audit'),dict):
+            # R26L: preserve an explicitly reviewed, exact-identity CORE/STAT
+            # fragment for the existing R25 matrix/OOF completion path. The
+            # downstream proof validator still rejects any uncompleted record.
+            if not (allow_partial_model_validation and rec['family'] in ('CORE','STAT') and rec['market'] in ('spreads','totals') and rec['system_id']==('OOF_TOTAL_DIRECTION_V1' if rec['market']=='totals' else 'OOF_MARGIN_DIRECTION_V1')):continue
         if rec['validation_type']=='INDEPENDENT_ROLLING_FOLDS' and not isinstance(rec.get('rolling_folds'),list):continue
         out[key]=rec
     return out,{'assembled_records':len(out),'source_documents_by_system':{k:sorted(sources[k]) for k in out},'conflicting_systems':sorted(conflicts)}

@@ -1476,6 +1476,8 @@ def normalize_v55_producer_events(raw_events, board_rows, qualified_registry, *,
                 out[-1]['r20_exact_builtin_research_rule']=True
         if pathi_key:
             out[-1]['trigger_opening_spread']=opener
+        if fam in ('PATHI','BIG_AL'):
+            out[-1]['r26l_expert_trigger']={'signal_field':rule.get('signal'),'rule_direction':rule.get('direction'),'trigger_side_line':num(e.get('Observed_Spread'))}
     return out,{'status':'PROSPECTIVE_RULE_FIRINGS_PREPARED' if out else 'NO_VERIFIED_PROSPECTIVE_RULE_FIRINGS',
                 'prepared':len(out),'by_brain':dict(Counter(e['source_family'] for e in out)),
                 'holds':dict(holds),'legacy_miner_used':False,
@@ -6641,7 +6643,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                 prepared.append({**quote_fields,'source_family':'SYSTEM_MINER','system_id':rule['rule_id'],
                     'evidence_family_key':dep,'independence_group':dep,
                     'frozen_definition_sha256':sha((digest,rule['rule_id'])),
-                    'rule_registry_sha256':digest,'signal_observed_at_utc':at.isoformat(),
+                    'rule_registry_sha256':digest,'r26l_trigger_atoms':list(rule['atoms']),'signal_observed_at_utc':at.isoformat(),
                     'direction_verified':True,'original_event_created_prospectively':True,
                     'prospective_evaluation_after_quote':True,'producer':V55_LIBRARY_MINER_PRODUCER,
                     **({'opponent_adjusted_ypp_provenance':feature_provenance} if feature_provenance else {}),
@@ -8372,7 +8374,120 @@ def _v55_r26j2_board_forecast(f):
     return out
 
 
-def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None):
+def _v55_r26l_display_opinions(rows, history, shadow, events, *, now):
+    """Display-only shortlist, exact original event + exact paired quote.
+
+    No ranking here can change a production decision. One opinion per game/market;
+    reference and forecast metrics remain separately labeled. Research conflicts
+    are reported rather than counted as independent confirmations.
+    """
+    at=clock(now)
+    q=(history or {}).get('r4_qualification') or {}
+    picks=(q.get('r16_unified_handoff') or {}).get('picks') or []
+    links={(x['family'],x['system_id'],x['market']):x for x in (q.get('r5_recovered_history_links') or {}).get('records',[])}
+    review={(x['family'],x['system_id'],x['market']):x for x in (q.get('r20_original_evidence_review') or {}).get('systems',[])}
+    current={}; collisions=set()
+    for f in shadow.get('records',[]):
+        k=(_v55_r4_quote_key(f,proposal=True),clock(f.get('kickoff_utc')))
+        qt=k[0][-1]; oldest=clock(f.get('oldest_pair_quote_observed_at_utc')); kick=k[1]
+        if not (at and qt and oldest and kick and oldest<=qt<=at<kick and at-oldest<=V55_EXECUTION_QUOTE_MAX_AGE):continue
+        if k in current and current[k]!=f:collisions.add(k)
+        current[k]=f
+    evindex={}; conflicts=set()
+    for e in events or []:
+        if not isinstance(e,dict):continue
+        ref=s(e.get('signal_capture_ref')); o=(family(e.get('source_family')),s(e.get('system_id')),market(e.get('market')))
+        k=(_v55_r4_quote_key(e),clock(e.get('kickoff_utc')))
+        observed=clock(e.get('signal_observed_at_utc'))
+        if (not ref or k not in current or k in collisions or not observed or not k[0][-1]<=observed<=at<k[1]
+            or not truth(e.get('direction_verified')) or not truth(e.get('original_event_created_prospectively'))
+            or not s(e.get('quote_capture_ref')) or not s(e.get('frozen_definition_sha256'))):continue
+        z=(k,o,ref)
+        if z in evindex and evindex[z]!=e:conflicts.add(z)
+        evindex[z]=e
+    options=defaultdict(list); seen=set()
+    def n(v, fallback=-1e9):
+        value=num(v);return fallback if value is None else value
+    def why(e,o,link):
+        f,sid,m=o; parts=[]
+        if f=='SYSTEM_MINER':
+            atoms=e.get('r26l_trigger_atoms')
+            if not atoms and link.get('expected_live_definition_sha256')==e.get('frozen_definition_sha256'):atoms=link.get('frozen_atoms')
+            if atoms:parts.append('All frozen conditions true: '+', '.join(map(str,atoms)))
+            else:parts.append('Original Miner firing recorded; exact condition detail unavailable in capture')
+        elif f in ('CORE','STAT'):
+            point=num(e.get('predicted_home_margin_or_total'))
+            if point is not None:parts.append(('Projected combined score ' if m=='totals' else 'Projected home margin ')+f'{point:.2f}; observed line '+str(e.get('line')))
+            parts.append('Executed '+sid+'; individual feature attribution not recorded')
+        elif f=='PATHI':
+            opener=e.get('trigger_opening_spread')
+            parts.append('Recorded trigger-side opener '+str(opener)+'; selected-side spread '+str(e.get('line')) if opener is not None else 'Original Pathi firing; opener/condition values unavailable in capture')
+        elif f=='PREDICTION_TRACKER':
+            parts.append('Home margin '+str(e.get('forecast_home_margin'))+'; '+str(e.get('available_component_count'))+' rating sources')
+            parts.append(', '.join(f'{k}={v}' for k,v in (e.get('forecast_components') or {}).items() if v is not None))
+        elif f=='MARKET_RICH':
+            parts.append('Observed inputs: '+', '.join(f'{k}={v}' for k,v in (e.get('model_input_values') or {}).items()))
+            if e.get('missing_features'):parts.append('Missing: '+', '.join(e['missing_features']))
+        else:
+            trigger=e.get('r26l_expert_trigger') or {}
+            parts.append(('Evaluated '+str(trigger.get('signal_field'))+'; direction '+str(trigger.get('rule_direction'))+'; trigger-side spread '+str(trigger.get('trigger_side_line'))) if trigger else 'Original '+f+' rule firing; detailed condition values not retained in capture')
+        return '; '.join(p for p in parts if p)
+    for p in picks:
+        o=(p.get('source_family'),p.get('system_id'),p.get('market')); k=(_v55_r4_quote_key(p),clock(p.get('kickoff_utc')))
+        z=(k,o,s(p.get('signal_capture_ref'))); e=evindex.get(z)
+        if not e or z in conflicts or z in seen:continue
+        seen.add(z); f=current[k]; link=links.get(o,{})
+        grade=p.get('r26j_live_grade') or {}; lanes=[]
+        if grade.get('status')=='R26J_LIVE_REFERENCE_GRADED':
+            # Pick a provenance lane before inspecting its performance. Do not
+            # shop among alternative retrospective samples for the largest EV.
+            precedence={'R18_PINNED_DIRECT_REFERENCE':0,'ORIGINAL_SAVED_EXACT_REFERENCE':1,
+                        'R9_ARCHIVED_MONEYLINE_PRICE_BAND':0,'R26_FROZEN_RULE_RETROSPECTIVE':2}
+            available=[a for a in grade.get('lanes',[]) if a.get('mode') in precedence and a.get('hypothetical_current_price_return') and len(s(a.get('sample_sha256')))==64]
+            if available:
+                priority=min(precedence[a['mode']] for a in available)
+                primary=[a for a in available if precedence[a['mode']]==priority]
+                if len({a['sample_sha256'] for a in primary})==1:
+                    lane=sorted(primary,key=lambda a:str(a['mode']))[0]
+                    metrics=lane.get('hypothetical_current_price_return') or {};screen=lane.get('screen') or {}
+                    if lane.get('numerical_pass') is True and n(metrics.get('repriced_roi'))>0 and n(metrics.get('repriced_lower_roi'))>0:
+                        lanes.append((lane,metrics,screen))
+        # Do not choose a losing/failed historical screen as the best opinion.
+        # Fallback: actual CORE/STAT point-direction with positive exact-quote model EV.
+        model=(f.get('models') or {}).get(o[0]) or {}
+        model_p=num(model.get('shadow_probability')); model_ev=num(model.get('shadow_ev_per_unit'))
+        # A forecast is a separate estimate, not the historical repricing probability.
+        if o[0] not in ('CORE','STAT') or num(e.get('forecast_probability')) is None or model_p is None or abs(model_p-num(e.get('forecast_probability')))>1e-5:
+            model_p=model_ev=None
+        if lanes:
+            lane,metrics,screen=max(lanes,key=lambda x:(n(x[1].get('repriced_lower_roi')),n(x[2].get('posterior_prob')),n(x[1].get('n')),str(x[0].get('mode'))))
+            rank=(2,n(metrics.get('repriced_lower_roi')),n(screen.get('posterior_prob')),n(metrics.get('n')),n(metrics.get('repriced_roi')))
+            basis='Passing historical reference screen'; mode=lane.get('mode'); sample=lane.get('sample_sha256')
+        elif model_ev is not None and model_ev>0 and model_p is not None and 0<model_p<1:
+            metrics={};screen={};rank=(1,model_ev,model_p,0,0);basis='Point forecast only — historical screen not passed';mode=None;sample=None
+        else:continue
+        key=k[0]; holds=sorted(set((p.get('qualification_holds') or [])+(review.get(o,{}).get('direct_review_holds') or [])))
+        w=metrics.get('wins',screen.get('wins'));l=metrics.get('losses',screen.get('losses'));push=metrics.get('pushes',screen.get('pushes'))
+        rec={'market':key[1],'side':key[2],'book':key[3],'line':key[4],'odds':key[5],'quote_utc':key[6].isoformat(),'oldest_quote_utc':f['oldest_pair_quote_observed_at_utc'],'kickoff_utc':k[1].isoformat(),
+            'brain':o[0],'system':o[1],'why':why(e,o,link),'definition_sha256':e['frozen_definition_sha256'],'signal_capture_ref':z[2],
+            'basis':basis,'historical_lane':mode,'sample_sha256':sample,'wins':w,'losses':l,'pushes':push,'sample_games':metrics.get('n'),
+            'posterior':screen.get('posterior_prob'),'posterior_baseline':screen.get('baseline_rate'),
+            'reference_return':metrics.get('repriced_roi'),'reference_lower_return':metrics.get('repriced_lower_roi'),
+            'reference_win_probability':metrics.get('win_probability'),'model_probability':model_p,'model_ev':model_ev,
+            'holds':holds,'decision':'UNCERTIFIED','bet_authority':0,'evidence_group':s(e.get('evidence_family_key'))}
+        options[key[0],key[1]].append((rank,rec))
+    out=defaultdict(list)
+    for (gid,m),opts in sorted(options.items()):
+        rank,best=max(opts,key=lambda x:(x[0],x[1]['brain'],x[1]['system'],x[1]['book'],x[1]['signal_capture_ref']))
+        supported=[r for rr,r in opts if rr[0]==2]
+        same=[r for r in supported if r['side']==best['side']];opp=[r for r in supported if r['side']!=best['side']]
+        best=dict(best, supporting_brains=sorted({r['brain'] for r in same if r['brain']!=best['brain']}), opposing_brains=sorted({r['brain'] for r in opp}),
+            support_independence_certified=False,decision='PASS — CONFLICT' if opp else 'UNCERTIFIED')
+        out[gid].append(best)
+    return dict(out)
+
+
+def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,events=(),now=None):
     """Explicit research publication; no wager or authority promotion.
 
     The COMPLETE marker is written by the existing board publisher only after
@@ -8402,6 +8517,7 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None):
     forecasts=defaultdict(list)
     for f in shadow.get('records',[]):
         forecasts[s(f.get('game_id'))].append(_v55_r26j2_board_forecast(f))
+    opinions=_v55_r26l_display_opinions(rows,history,shadow,events,now=now or datetime.now(timezone.utc))
     display_rows=[]
     for r in rows:
         if r.get('V55_Bet_Decision') in ('BET','STRONG BET'):raise RuntimeError('R21_RESEARCH_ROW_HAS_BET_ACTION')
@@ -8409,12 +8525,15 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None):
             if c.get('bet_authority'):raise RuntimeError('R21_RESEARCH_CANDIDATE_AUTHORITY_NONZERO')
         display={k:v for k,v in r.items() if k not in ('V55_ML_Full_History_Shadow_JSON','V55_Current_Pick_Historical_Grades_JSON','V55_R21_Historical_Candidates_JSON')}
         display['V55_R21_Historical_Candidates_JSON']=json.dumps(bygame.get(s(r.get('Game_ID') or r.get('game_id')),[]),sort_keys=True,separators=(',',':'),allow_nan=False,default=str)
+        display['V55_R26L_Opinions_JSON']=json.dumps(opinions.get(s(r.get('Game_ID') or r.get('game_id')),[]),sort_keys=True,separators=(',',':'),allow_nan=False,default=str)
         display['V55_R22_Forecasts_JSON']=json.dumps(forecasts.get(s(r.get('Game_ID') or r.get('game_id')),[]),sort_keys=True,separators=(',',':'),allow_nan=False,default=str)
         display_rows.append(display)
     frame=pd.DataFrame(display_rows)
     # Use the board publisher's actual serialization to measure the projected
     # payload before publishing. Keep the original 8 MB and atomicity guards.
     display_bytes=len(frame.copy().replace([float('inf'),-float('inf')],None).to_json(orient='records',date_format='iso',date_unit='ms').encode('utf-8'))
+    compact['r26l_opinion_rows']=sum(map(len,opinions.values()))
+    print('[NCAAF-V55-R26L-DECISION-BOARD] '+json.dumps({'opinion_rows':compact['r26l_opinion_rows'],'bet_authority':0},sort_keys=True))
     compact['r26j2_display_projection']={'schema':'R26J2_COMPACT_DISPLAY_V1','payload_bytes':display_bytes,'historical_candidate_rows':sum(map(len,bygame.values())),'forecast_rows':sum(map(len,forecasts.values())),'full_evidence_in_audit_and_receipts':True,'candidate_truncation':False}
     print('[NCAAF-V55-R26J2-BOARD-PROJECTION] '+json.dumps(compact['r26j2_display_projection'],sort_keys=True))
     return publish_dataframe(frame,compact,bq_client=client,publication_type='MARKET_REFRESH')
@@ -8449,7 +8568,7 @@ def _v55_r21_publish_from_completed_score(inputs, quotes, events, history, shado
     rows,audit=evaluate(boards,events,None,now=at,extra_quotes=valid_quotes,
         historical_candidates=(history or {}).get('r4_candidates',[]),allow_authority=False,r4_authority_ready=False)
     for r in rows:r['V55_R21_Priced_Game']=s(r.get('Game_ID')) in priced_ids
-    return _v55_r21_publish_research_rows(rows,audit,history,shadow,client=client)
+    return _v55_r21_publish_research_rows(rows,audit,history,shadow,client=client,events=events,now=at)
 
 def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,log_func=None):
     """Production scanner dispatch. ONE NCAAF authority/publisher.
@@ -8936,7 +9055,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     # Missing original signal capture cannot be published as a deceptively
     # complete candidate board. It is safe to show a source HOLD via logs.
     if mode=='RESEARCH_BOARD':
-        return _v55_r21_publish_research_rows(output,audit,r4_history,shadow,client=bq)
+        return _v55_r21_publish_research_rows(output,audit,r4_history,shadow,client=bq,events=signals,now=datetime.now(timezone.utc))
     if source_hold:
         log('[NCAAF-V55-TWO-ENGINE-LIVE-HOLD] '+str(source_hold))
         return {'status':'HOLD_NO_PUBLICATION','hold':source_hold,'authority':0}
@@ -10592,7 +10711,7 @@ def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, rec
     from ncaaf_v55_research import v55_assemble_existing_qualification_fragments
     linked={(r['family'],r['system_id'],r['market']):r.get('expected_live_definition_sha256') for r in recovery.get('records',[])}
     scope={'|'.join(o):(sha(_v55_r4_occurrence_rows(h)),linked.get(o)) for o,h in histories.items() if (verified or {}).get(o)==h}
-    assembled,assembly_audit=v55_assemble_existing_qualification_fragments(original_documents,scope,allow_direct_price=True,allow_singleton_dependency=True)
+    assembled,assembly_audit=v55_assemble_existing_qualification_fragments(original_documents,scope,allow_direct_price=True,allow_singleton_dependency=True,allow_partial_model_validation=True)
     conflicted.update(assembly_audit['conflicting_systems'])
     for k,p in assembled.items():
         if k not in conflicted and k not in recovered:
@@ -12556,7 +12675,7 @@ def _v55_r26j_individual_review(qualification, histories, proofs, recovery, sign
         if not p:holds.add('NO_VALIDATED_SYSTEM_PROOF')
         if not h or r.get('historical_occurrence_sha256')!=sha(_v55_r4_occurrence_rows(h)):holds.add('HISTORICAL_SAMPLE_IDENTITY_UNVERIFIED')
         if not expected:holds.add('EXACT_LIVE_DEFINITION_UNLINKED')
-        if observed and observed!=[expected]:holds.add('CURRENT_CAPTURE_DEFINITION_MISMATCH')
+        if expected and observed and observed!=[expected]:holds.add('CURRENT_CAPTURE_DEFINITION_MISMATCH')
         ready=bool(p and r.get('historical_proof_ready') is True and not holds)
         rows.append({'family':o[0],'system_id':o[1],'market':o[2],
             'historical_occurrence_sha256':sha(_v55_r4_occurrence_rows(h)), 'historical_games':len(h),
@@ -13162,7 +13281,7 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals,r26f_bundle=r7_bundle,r26f_recipe_audit=recipe_audit)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R26K1_UNIFIED_HANDOFF_COMPACT_PUBLICATION'
+        qualification['backend_revision']='R26L_EXPLAINED_RESEARCH_BOARD'
         try:
             qualification['r26b_source_catalog']=_v55_r26b_catalog_receipt(gcs,bucket,_v55_r26b_source_catalog(bucket,doc.get('source_sha256') or {}),publish=True)
         except Exception as exc:

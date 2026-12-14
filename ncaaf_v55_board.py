@@ -317,7 +317,7 @@ def read_published_latest(*, bq_client=None, max_market_age_minutes=180):
         frame["V55_Bet_Authority"]=0
         # Nested quote-bearing JSON was not included in the old stale mask.
         for col in ('V55_Unified_Candidates_JSON','V55_R21_Historical_Candidates_JSON',
-                    'V55_Current_Pick_Historical_Grades_JSON','V55_ML_Full_History_Shadow_JSON','V55_R22_Forecasts_JSON'):
+                    'V55_Current_Pick_Historical_Grades_JSON','V55_ML_Full_History_Shadow_JSON','V55_R22_Forecasts_JSON','V55_R26L_Opinions_JSON'):
             if col in frame.columns:frame[col]='[]'
         # Expired publications cannot retain seemingly active qualified votes.
         for col in ("Confirm_Count","Oppose_Count"):
@@ -3694,12 +3694,105 @@ def r22_research_detail_rows(frame, meta, *, now=None):
 
 def render_r22_published_board(st, frame, meta):
     import pandas as pd
-    render_r21_published_board(st,frame,meta)
-    forecasts,history=r22_research_detail_rows(frame,meta)
-    for label,rows,key in [('Current model forecasts — research',forecasts,'forecast'),('Historical system evidence — research',history,'history')]:
-        with st.expander(label,expanded=True):
-            if rows:
-                df=pd.DataFrame(rows)
-                st.dataframe(df,use_container_width=True,hide_index=True)
-                st.download_button('Download '+label,df.to_csv(index=False),file_name='ncaaf_r22_'+key+'.csv',mime='text/csv',key='r22_'+key)
-            else:st.caption('No current verified-price records available in this publication.')
+    return render_r26l_published_board(st,frame,meta)
+
+def r26l_decision_rows(frame, meta, *, now=None):
+    """Read only backend-ranked opinions. Never turn a research row into a bet."""
+    from ncaaf_v55_backend import V55_EXECUTION_QUOTE_MAX_AGE
+    from zoneinfo import ZoneInfo
+    at=now or _utcnow()
+    published=_timestamp(meta.get('published_at_utc'))
+    fresh=meta.get('publication_status')=='PASS' and not __import__('pandas').isna(published) and -5<=(at-published.to_pydatetime()).total_seconds()/60<=180
+    result=[]; details=[]
+    def time(x):
+        t=_timestamp(x);return None if __import__('pandas').isna(t) else t.to_pydatetime()
+    def percent(x):
+        v=_price(x);return f'{v:.1%}' if v is not None else '—'
+    def selection(r,m,side,line):
+        team=r.get('Home_Team') if side=='HOME' else r.get('Away_Team') if side=='AWAY' else side.title()
+        if not team or str(team).lower() in ('nan','none'):
+            away,_,home=str(r.get('Matchup') or '').partition(' @ ')
+            team=home if side=='HOME' else away if side=='AWAY' else side.title()
+        ln=_price(line)
+        return str(team)+(' ML' if m=='h2h' else (f' {ln:+g}' if m=='spreads' else f' {ln:g}') if ln is not None else '')
+    for r in frame.to_dict('records'):
+        kick=time(r.get('Game_Start_UTC'))
+        if not kick or kick<=at:continue
+        base={'Game time (ET)':kick.astimezone(ZoneInfo('America/New_York')).strftime('%a %b %d %I:%M %p'),'Game':str(r.get('Matchup') or '')}
+        auth=fresh and r.get('V55_Bet_Authority')==1 and r.get('V55_Bet_Decision') in ('BET','STRONG BET')
+        if auth:
+            q=time(r.get('Backend_Quote_Timestamp')); oldest=time(r.get('V55_Authority_Quote_Age_Basis_UTC'))
+            auth=bool(q and oldest and oldest<=q<=at<kick and at-oldest<=V55_EXECUTION_QUOTE_MAX_AGE)
+        auth_market=r.get('V55_Selected_Market') if auth else None
+        if auth:
+            result.append({**base,'Market':auth_market,'Best opinion':selection(r,auth_market,r.get('V55_Research_Selected_Side') or '',r.get('Current_Spread')),'Odds':r.get('Odds_American'),'Book':r.get('Backend_Quote_Book'),
+                'Brain':'Published qualified evidence','System':r.get('V55_Active_System_Names') or 'See qualified evidence','Why':'Backend authorized; see exact qualified evidence','Historical W-L-P':'—','Win %':'—','N':None,'Bayesian confidence':'—','Model probability':'—','Research EV':'—','Certified EV':percent(r.get('V55_Policy_EV')),'Support':r.get('Confirm_Families'),'Opposition':r.get('Oppose_Families'),'Decision':r['V55_Bet_Decision'],'Certification':'Certified'} )
+        try: opinions=json.loads(r.get('V55_R26L_Opinions_JSON') or '[]') if fresh else []
+        except (ValueError,TypeError):opinions=[]
+        seen=set()
+        for o in opinions if isinstance(opinions,list) else []:
+            if not isinstance(o,dict):continue
+            m=o.get('market');side=o.get('side');q=time(o.get('quote_utc'));old=time(o.get('oldest_quote_utc'))
+            if (m not in ('spreads','totals','h2h') or m==auth_market or m in seen or o.get('bet_authority')!=0 or o.get('decision') not in ('UNCERTIFIED','PASS — CONFLICT') or
+                side not in (('OVER','UNDER') if m=='totals' else ('HOME','AWAY')) or time(o.get('kickoff_utc'))!=kick or not (q and old and old<=q<=at<kick and at-old<=V55_EXECUTION_QUOTE_MAX_AGE) or
+                not _valid_american(o.get('odds')) or (m!='h2h' and _price(o.get('line')) is None) or not o.get('system') or not o.get('signal_capture_ref') or not o.get('definition_sha256')):continue
+            seen.add(m);w=_price(o.get('wins'));l=_price(o.get('losses'));p=_price(o.get('pushes'))
+            winpct=w/(w+l) if w is not None and l is not None and w+l else None
+            detail={**base,**o,'Pick':selection(r,m,side,o.get('line'))};details.append(detail)
+            result.append({**base,'Market':m,'Best opinion':detail['Pick'],'Odds':o.get('odds'),'Book':o.get('book'),'Brain':o.get('brain'),'System':o.get('system'),'Why':o.get('why'),
+                'Historical W-L-P':f'{int(w)}-{int(l)}-{int(p)}' if None not in (w,l,p) else '—','Win %':percent(winpct),'N':o.get('sample_games'),
+                'Bayesian confidence':percent(o.get('posterior')),'Model probability':percent(o.get('model_probability')),'Research EV':percent(o.get('reference_return') if o.get('reference_return') is not None else o.get('model_ev')),
+                'Certified EV':'—','Support':', '.join(o.get('supporting_brains') or []),'Opposition':', '.join(o.get('opposing_brains') or []),
+                'Decision':o.get('decision'),'Certification':'Uncertified — '+str(o.get('basis'))})
+        if not auth and not seen:
+            result.append({**base,'Market':'—','Best opinion':'—','Decision':'STALE' if not fresh else 'PASS' if r.get('V55_R21_Priced_Game') else 'NO DATA','Why':'No fresh publication' if not fresh else 'No ranked opinion meeting research display criteria' if r.get('V55_R21_Priced_Game') else 'No verified priced fixture','Certification':'Not applicable'})
+    return result,details
+
+
+def render_r26l_published_board(st,frame,meta):
+    import pandas as pd
+    decision,details=r26l_decision_rows(frame,meta)
+    slate,candidates=r21_dashboard_rows(frame,meta)
+    q=meta.get('r21_qualification') or {}
+    st.subheader('NCAAF V5.5 — Decision Board')
+    st.caption('Best available research opinion per priced game and market. Research estimates are not certified betting recommendations. Publication: '+str(meta.get('published_at_utc','unknown')))
+    if meta.get('publication_status')!='PASS':st.warning('Stale publication: current opinions and prices are hidden.')
+    elif 'V55_R26L_Opinions_JSON' not in frame.columns:st.warning('This snapshot predates R26L. A fresh R26L backend publication is required for ranked opinions.')
+    elif meta.get('r21_board_mode')=='RESEARCH_BOARD_AUTHORITY_OFF':st.info('Betting authority OFF — uncertified research only.')
+    cols=st.columns(5)
+    for col,label,value in zip(cols,('Upcoming games','Priced games','Ranked research opinions','Authorized bets','Historical systems passed'),(len(slate),q.get('scored_games','—'),len(details),sum(r.get('Decision') in ('BET','STRONG BET') for r in decision),q.get('statistically_qualified_reference_systems','—'))):col.metric(label,value)
+    tabs=st.tabs(['Decision Board','Seven Brains','Historical Research','Diagnostics'])
+    with tabs[0]:
+        if decision:
+            df=pd.DataFrame(decision)
+            show=['Game time (ET)','Game','Market','Best opinion','Brain','System','Why','Odds','Book','Historical W-L-P','Win %','Bayesian confidence','Model probability','Research EV','Decision','Certification']
+            for c in show:
+                if c not in df:df[c]=None
+            st.dataframe(df[show],use_container_width=True,hide_index=True,column_config={'Why':st.column_config.TextColumn('Why',width='large'),'System':st.column_config.TextColumn('System',width='medium'),'Certification':st.column_config.TextColumn('Certification',width='large')})
+            st.caption('Ranking fixes the historical source lane before comparing outcomes, then prioritizes passing research screens by lower repriced return, posterior and sample size. Positive exact point forecasts are a fallback. Opposing passing directions remain PASS — CONFLICT. Reference return is hypothetical, not historical realized ROI; model EV uses a different probability basis. Support is descriptive, not certified independence.')
+        else:st.caption('No upcoming fixtures in this verified publication.')
+        if details:
+            with st.expander('Selected opinion evidence and specific certification holds',expanded=False):
+                st.dataframe(pd.DataFrame([{k:d.get(k) for k in ('Game','Pick','brain','system','basis','historical_lane','sample_games','posterior_baseline','reference_win_probability','reference_return','reference_lower_return','model_ev','supporting_brains','opposing_brains','quote_utc','signal_capture_ref','definition_sha256','sample_sha256','holds')} for d in details]),use_container_width=True,hide_index=True)
+    with tabs[1]:
+        f=q.get('r26k_unified_grade_by_family') or {}; h=q.get('r26k_system_qualification_by_family') or {}; counts=q.get('exact_current_capture_counts') or {}
+        st.dataframe([{'Brain':b,'Current captures':counts.get(b,0),'Picks traced':f.get(b,{}).get('traced_picks',0),'Research graded':f.get(b,{}).get('any_research_graded_picks',0),'Statistical passes':h.get(b,{}).get('statistical_passes',0),'Linked passes':h.get(b,{}).get('linked_statistical_passes',0),'Proofs ready':h.get(b,{}).get('production_proofs_ready',0)} for b in ('CORE','STAT','SYSTEM_MINER','PATHI','BIG_AL','PREDICTION_TRACKER','MARKET_RICH')],use_container_width=True,hide_index=True)
+        with st.expander('All current brain/quote candidates',expanded=False):
+            if candidates:st.dataframe(pd.DataFrame(candidates),use_container_width=True,hide_index=True)
+    with tabs[2]:
+        st.caption('Historical statistical passes do not grant betting authority. Exact sample, definition, selection controls, feature vintage and price scope still matter.')
+        st.write({'Verified historical systems':q.get('verified_reference_systems',0),'Statistically passing':q.get('statistically_qualified_reference_systems',0),'Production proofs ready':q.get('historical_proof_ready',0),'Verified methodology':q.get('verified_methodology_count',0)})
+        if q.get('historical_hold_counts'):st.dataframe([{'Hold':k,'Count':v} for k,v in sorted(q['historical_hold_counts'].items(),key=lambda x:-x[1])],use_container_width=True,hide_index=True)
+        with st.expander('Full historical system evidence',expanded=False):
+            _,history=r22_research_detail_rows(frame,meta)
+            if history:
+                hd=pd.DataFrame(history);st.dataframe(hd,use_container_width=True,hide_index=True)
+                st.download_button('Download historical evidence',hd.to_csv(index=False),file_name='ncaaf_r26l_history.csv',mime='text/csv',key='r26l_history')
+    with tabs[3]:
+        with st.expander('All model forecasts and individual sportsbook quotes',expanded=False):
+            forecasts,_=r22_research_detail_rows(frame,meta)
+            if forecasts:
+                fd=pd.DataFrame(forecasts);st.dataframe(fd,use_container_width=True,hide_index=True)
+                st.download_button('Download forecasts',fd.to_csv(index=False),file_name='ncaaf_r26l_forecasts.csv',mime='text/csv',key='r26l_forecasts')
+        with st.expander('Full publication and qualification diagnostics',expanded=False):st.json(q,expanded=False)
+
