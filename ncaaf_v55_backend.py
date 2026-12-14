@@ -7826,8 +7826,8 @@ def _v55_replay_miner_history(bq, games, team_map, rules, evaluate_atoms, grades
 
 
 def grade_v55_live_picks_from_history(gcs, bucket, signals, verified_quotes, *,
-                                       bq_client=None):
-    """Price captured systems from saved grades and fixed-rule historical replay."""
+                                       bq_client=None, replay_miner=True, include_combinations=True, source_receipts=None, include_extension=True):
+    """Price captured systems from saved grades and optional fixed-rule replay."""
     import ncaaf_v55_research as research
 
     def quote_key(row):
@@ -7869,9 +7869,8 @@ def grade_v55_live_picks_from_history(gcs, bucket, signals, verified_quotes, *,
     root=f'gs://{bucket}/research/ncaaf/v55/'
     canonical=root+'canonical_stage1/v5_2/'
     history_uri=root+'two_engine_roi/frozen_brain_canonical_events_latest.jsonl'
-    manifest,sides,audit=(research._obj_bytes(canonical+name,gcs) for name in (
-        'historical_cfbd_game_manifest_v5.csv','historical_cfbd_game_sides_v5.csv',
-        'stage1_canonical_ledger_v5_audit.json'))
+    names=('historical_cfbd_game_manifest_v5.csv','historical_cfbd_game_sides_v5.csv','stage1_canonical_ledger_v5_audit.json')
+    manifest,sides,audit=((_v55_r7_read_source(gcs,source_receipts,'canonical_stage1/v5_2/'+name) if source_receipts is not None else research._obj_bytes(canonical+name,gcs)) for name in names)
     _,games,native_ids,team_map,_=research._checked_canonical(manifest,sides,audit)
     origins={origin for origin,_ in picks}
     grades={origin:{} for origin in origins}
@@ -7881,7 +7880,7 @@ def grade_v55_live_picks_from_history(gcs, bucket, signals, verified_quotes, *,
     opening_totals=training_lines.get('opening_total',{})
     saved_totals=training_lines.get('saved_total',{})
     saved_line_fallbacks={}
-    history=research._obj_bytes(history_uri,gcs)
+    history=(_v55_r7_read_source(gcs,source_receipts,V55_R7_EVENTS) if source_receipts is not None else research._obj_bytes(history_uri,gcs))
     for raw in history.splitlines():
         if not raw.strip():
             continue
@@ -7925,7 +7924,9 @@ def grade_v55_live_picks_from_history(gcs, bucket, signals, verified_quotes, *,
 
     replay={'status':'NO_CURRENT_MINER_LIBRARY_PICKS','bet_authority':0}
     reconstructed={}
-    if miner_definitions:
+    if miner_definitions and not replay_miner:
+        replay['status']='DEFERRED_TO_PINNED_R26_REFERENCE_LANES'
+    if miner_definitions and replay_miner:
         replay['status']='HOLD_NO_HISTORICAL_WAREHOUSE_CLIENT'
         if bq_client is not None:
             try:
@@ -7948,7 +7949,7 @@ def grade_v55_live_picks_from_history(gcs, bucket, signals, verified_quotes, *,
 
     # The next-season captures use the same frozen IDs as the archive. Only an
     # independently observed final timestamp can make one eligible at pick time.
-    extension_uri=os.getenv('NCAAF_V55_GRADED_2026_EVENTS_URI','').strip()
+    extension_uri=os.getenv('NCAAF_V55_GRADED_2026_EVENTS_URI','').strip() if include_extension else ''
     extension={origin:{} for origin in origins}
     extension_conflicts=set()
     extension_status='NOT_CONFIGURED'
@@ -8014,7 +8015,7 @@ def grade_v55_live_picks_from_history(gcs, bucket, signals, verified_quotes, *,
 
     result=[]
     for (origin,key),observed in sorted(picks.items(),key=lambda item:str(item[0])):
-        gid,market_name,book,side,line,odds,quoted,_=key
+        gid,market_name,book,side,line,odds,quoted,kickoff=key
         evidence=summarize(asof_grades(origin,observed,gid))
         season_2026=evidence['by_season'].get('2026',{})
         gain=profit(odds)
@@ -8022,7 +8023,7 @@ def grade_v55_live_picks_from_history(gcs, bucket, signals, verified_quotes, *,
         ev=price_evidence(evidence,odds)
         result.append({'game_id':gid,'market':market_name,'side':side,'book':book,
             'line':line,'odds':odds,'source_family':origin[0],'system_id':origin[1],
-            'observed_at_utc':observed.isoformat(),'quote_observed_at_utc':quoted.isoformat(),
+            'observed_at_utc':observed.isoformat(),'quote_observed_at_utc':quoted.isoformat(),'kickoff_utc':kickoff.isoformat(),
             'break_even_excluding_pushes':1/(1+gain) if gain is not None else None,
             'historical_cover_rate':rate,'estimated_ev_per_unit':ev,
             'history':evidence,'grade_status':'GRADED' if ev is not None else 'NO_MATCHED_HISTORICAL_GRADES',
@@ -8039,7 +8040,7 @@ def grade_v55_live_picks_from_history(gcs, bucket, signals, verified_quotes, *,
     for origin,key in picks:
         by_quote[key].append(origin)
     combinations=[]
-    for key,origins_at_quote in by_quote.items():
+    for key,origins_at_quote in (by_quote.items() if include_combinations else ()):
         gid,market_name,book,side,line,odds,quoted,_=key
         from itertools import product
         groups=defaultdict(list)
@@ -8331,42 +8332,11 @@ def _v55_r21_compact_qualification(history, shadow):
         'verified_methodology_count':meth.get('verified_methodology_count',0),
         'historical_hold_counts':q.get('hold_counts',{}),
         'r26j_live_grading':q.get('r26j_live_grading',{}),
+        'r26k_system_qualification_by_family':(q.get('r26k_system_qualification') or {}).get('by_family',{}),
+        'r26k_unified_grade_by_family':(q.get('r16_unified_handoff') or {}).get('by_family',{}),
         'exact_current_capture_counts':(shadow.get('r20_final_seven_brain_reconciliation') or {}).get('exact_current_capture_counts',{}),
         'scored_market_sides':shadow.get('scored_market_sides',0),
         'scored_games':shadow.get('scored_games',0)}
-
-
-# R26J2 publication hotfix: project only the fields consumed by the existing
-# R21/R22 dashboard readers. The full audit and immutable research receipts
-# remain untouched. No candidate selection, qualification or authority changes.
-def _v55_r26j2_board_candidate(c):
-    def pick(obj, keys):
-        return {k:obj[k] for k in keys if k in obj} if isinstance(obj,dict) else None
-    screen_keys=('wins','losses','pushes','posterior_prob','pass','reason','baseline_rate','participating_seasons')
-    ev_keys=('repriced_roi','repriced_lower_roi','win_probability','push_probability','lose_probability','conditional_win_probability','conditional_win_lower_80','wins','losses','pushes','n')
-    out=pick(c,('market','side','book','line','odds','quote_observed_at_utc','kickoff_utc','components','status','eligible','holds'))
-    out['historical_price_screen']=pick(c.get('historical_price_screen'),screen_keys)
-    out['expected_current_return']=pick(c.get('expected_current_return'),ev_keys)
-    diag=c.get('r6_reference_diagnostic') or {}
-    out['r6_reference_diagnostic']=pick(diag,('status','sample_sha256','sample_games','research_only','bet_authority'))
-    out['r6_reference_diagnostic']['screen']=pick(diag.get('screen'),screen_keys)
-    # Keep the direct screen status and its complete hold list for R21/R22.
-    out['r18_direct_reference_qualification']=pick(c.get('r18_direct_reference_qualification'),('status','holds','historical_reference_sample_sha256','research_only','bet_authority'))
-    # The lane-by-lane details already live in the immutable grading receipt
-    # and the full audit. Keep only a count and the connection status here.
-    live=c.get('r26j_live_grade')
-    if isinstance(live,dict):
-        out['r26j_live_grade']=pick(live,('status','connection_holds','research_only','bet_authority','production_eligibility_unchanged'))
-        lanes=live.get('lanes') or []
-        out['r26j_live_grade']['lane_count']=len(lanes)
-        out['r26j_live_grade']['numerical_pass_count']=sum(l.get('numerical_pass') is True for l in lanes)
-    return out
-
-
-def _v55_r26j2_board_forecast(f):
-    out={k:f.get(k) for k in ('market','side','book','quoted_line','quoted_odds','quote_observed_at_utc','oldest_pair_quote_observed_at_utc','brain_signal_families')}
-    out['models']={brain:{k:model.get(k) for k in ('predicted_home_margin_or_total','shadow_probability','shadow_ev_per_unit')} for brain,model in (f.get('models') or {}).items()}
-    return out
 
 
 def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None):
@@ -8395,25 +8365,20 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None):
     bygame=defaultdict(list)
     for c in (history or {}).get('r4_candidates',[]):
         if not isinstance(c,dict):continue
-        bygame[s(c.get('game_id'))].append(_v55_r26j2_board_candidate(c))
+        bygame[s(c.get('game_id'))].append({k:c.get(k) for k in ('market','side','book','line','odds','quote_observed_at_utc','kickoff_utc','components','status','eligible','holds','historical_price_screen','expected_current_return','r6_reference_diagnostic','r18_direct_reference_qualification','r26j_live_grade')})
     forecasts=defaultdict(list)
     for f in shadow.get('records',[]):
-        forecasts[s(f.get('game_id'))].append(_v55_r26j2_board_forecast(f))
+        forecasts[s(f.get('game_id'))].append({k:f.get(k) for k in ('market','side','book','quoted_line','quoted_odds','quote_observed_at_utc','oldest_pair_quote_observed_at_utc','models','brain_signal_families')})
     display_rows=[]
     for r in rows:
         if r.get('V55_Bet_Decision') in ('BET','STRONG BET'):raise RuntimeError('R21_RESEARCH_ROW_HAS_BET_ACTION')
         for c in json.loads(r.get('V55_Unified_Candidates_JSON') or '[]'):
             if c.get('bet_authority'):raise RuntimeError('R21_RESEARCH_CANDIDATE_AUTHORITY_NONZERO')
         display={k:v for k,v in r.items() if k not in ('V55_ML_Full_History_Shadow_JSON','V55_Current_Pick_Historical_Grades_JSON','V55_R21_Historical_Candidates_JSON')}
-        display['V55_R21_Historical_Candidates_JSON']=json.dumps(bygame.get(s(r.get('Game_ID') or r.get('game_id')),[]),sort_keys=True,separators=(',',':'),allow_nan=False,default=str)
-        display['V55_R22_Forecasts_JSON']=json.dumps(forecasts.get(s(r.get('Game_ID') or r.get('game_id')),[]),sort_keys=True,separators=(',',':'),allow_nan=False,default=str)
+        display['V55_R21_Historical_Candidates_JSON']=json.dumps(bygame.get(s(r.get('Game_ID') or r.get('game_id')),[]),sort_keys=True,allow_nan=False,default=str)
+        display['V55_R22_Forecasts_JSON']=json.dumps(forecasts.get(s(r.get('Game_ID') or r.get('game_id')),[]),sort_keys=True,allow_nan=False,default=str)
         display_rows.append(display)
     frame=pd.DataFrame(display_rows)
-    # Use the board publisher's actual serialization to measure the projected
-    # payload before publishing. Keep the original 8 MB and atomicity guards.
-    display_bytes=len(frame.copy().replace([float('inf'),-float('inf')],None).to_json(orient='records',date_format='iso',date_unit='ms').encode('utf-8'))
-    compact['r26j2_display_projection']={'schema':'R26J2_COMPACT_DISPLAY_V1','payload_bytes':display_bytes,'historical_candidate_rows':sum(map(len,bygame.values())),'forecast_rows':sum(map(len,forecasts.values())),'full_evidence_in_audit_and_receipts':True,'candidate_truncation':False}
-    print('[NCAAF-V55-R26J2-BOARD-PROJECTION] '+json.dumps(compact['r26j2_display_projection'],sort_keys=True))
     return publish_dataframe(frame,compact,bq_client=client,publication_type='MARKET_REFRESH')
 
 
@@ -8819,6 +8784,10 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
         output=final_rows;audit.update(final_audit)
         unified=(r4_history.get('r4_qualification') or {}).get('r16_unified_handoff') or {}
         if unified:
+            q=r4_history['r4_qualification']
+            if q.get('r26k_system_qualification'):
+                unified=_v55_r16_handoff_report(q['r14_original_capture_reference_grades'],r4_history['r4_candidates'],qualification=q['r26k_system_qualification'],canonical=history)
+                q['r16_unified_handoff']=unified
             audit['legacy_graded_pick_authority_handoff']=audit.get('graded_pick_authority_handoff',{})
             audit['graded_pick_authority_handoff']={k:v for k,v in unified.items() if k!='picks'}
             audit['current_pick_historical_grades']={'status':unified['status'],'by_family':unified['by_family'],'research_only':True,'bet_authority':0}
@@ -10530,6 +10499,17 @@ def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, rec
         for n,r in ((prior.get('source_audit') or {}).get('source_receipts') or {}).items():source_receipts.setdefault(n,r)
     except Exception:pass
     inspected={}; errors={}; recovered={}; conflicted=set(); original_documents=[]
+    extra=os.getenv('NCAAF_V55_R26K_ORIGINAL_REVIEW_PINS_JSON','').strip()
+    if extra:
+        try:
+            supplied=json.loads(extra)
+            if not isinstance(supplied,dict):raise ValueError('EXPECTED_NAME_TO_PIN_OBJECT')
+            for name,rec in supplied.items():
+                if not isinstance(rec,dict) or not s(rec.get('uri')).startswith('gs://'+bucket+'/') or len(s(rec.get('sha256')))!=64 or any(c not in '0123456789abcdef' for c in rec['sha256']):
+                    raise ValueError('INVALID_REVIEW_PIN:'+str(name))
+                if name in source_receipts and rec!=source_receipts[name]:raise ValueError('EXISTING_SOURCE_PIN_CONFLICT:'+str(name))
+            source_receipts.update(supplied)
+        except Exception as exc:errors['R26K_ADDITIONAL_ORIGINAL_REVIEW_PINS']=type(exc).__name__+':'+str(exc)[:180]
     # The R7 source read receipts can contain previously completed review JSON
     # not present in the old registry's source list. Read only pinned JSON,
     # not replays, model fitting, or a mutable filename without a digest.
@@ -11841,19 +11821,71 @@ def _v55_r16_exact_history_combinations(histories, signals, quotes, *, at, limit
     return results,False,dict(rejected)
 
 
-def _v55_r16_handoff_report(reference, candidates):
-    """Trace the same current capture population through R4 decisions; no legacy grade gate."""
-    index={(_v55_r4_quote_key(c),clock(c.get('kickoff_utc')),tuple(c['components'][0])):c for c in candidates if len(c.get('components',[]))==1}
+def _v55_r26k_system_handoff(qualification):
+    """Connect the verified historical sample to the existing proof decision.
+    Pooled screening, moneyline direction history and production proof are
+    distinct. Never substitute a name match for predicate equivalence.
+    """
+    direct=qualification.get('r18_direct_historical_qualification',{})
+    def key(r):return (r['family'],r['system_id'],r['market'])
+    proofs={key(r):r for r in qualification.get('systems',[])}
+    counts={f:Counter() for f in sorted(BRAINS)};rows=[]
+    for r in direct.get('systems',[]):
+        o=key(r);p=proofs.get(o,{})
+        matched=bool(p and len(s(r.get('historical_occurrence_sha256')))==64 and p.get('historical_occurrence_sha256')==r.get('historical_occurrence_sha256'))
+        verified=r.get('grade_integrity_verified') is True
+        linked=verified and r.get('live_definition_linked') is True and len(s(r.get('expected_live_definition_sha256')))==64
+        statistical=verified and o[2]!='h2h' and r.get('status')=='REFERENCE_STATISTICALLY_QUALIFIED' and (r.get('statistical_screen') or {}).get('pass') is True
+        ready=matched and p.get('historical_proof_ready') is True and not p.get('proof_holds')
+        holds=list(p.get('proof_holds',[])) if matched else ['HISTORICAL_PROOF_SAMPLE_NOT_LINKED']
+        row={**r,'historical_proof_sample_linked':matched,'statistical_qualification_pass':statistical,'production_proof_ready':ready,'production_holds':holds,'bet_authority':0}
+        rows.append(row);a=counts[o[0]];a['saved_systems']+=1;a['verified_history']+=int(verified);a['linked_definitions']+=int(linked);a['statistical_passes']+=int(statistical);a['linked_statistical_passes']+=int(statistical and linked);a['production_proofs_ready']+=int(ready)
+    return {'status':'R26K_SYSTEM_QUALIFICATION_HANDOFF','systems':rows,'by_family':{f:dict(v) for f,v in counts.items()},'research_only':True,'bet_authority':0,'standalone_proof_index_required':False}
+
+
+def _v55_r16_handoff_report(reference, candidates, *, qualification=None, canonical=None):
+    """Join the same original capture and exact quote to separate grade lanes.
+    Canonical legacy records lack kickoff; accept their key only when the final
+    original capture population uniquely identifies its kickoff. Their sample
+    and price method are retained separately, never used to clear R4 holds.
+    """
+    def pk(p):return (_v55_r4_quote_key(p),(p['source_family'],p['system_id'],p['market']))
+    index={};ambiguous=set()
+    for c in candidates:
+        if len(c.get('components',[]))!=1:continue
+        k=(_v55_r4_quote_key(c),clock(c.get('kickoff_utc')),tuple(c['components'][0]))
+        if k in index:ambiguous.add(k)
+        index[k]=c
+    systems={(r['family'],r['system_id'],r['market']):r for r in (qualification or {}).get('systems',[])}
+    kicks=defaultdict(set)
+    for p in reference.get('picks',[]):kicks[_v55_r4_quote_key(p)].add(clock(p.get('kickoff_utc')))
+    legacy=defaultdict(list)
+    for p in (canonical or {}).get('picks',[]):
+        if p.get('bet_authority')==0:legacy[pk(p)].append(p)
     counts={f:Counter() for f in sorted(BRAINS)};rows=[]
     for p in reference.get('picks',[]):
-        o=(p['source_family'],p['system_id'],p['market']); c=index.get((_v55_r4_quote_key(p),clock(p.get('kickoff_utc')),o))
+        o=(p['source_family'],p['system_id'],p['market']);k=(_v55_r4_quote_key(p),clock(p.get('kickoff_utc')),o)
+        c=index.get(k) if k not in ambiguous else None
         a=counts[o[0]];a['traced_picks']+=1
-        if p.get('historical_reference_games',0)>0:a['graded_picks']+=1
+        if p.get('historical_reference_games',0)>0:a['saved_history_matched_picks']+=1
         if p.get('model_recipe_linked'):a['recipe_linked_picks']+=1
         status=c['status'] if c else 'HOLD_NO_EXACT_R4_CANDIDATE';a[status]+=1
+        grade=(c or {}).get('r26j_live_grade') or {}; lanes=grade.get('lanes',[])
+        verified_grade=grade.get('status')=='R26J_LIVE_REFERENCE_GRADED' and any(l.get('hypothetical_current_price_return') for l in lanes)
+        numerical=verified_grade and any(l.get('numerical_pass') is True for l in lanes)
+        cp=legacy.get(pk(p),[]);old=cp[0] if len(cp)==1 and len(kicks[_v55_r4_quote_key(p)])==1 and None not in kicks[_v55_r4_quote_key(p)] else None
+        # The old grader's history may include reconstructed or fallback lines.
+        # It is useful research evidence, not an exact-reference lane or proof.
+        canonical_grade=bool(old and old.get('grade_status')=='GRADED' and (not old.get('kickoff_utc') or clock(old['kickoff_utc'])==k[1]))
+        a['graded_picks']+=int(verified_grade);a['numerical_passes']+=int(numerical);a['canonical_graded_picks']+=int(canonical_grade)
+        a['any_research_graded_picks']+=int(verified_grade or canonical_grade)
+        sr=systems.get(o,{})
         rows.append({**p,'authority_status':status,'qualification_holds':c.get('holds',[]) if c else ['NO_EXACT_R4_CANDIDATE'],
-            'historical_qualification_id':c.get('historical_qualification_id') if c else None,'bet_authority':0})
-    return {'status':'R16_UNIFIED_REFERENCE_TO_QUALIFICATION','by_family':{f:dict(a) for f,a in counts.items()},'picks':rows,
+            'historical_qualification_id':c.get('historical_qualification_id') if c else None,
+            'r26k_system_qualification':{k:sr.get(k) for k in ('historical_occurrence_sha256','grade_integrity_verified','live_definition_linked','statistical_qualification_pass','production_proof_ready','production_holds')},
+            'r26j_live_grade':grade or None,'verified_reference_graded':bool(verified_grade),'numerical_pass':bool(numerical),
+            'canonical_grade':old if canonical_grade else None,'canonical_grade_is_separate_research_lane':True,'bet_authority':0})
+    return {'status':'R26K_UNIFIED_REFERENCE_TO_QUALIFICATION','by_family':{f:dict(a) for f,a in counts.items()},'picks':rows,
         'reference_grading_is_not_authority':True,'bet_authority':0}
 
 
@@ -13092,7 +13124,7 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             {r['rule_id']:r for r in library},at=at,truncated=truncated,recovered_links=recovery,r7_verified=r7_verified,r9_prices=r9_prices,observed_signals=observed_signals,r26f_bundle=r7_bundle,r26f_recipe_audit=recipe_audit)
         qualification['r14_original_capture_reference_grades']=_v55_r14_capture_reference_grades(histories,observed_signals,verified_quotes,at=at,recipe_audit=recipe_audit)
         qualification.update(proof_audit)
-        qualification['backend_revision']='R26J2A_COMPACT_RESEARCH_BOARD_PUBLICATION'
+        qualification['backend_revision']='R26K_UNIFIED_QUALIFICATION_GRADING_HANDOFF'
         try:
             qualification['r26b_source_catalog']=_v55_r26b_catalog_receipt(gcs,bucket,_v55_r26b_source_catalog(bucket,doc.get('source_sha256') or {}),publish=True)
         except Exception as exc:
@@ -13170,7 +13202,8 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
                 'sample_sha256':r['historical_occurrence_sha256'],'definition_sha256':r['expected_live_definition_sha256'],
                 'production_holds':proof_index.get((r['family'],r['system_id'],r['market']),{}).get('proof_holds',[])} for r in eligible],
             'missing_review_is_not_missing_history':True,'bet_authority':0}
-        qualification['r16_unified_handoff']=_v55_r16_handoff_report(_v55_r14_capture_reference_grades(histories,signals,verified_quotes,at=at,recipe_audit=recipe_audit),r4_candidates)
+        qualification['r26k_system_qualification']=_v55_r26k_system_handoff(qualification)
+        qualification['r16_unified_handoff']=_v55_r16_handoff_report(qualification['r14_original_capture_reference_grades'],r4_candidates,qualification=qualification['r26k_system_qualification'])
         qualification['r12_totals_integrity']=overlay_audit
         qualification['r12_excluded_model_captures']=excluded_model_captures
         qualification['r11_model_recipe_linkage']=recipe_audit
@@ -13786,6 +13819,20 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
                 storage_client=storage_client,now=datetime.now(timezone.utc) if capture_model_origins else now,active_manifest=manifest)
         except Exception as exc:
             saved_history={'status':'HOLD_SAVED_HISTORICAL_LIBRARY','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0}
+    if not defer_history and saved_history.get('status')=='PINNED_HISTORY_READ':
+        q=saved_history.get('r4_qualification') or {}
+        if q.get('r26k_system_qualification') and storage_client is not None:
+            canonical={}
+            try:
+                pins=q.get('r5_recovered_history_links',{}).get('source_receipts_from_pinned_r2')
+                if not pins:raise ValueError('R26K_PINNED_CANONICAL_SOURCES_REQUIRED')
+                canonical=grade_v55_live_picks_from_history(storage_client,os.getenv('MODEL_BUCKET','sharp-models'),combined_events,quotes,
+                    bq_client=None,replay_miner=False,include_combinations=False,source_receipts=pins,include_extension=False)
+            except Exception as exc:
+                canonical={'status':'HOLD_R26K_CANONICAL_GRADE_SOURCE','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0}
+            q['r26k_canonical_grade_source']={k:v for k,v in canonical.items() if k not in ('picks','exact_combinations')}
+            q['r16_unified_handoff']=_v55_r16_handoff_report(q['r14_original_capture_reference_grades'],saved_history.get('r4_candidates',[]),qualification=q['r26k_system_qualification'],canonical=canonical)
+            print('[NCAAF-V55-R26K-UNIFIED-GRADING] '+json.dumps({'by_family':q['r16_unified_handoff']['by_family'],'canonical_status':canonical.get('status'),'bet_authority':0},sort_keys=True))
     research_publication={'status':'NOT_REQUESTED','bet_authority':0}
     if not defer_history and os.getenv('NCAAF_V55_R21_PUBLISH_RESEARCH_BOARD','0')=='1':
         try:
