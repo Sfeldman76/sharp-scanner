@@ -11757,3 +11757,242 @@ def v55_r26f_system_feature_scope(qualification, recipe_audit, library, candidat
         'already_proof_ready_unaffected_systems':[list(o) for o in sorted(reports) if reports[o]['proof_ready'] and reports[o]['status']=='NO_KNOWN_STREAK_DEPENDENCY'],
         'original_approved_reviews_found':(qualification.get('r20_original_evidence_review') or {}).get('explicit_review_records_recovered',0),
         'systems':[reports[o] for o in sorted(reports)],'no_global_feature_defect_veto':True,'no_proof_created_from_arithmetic_alone':True,'bet_authority':0}
+
+# R26I: identity and selected-side research lane. No authority or legacy mutation.
+R26I_VOTE_CONTRACT='R26I_PAIRED_PERSPECTIVE_CONFLICT_ABSTAIN_V1'
+
+def v55_r26i_vote(market,direction,home_state,away_state):
+    """States are TRUE/FALSE/UNKNOWN. An unknown side is not a negative vote.
+    For totals an additional positive cannot reverse the known choice; for team
+    markets an unknown opposing perspective must hold the decision."""
+    if market not in MARKETS or direction not in ('PLAY_ON','FADE') or any(x not in ('TRUE','FALSE','UNKNOWN') for x in (home_state,away_state)):
+        raise ValueError('R26I_INVALID_VOTE_INPUT')
+    votes=set()
+    for anchor,state in (('HOME',home_state),('AWAY',away_state)):
+        if state!='TRUE':continue
+        votes.add(('OVER' if direction=='PLAY_ON' else 'UNDER') if market=='totals' else (anchor if direction=='PLAY_ON' else ('AWAY' if anchor=='HOME' else 'HOME')))
+    if len(votes)>1:return 'CONFLICT_ABSTAIN',None
+    if 'UNKNOWN' in (home_state,away_state) and (market!='totals' or not votes):return 'MISSING_PERSPECTIVE',None
+    return ('FIRED',next(iter(votes))) if votes else ('FALSE_CONDITION',None)
+
+
+def v55_r26i_atom_states(frame,market,rules,evaluator):
+    """Only reviewed field contracts; missing numeric or categorical data is
+    unknown even if provider coerces NaN to false. No new atom discovery."""
+    import pandas as pd
+    wanted={a for rule in rules if rule['market']==market for a in rule['atoms']}
+    actual={a['name']:a['mask'] for a in evaluator(pd.DataFrame(frame).dropna(axis=1,how='all'),for_live=True,market=market,enforce_support_floor=False) if a['name'] in wanted}
+    result=[]
+    for i,row in enumerate(frame):
+        states={}
+        for atom in wanted:
+            fields=_V55_R26_ATOM_FIELDS.get(atom)
+            if not fields or atom not in actual:continue
+            def present(f):
+                if f=='Opponent_Subdivision':return str(row.get(f) or '').upper() in ('FBS','FCS','II','III','II/III')
+                return num(row.get(f)) is not None
+            if not all(present(f) for f in fields):continue
+            val=actual[atom][i]
+            if pd.isna(val) or val not in (True,False,0,1):continue
+            states[atom]=bool(val)
+        result.append(states)
+    return result
+
+
+def v55_r26i_rule_state(atoms,rule):
+    states=[atoms.get(a) for a in rule['atoms']]
+    if any(v is False for v in states):return 'FALSE'
+    return 'TRUE' if states and all(v is True for v in states) else 'UNKNOWN'
+
+
+def v55_r26i_pair_decisions(home,away,market,rules,evaluator):
+    hs,as_=v55_r26i_atom_states([home,away],market,rules,evaluator)
+    results=[]
+    for r in rules:
+        if r['market']!=market:continue
+        h,a=v55_r26i_rule_state(hs,r),v55_r26i_rule_state(as_,r)
+        status,side=v55_r26i_vote(market,r['direction'],h,a)
+        results.append({'original_rule_id':r['rule_id'],'contract_rule_id':'R26I-2P-'+digest([R26I_VOTE_CONTRACT,r['rule_id'],market,r['direction'],sorted(r['atoms'])])[:24].upper(),'market':market,'home_state':h,'away_state':a,'status':status,'side':side,'bet_authority':0})
+    return results
+
+
+def v55_r26i_game_crosswalk(decisions,native,fixtures,team_map,raw_games,source_firings=()):
+    """Exact native ID OR hash-pinned original source ID OR unique exact
+    season/date/team pair from original firing artifacts. No scores, lines,
+    outcomes, fuzzy team aliases or nearest-date matching choose identities.
+    Raw CFBD-only identities are distinct from pinned canonical matches."""
+    from zoneinfo import ZoneInfo
+    dates=defaultdict(set); teams=defaultdict(set);aliases=defaultdict(set)
+    for r in decisions:
+        k=(int(r['test_season']),str(r['source_game_id']).strip())
+        dates[k].add(str(r['kickoff_date_unverified'])[:10])
+    for r in source_firings:
+        k=(int(r['season']),str(r['source_game_id']).strip());t,o=(_canonical_name(r.get(f)) for f in ('source_team','source_opponent'))
+        if k in dates and t and o and t!=o:teams[k].add(tuple(sorted((t,o))))
+    for (y,gid),members in team_map.items():
+        for name,r in members.items():
+            n=_canonical_name(name)
+            for a in (name,r.get('source_team_label'),r.get('cfbd_team_key')):
+                if _canonical_name(a):aliases[y,_canonical_name(a)].add(n)
+    for k,g in raw_games.items():
+        if g:
+            for t in (g['home'],g['away']):aliases[k[0],t].add(t)
+    universe={}; index=defaultdict(set)
+    for k in sorted(set(fixtures)|set(raw_games)):
+        cf=fixtures.get(k); raw=raw_games.get(k)
+        if not cf and (not raw or raw.get('completed') is not True):continue
+        if cf and raw and raw.get('completed'):
+            members=team_map.get(k,{})
+            def aliases_for(t):
+                member=members.get(t,{})
+                return {_canonical_name(v) for v in (t,member.get('source_team_label'),member.get('cfbd_team_key')) if v}
+            hs,aws=aliases_for(cf['home']),aliases_for(cf['away'])
+            if raw['home'] not in hs or raw['away'] not in aws or raw['home'] in aws or raw['away'] in hs or (cf['hp'],cf['ap'])!=(raw['home_score'],raw['away_score']):
+                continue # contradictory independent final/role evidence
+        g=dict(cf) if cf else {'home':raw['home'],'away':raw['away'],'hp':int(raw['home_score']),'ap':int(raw['away_score']),'open_spread':None,'date':raw['kick'][:10]}
+        g['canonical_role_final_verified']=bool(cf);g['raw_cfbd_verified']=bool(raw and raw.get('completed'))
+        allowed={g['date']}
+        if raw and raw.get('completed') and (kick:=clock(raw.get('kick'))):
+            # Original legacy records are date-only; use only explicit UTC or
+            # US Eastern date for the SAME native ID/team pair, never +/- day.
+            allowed.update((kick.date().isoformat(),kick.astimezone(ZoneInfo('America/New_York')).date().isoformat()))
+            g['kickoff_utc']=kick.isoformat()
+        g['identity_dates']=sorted(allowed);universe[k]=g
+        pair=tuple(sorted(map(_canonical_name,(g['home'],g['away']))))
+        for day in allowed:index[k[0],day,pair].add(k[1])
+    out={}; counts=Counter()
+    for k,ds in sorted(dates.items()):
+        y,sid=k;day=next(iter(ds)) if len(ds)==1 else None;reason=None;method=None;gid=None
+        if not day or len(day)!=10:reason='SOURCE_DATE_CONFLICT'
+        else:
+            direct=set()
+            if native.get(k):direct.add(str(native[k]))
+            if sid.isdigit():direct.add(sid)
+            pairs=set()
+            for pair in teams.get(k,set()):
+                choices=[aliases.get((y,t),set()) for t in pair]
+                if all(len(x)==1 for x in choices):pairs.add(tuple(sorted(next(iter(x)) for x in choices)))
+            if len(pairs)>1:reason='ORIGINAL_TEAM_PAIR_CONFLICT'
+            elif len(direct)>1:reason='NATIVE_LEGACY_ID_CONFLICT'
+            elif direct:
+                gid=next(iter(direct));method='EXACT_CFBD_NATIVE_ID' if gid==sid and sid.isdigit() else 'PINNED_LEGACY_SOURCE_ID'
+                g=universe.get((y,gid))
+                if not g:reason='NO_VERIFIED_CFBD_FINAL_ROLE'
+                elif day not in g['identity_dates']:reason='SOURCE_DATE_NOT_CORROBORATED'
+                elif pairs and tuple(sorted(map(_canonical_name,(g['home'],g['away'])))) not in pairs:reason='SOURCE_TEAM_PAIR_CONTRADICTION'
+            elif len(pairs)==1:
+                options=index.get((y,day,next(iter(pairs))),set())
+                if len(options)==1:gid=next(iter(options));method='EXACT_ORIGINAL_TEAM_PAIR_AND_DATE'
+                else:reason='AMBIGUOUS_TEAM_DATE' if options else 'NO_EXACT_TEAM_DATE'
+            else:reason='NO_SOURCE_ID_OR_VERIFIED_PAIR'
+        status=reason or ('MATCHED_PINNED_CANONICAL' if universe[y,gid]['canonical_role_final_verified'] else 'MATCHED_CFBD_RAW_ONLY')
+        counts[status]+=1
+        out[k]={'season':y,'source_game_id':sid,'source_dates':sorted(ds),'game_id':gid if not reason else None,'identity_method':method,'status':status,'canonical_role_final_verified':bool(not reason and universe[y,gid]['canonical_role_final_verified'])}
+    return out,universe,dict(counts)
+
+
+def v55_r26i_regrade_original(decisions,crosswalk,fixtures,reference_rows):
+    """Regrade selected side only after identity and independent opener
+    corroboration. The historical grade never chooses a line or orientation.
+    Raw-only matches are separately marked and cannot replace pinned history."""
+    refs=defaultdict(set)
+    for r in reference_rows:
+        if r.get('field') in ('spread_open','total_open'):
+            key=(int(r['season']),str(r['game_id']));g=fixtures.get(key)
+            if not g or not (r.get('stage1_identity_and_final_match') or g.get('raw_cfbd_verified')):continue
+            refs[(*key,r['field'])].update(v for _,x in r.get('provider_values',[]) if (v:=num(x)) is not None)
+    counts=Counter(); records=[]; windows=defaultdict(Counter); physical=Counter(); candidates=[]
+    for r in decisions:
+        y=int(r['test_season']);m=r['market'];sid=r['rule_id'];side=r['rule_decision_side'];src=str(r['source_game_id']);w=(m,sid,y);c=windows[w];c['original']+=1
+        x=crosswalk[y,src];gid=x['game_id'];reason=None;line=num(r['archived_market_open_price_unverified']);home_side=('OVER' if r['direction']=='PLAY_ON' else 'UNDER') if m=='totals' else ('HOME' if r['direction']=='PLAY_ON' else 'AWAY');different=side!=home_side
+        if different:c['different_home_contract']+=1
+        if not gid:reason=x['status']
+        else:
+            k=(y,gid);g=fixtures[k];physical[m,sid,y,gid]+=1
+            if m=='h2h':line=None
+            elif m=='totals':
+                if line is None or line not in refs.get((*k,'total_open'),set()):reason='OPEN_TOTAL_NOT_CORROBORATED'
+            elif m=='spreads':
+                options={line,-line} if line is not None else set();possible=options & refs.get((*k,'spread_open'),set())
+                if g.get('open_spread') is not None and g['open_spread'] in options:possible.add(g['open_spread'])
+                # Canonical paired opening line can disambiguate an observed
+                # absolute line, but never choose using the original outcome.
+                if g.get('open_spread') in possible:possible={g['open_spread']}
+                if len(possible)!=1:reason='OPEN_SPREAD_ORIENTATION_UNVERIFIED'
+                else:line=next(iter(possible))*(1 if side=='HOME' else -1)
+            else:reason='UNSUPPORTED_MARKET'
+            if not reason:
+                outcome=grade(m,side,line,g['hp'],g['ap'])
+                if outcome!=r['retrospective_rule_result'] or outcome not in ('WIN','LOSS','PUSH'):reason='GRADE_NOT_RECONCILED'
+        candidates.append((w,src,gid,side,line,r['retrospective_rule_result'],different,reason,x['status'],r['direction']))
+    for w,src,gid,side,line,outcome,different,reason,identity,direction in candidates:
+        m,sid,y=w;c=windows[w]
+        if gid and physical[m,sid,y,gid]>1:reason='PHYSICAL_GAME_RULE_COLLISION'
+        if reason:c[reason]+=1;counts[reason]+=1;continue
+        c['grade_verified']+=1;counts['grade_verified']+=1
+        if different:c['different_contract_grade_verified']+=1;counts['different_contract_grade_verified']+=1
+        counts[identity]+=1
+        anchor=None if m=='totals' else side if direction=='PLAY_ON' else ('AWAY' if side=='HOME' else 'HOME')
+        records.append({'market':m,'rule_id':sid,'season':y,'source_game_id':src,'game_id':gid,'side':side,'line':line,'grade':outcome,'anchor':anchor,'aligned_home_contract':not different,'identity_status':identity,'historical_selection_certified':False})
+    return records,dict(counts),[{'market':m,'rule_id':sid,'season':y,'counts':dict(c),'complete_grade_window':c['grade_verified']==c['original'],'original_membership_certified':False} for (m,sid,y),c in sorted(windows.items())]
+
+
+def v55_r26i_compare_historical_pair_votes(decisions,crosswalk,fixtures,raw_games,reference_rows,rules,evaluator,*,conflict_teams=()):
+    """Compare the independently evaluated paired contract against original
+    selected-side occurrences on the matched historical sample. This does not
+    certify original row membership (the generator also accepted singletons),
+    nor can a selected-only source establish nonfire completeness."""
+    conflict_teams=set(conflict_teams)
+    refs=defaultdict(set)
+    for r in reference_rows:
+        k=(int(r['season']),str(r['game_id']));g=fixtures.get(k)
+        if g and (r.get('stage1_identity_and_final_match') or g.get('raw_cfbd_verified')) and r.get('field') in ('spread_open','total_open'):
+            refs[(*k,r['field'])].update(v for _,x in r['provider_values'] if (v:=num(x)) is not None)
+    games_by_team=defaultdict(list)
+    for k,g in raw_games.items():
+        if not g or not (kick:=clock(g.get('kick'))):continue
+        for t,o,pf,pa in ((g['home'],g['away'],g.get('home_score'),g.get('away_score')),(g['away'],g['home'],g.get('away_score'),g.get('home_score'))):
+            games_by_team[k[0],t].append((kick,k[1],pf,pa,g.get('completed') is True))
+    for rows in games_by_team.values():rows.sort(key=lambda r:(r[0],r[1]))
+    rows=[];keys=[];chosen_lines={}
+    for k in sorted({(x['season'],x['game_id']) for x in crosswalk.values() if x['game_id']}):
+        g=raw_games.get(k);cf=fixtures.get(k)
+        if not g or not cf or not (kick:=clock(g.get('kick'))):continue
+        spread=cf.get('open_spread');totals=refs.get((*k,'total_open'),set());spreads=refs.get((*k,'spread_open'),set())
+        if spread is None and len(spreads)==1:spread=next(iter(spreads))
+        total=next(iter(totals)) if len(totals)==1 else None
+        chosen_lines[k]={'spreads':spread,'totals':total}
+        frame=[]
+        for side,t,o in (('HOME',g['home'],g['away']),('AWAY',g['away'],g['home'])):
+            row={'Week':g.get('week'),'Is_Home':int(side=='HOME') if g.get('neutral') is False else None,'Opening_Spread':spread*(1 if side=='HOME' else -1) if spread is not None else None,'Opening_Total':total,
+                 'Opponent_Subdivision':str(g.get('away_class' if side=='HOME' else 'home_class') or '').upper()}
+            if num(g.get('home_elo')) is not None and num(g.get('away_elo')) is not None:row['CFBD_Matchup_Elo_Adv']=(g['home_elo']-g['away_elo'])*(1 if side=='HOME' else -1)
+            for team,prefix in ((t,''),(o,'Opp_')):
+                hist=[x for x in games_by_team[k[0],team] if x[0]<kick]
+                if (k[0],team) in conflict_teams or not hist or any(not x[4] or x[2] is None or x[3] is None for x in hist) or len({x[0] for x in hist})!=len(hist):continue
+                last=hist[-1];margins=[x[2]-x[3] for x in hist];row['Team_WinPct_Prior' if not prefix else 'Opp_WinPct_Prior']=sum(1 if x>0 else .5 if x==0 else 0 for x in margins)/len(hist)
+                row[prefix+'Days_Since_Last_Game_System']=(kick-last[0]).total_seconds()/86400
+                if not prefix:row.update(Team_Game_Number_Prior=len(hist),Prev_Points_For=last[2],Prev_Points_Against=last[3],Pregame_Prev_SU_Margin=margins[-1])
+            frame.append(row)
+        keys.append(k);rows.extend(frame)
+    if not rows:return {'status':'HOLD_R26I_NO_HISTORICAL_PAIRED_INPUTS','bet_authority':0}
+    lookup={k:i for i,k in enumerate(keys)};by_market={};by_rule={(r['market'],r['rule_id']):r for r in rules};evaluated={}
+    for m in MARKETS:
+        relevant=[r for r in rules if r['market']==m];states=v55_r26i_atom_states(rows,m,relevant,evaluator);evaluated[m]=states
+        counts=Counter()
+        for i,k in enumerate(keys):
+            for r in relevant:
+                status,_=v55_r26i_vote(m,r['direction'],v55_r26i_rule_state(states[2*i],r),v55_r26i_rule_state(states[2*i+1],r));counts[status]+=1
+        by_market[m]=dict(counts)
+    compared=Counter();windows=defaultdict(Counter)
+    for r in decisions:
+        m,y,sid=r['market'],int(r['test_season']),r['rule_id'];w=windows[m,y,sid];rule=by_rule.get((m,sid));x=crosswalk[y,r['source_game_id']];k=(y,x['game_id']);i=lookup.get(k)
+        if not rule or i is None:reason='NO_EXACT_RULE_OR_GAME'
+        else:
+            h,a=evaluated[m][2*i:2*i+2];status,side=v55_r26i_vote(m,r['direction'],v55_r26i_rule_state(h,rule),v55_r26i_rule_state(a,rule))
+            line=num(r['archived_market_open_price_unverified']);expected=chosen_lines[k].get(m)
+            if m!='h2h' and (line is None or expected is None or (abs(line)!=abs(expected) if m=='spreads' else line!=expected)):reason='ORIGINAL_OPENER_NOT_EXACT'
+            elif status=='FIRED':reason='SELECTED_SIDE_MATCH' if side==r['rule_decision_side'] else 'SELECTED_SIDE_DIFFERENT'
+            else:reason=status
+        w[reason]+=1;compared[reason]+=1
+    return {'status':'R26I_HISTORICAL_PAIRED_VOTES_COMPARED','games':len(keys),'by_market':by_market,'original_decision_comparison':dict(compared),'windows':[{'market':m,'season':y,'rule_id':sid,'counts':dict(c)} for (m,y,sid),c in sorted(windows.items())],'selected_sample_only':True,'original_population_membership_certified':False,'historical_feature_vintage_certified':False,'bet_authority':0}
