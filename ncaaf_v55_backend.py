@@ -97,6 +97,18 @@ V55_MINER_OPENING_TOTAL_ATOMS=frozenset((
     'TOTAL_0_45','TOTAL_45_52','TOTAL_52_60','TOTAL_60_99','TOTAL_55_PLUS','TOTAL_58_PLUS',
 ))
 BRAINS=frozenset(('CORE','STAT','SYSTEM_MINER','PATHI','BIG_AL','PREDICTION_TRACKER','MARKET_RICH'))
+# R28.2: model forecasts are inputs, never independent betting systems.
+V55_FORECAST_ONLY_BRAINS=frozenset(('CORE','STAT'))
+V55_SYSTEM_ORIGIN_BRAINS=BRAINS-V55_FORECAST_ONLY_BRAINS
+
+def _v55_system_origin(f):
+    return family(f) in V55_SYSTEM_ORIGIN_BRAINS
+
+def _v55_system_component_keys(keys):
+    # Preserve full rule matching and validated combo performance elsewhere;
+    # only non-model system components receive independent support credit.
+    return [k for k in keys if isinstance(k,str) and '|' in k and _v55_system_origin(k.split('|',1)[0])]
+
 
 def sha(x):return hashlib.sha256(json.dumps(x,sort_keys=True,separators=(',',':'),allow_nan=False,default=str).encode()).hexdigest()
 def num(x):
@@ -383,80 +395,13 @@ def v55_verify_combined_model_authority_attestation(attestation, secret, *, now=
 
 def v55_apply_combined_model_authority(board_rows, shadow, attestation, *,
                                        secret='', now=None, max_bets=3):
-    """Optional independently certified combined-model path, not CORE gated.
+    """R28.2: standalone combined/stacked model authority is disabled.
 
-    Consumes only forward-scored exact same-book quotes already checked by
-    score_snapshot. Never reuses a research probability from an older game.
+    Preserve forecasts and any existing system rules that use model inputs.
+    A model-only attestation cannot grant a bet or independent confirmation.
     """
-    at=clock(now) if now else datetime.now(timezone.utc)
-    proof,status=v55_verify_combined_model_authority_attestation(attestation,secret,now=at)
-    audit={'status':status,'combined_authorized':0,'candidate_count':0,'bet_authority':0}
-    if proof is None:return board_rows,audit
-    if s(os.getenv('NCAAF_V55_BET_AUTHORITY_MODE','OFF')).upper()!='ON':
-        audit['status']='COMBINED_MODEL_AUTHORITY_OPERATOR_OFF';return board_rows,audit
-    scored=(shadow or {}).get('records',[])
-    if not isinstance(scored,list):return board_rows,{**audit,'status':'INVALID_LIVE_ML_SCORE_RECORDS'}
-    by_game=defaultdict(list)
-    for item in scored:
-        if str(item.get('market'))!=proof['market'] or str(item.get('book')).lower()!=str(proof['book']).lower():continue
-        variant=s(proof.get('model_variant') or 'COMBINED').upper()
-        if variant=='STACKED':
-            matched_model=(item.get('stacked_model_sha256')==proof['model_sha256'] and
-                           item.get('stacked_feature_schema_sha256')==proof['feature_schema_sha256'])
-        else:
-            matched_model=(item.get('combined_model_sha256')==proof['model_sha256'] and
-                           item.get('combined_feature_schema_sha256')==proof['feature_schema_sha256'])
-        if not matched_model:continue
-        if item.get('feature_original_capture_certified') is not True:
-            continue
-        combined=(item.get('models') or {}).get('STACKED' if variant=='STACKED' else 'COMBINED') or {}
-        ev=num(combined.get('shadow_ev_per_unit'))
-        prob=num(combined.get('shadow_probability'))
-        if ev is None or prob is None or not 0<prob<1 or ev<float(proof['min_live_ev']):continue
-        quoted=clock(item.get('quote_observed_at_utc'))
-        oldest=clock(item.get('oldest_pair_quote_observed_at_utc'))
-        kickoff=clock(item.get('kickoff_utc'))
-        if not (oldest and quoted and kickoff and oldest<=quoted<=at<kickoff
-                and at-oldest<=V55_EXECUTION_QUOTE_MAX_AGE):
-            continue
-        gid=s(item.get('game_id'));side=s(item.get('side')).upper()
-        if side not in (('OVER','UNDER') if proof['market']=='totals' else ('HOME','AWAY')):continue
-        by_game[(gid,proof['market'])].append((item,ev,prob))
-    selected=[];conflicts=0
-    for (gid,mkt),options in by_game.items():
-        if len({x[0]['side'] for x in options})>1:
-            conflicts+=1;continue  # opposite positive-EV predictions veto
-        chosen=max(options,key=lambda x:x[1]);selected.append((gid,*chosen))
-    selected.sort(key=lambda x:x[2],reverse=True)
-    audit.update(candidate_count=sum(map(len,by_game.values())),conflict_games=conflicts)
-    used=set()
-    for gid,item,ev,prob in selected:
-        if gid in used or len(used)>=max_bets:continue
-        row=next((r for r in board_rows if s(r.get('Game_ID') or r.get('game_id'))==gid),None)
-        if row is None or row.get('V55_Bet_Authority')==1:continue
-        used.add(gid)
-        row.update({'V55_Bet_Authority':1,'V55_Bet_Decision':'BET',
-           'V55_Authority_State':'VERIFIED_COMBINED_ML_OOS',
-           'V55_Authority_Policy_Id':'V55_COMBINED_OOS_CERT_V1',
-           'V55_Authority_Hold_Reason':None,
-           'V55_Selected_Market':proof['market'],
-           'V55_Policy_EV':round(ev,6),'V55_Policy_Win_Prob':round(prob,6),
-           'V55_Validated_Edge_ROI':float(proof.get('oos_realized_roi',0)),
-           'V55_Validated_Edge_Lower_ROI':float(proof['oos_roi_lower_adjusted']),
-           'V55_Validated_Edge_Certificate_ID':str(proof['model_sha256'])[:24],
-           'Backend_Quote_Book':item['book'],'Odds_American':item['quoted_odds'],
-           'Backend_Quote_Timestamp':item['quote_observed_at_utc'],
-           'V55_Authority_Quote_Age_Basis_UTC':item['oldest_pair_quote_observed_at_utc'],
-           'Current_Spread':item['quoted_line'],
-           'V55_Bet_Key':sha((gid,proof['market'],item['side']))[:28],
-           'V55_Unified_Research_State':'COMBINED_ML_VALIDATED',
-           'V55_Research_Selected_Side':item['side']})
-        if item['side'] in ('HOME','AWAY'):
-            row['Selected_Team']=(row.get('Home_Team') if item['side']=='HOME' else row.get('Away_Team'))
-        else:row['Selected_Team']=item['side']
-    audit.update(status='COMBINED_MODEL_CERTIFIED_PATH_EVALUATED',combined_authorized=len(used),bet_authority=int(bool(used)))
-    return board_rows,audit
-
+    return board_rows,{'status':'MODEL_FORECAST_ONLY__VALIDATED_SYSTEM_REQUIRED',
+                       'combined_authorized':0,'candidate_count':0,'bet_authority':0}
 
 def evaluate(board,signals,registry,*,now=None,extra_quotes=None,max_bets=3,allow_authority=True,
              historical_candidates=(),r4_authority_ready=False):
@@ -471,7 +416,7 @@ def evaluate(board,signals,registry,*,now=None,extra_quotes=None,max_bets=3,allo
     board=list(board);signals=list(signals)
     at=clock(now) if now else datetime.now(timezone.utc)
     if not at:raise ValueError('INVALID_TIME')
-    certs=checked_registry(registry,at)
+    certs=[c for c in checked_registry(registry,at) if _v55_system_component_keys(c['components'])]
     r4_by_quote=defaultdict(list)
     for r in historical_candidates or ():
         if isinstance(r,dict):r4_by_quote[_v55_r4_quote_key(r)].append(r)
@@ -533,7 +478,7 @@ def evaluate(board,signals,registry,*,now=None,extra_quotes=None,max_bets=3,allo
             p=payoff(c,q['odds'])
             if p is None or p['repriced_lower_roi']<=0 or p['repriced_roi']<.02:continue
             verified.append((c,p))
-        best=max(verified,key=lambda x:(len(x[0]['components']),x[1]['repriced_lower_roi'])) if verified else None
+        best=max(verified,key=lambda x:(len(_v55_system_component_keys(x[0]['components'])),x[1]['repriced_lower_roi'])) if verified else None
         # The historical builder has verified the sample, definition, source
         # and exact current quote. Recheck its decision payload before use.
         r4_valid=[]
@@ -543,17 +488,18 @@ def evaluate(board,signals,registry,*,now=None,extra_quotes=None,max_bets=3,allo
             if (r.get('eligible') is True and not r.get('holds') and r.get('status')=='QUALIFIED_CURRENT_EDGE'
                     and (r.get('historical_price_screen') or {}).get('pass') is True
                     and len(s(r.get('historical_qualification_id')))==64 and len(s(r.get('historical_sample_sha256')))==64
-                    and components and len({c[0] for c in components})==len(components)
+                    and components and any(_v55_system_origin(c[0]) for c in components) and len({c[0] for c in components})==len(components)
                     and all(c[0] in BRAINS and c[2]==q['market'] for c in components)
                     and len(set(r.get('capture_refs') or []))>=len(components)
                     and roi is not None and lower is not None and roi>=V55_R4_MIN_EV and lower>0):
                 r4_valid.append(r)
-        hb=max(r4_valid,key=lambda r:(r['expected_current_return']['repriced_lower_roi'],len(r['components']))) if r4_valid else None
+        hb=max(r4_valid,key=lambda r:(r['expected_current_return']['repriced_lower_roi'],sum(_v55_system_origin(c[0]) for c in r['components']))) if r4_valid else None
         # If the reader has not yet accepted R4, an existing eligible legacy
         # certificate can still be selected. R4 opposing evidence still vetoes.
         choose_r4=bool(hb and (not best or ((not allow_authority or r4_authority_ready) and
                       hb['expected_current_return']['repriced_lower_roi']>best[1]['repriced_lower_roi'])))
         selected_keys=[a+'|'+b for a,b,_ in hb['components']] if choose_r4 else (list(best[0]['components']) if best else [])
+        selected_keys=_v55_system_component_keys(selected_keys)
         metrics=hb['expected_current_return'] if choose_r4 else (best[1] if best else {})
         record={'game_id':q['game_id'],'market':q['market'],'side':q['side'],
                 'origins':sorted({r['origin'] for r in obs.values()}|hist_brains),
@@ -8402,7 +8348,7 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
                     dp,da=_v55_r28_evaluate_live(reg,vdoc,events,shadow,at)
                     direct_by_key={direct_key(p):p for p in dp}
                     direct_systems=vdoc['systems']
-                    direct_status={**da,'status':'PASS_DIRECT_DECISION_TEST','valid_systems':sum(v['system_valid'] for v in direct_systems.values()),'validity_sha256':os.getenv('NCAAF_V55_R28_DIRECT_VALIDITY_SHA256'),'bet_authority':0}
+                    direct_status={**da,'status':'PASS_DIRECT_DECISION_TEST','valid_systems':sum(v['system_valid'] for k,v in direct_systems.items() if _v55_system_origin(k.split('|',1)[0])),'valid_forecast_inputs':sum(v['system_valid'] for k,v in direct_systems.items() if family(k.split('|',1)[0]) in V55_FORECAST_ONLY_BRAINS),'validity_sha256':os.getenv('NCAAF_V55_R28_DIRECT_VALIDITY_SHA256'),'bet_authority':0}
                 except Exception as exc:
                     direct_by_key={};direct_systems={}
                     direct_status={'status':'HOLD_DIRECT_VALIDITY','error':type(exc).__name__+':'+str(exc)[:200],'bet_authority':0}
@@ -8523,11 +8469,15 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
             'reference_return':metrics.get('repriced_roi'),'reference_lower_return':metrics.get('repriced_lower_roi'),
             'reference_win_probability':metrics.get('win_probability'),'model_probability':model_p,'model_ev':model_ev,
             'holds':holds,'decision':'UNCERTIFIED','bet_authority':0,'evidence_group':s(e.get('evidence_family_key'))}
+        rec['forecast_only']=o[0] in V55_FORECAST_ONLY_BRAINS
+        if rec['forecast_only']:
+            rec['basis']='Model forecast only — not standalone system authority; '+basis
+            rec['decision']='FORECAST ONLY'
         if direct_enabled:
             v=direct_systems.get('|'.join(o),{})
             d=direct_by_key.get((k[0],k[1],o[0],o[1],z[2]))
-            rec['direct_system_valid']=v.get('system_valid') is True
-            rec['direct_holds']=v.get('holds',['DIRECT_SYSTEM_NOT_LINKED_OR_REGISTRY_UNAVAILABLE'])
+            rec['direct_system_valid']=_v55_system_origin(o[0]) and v.get('system_valid') is True
+            rec['direct_holds']=['MODEL_FORECAST_ONLY'] if rec['forecast_only'] else v.get('holds',['DIRECT_SYSTEM_NOT_LINKED_OR_REGISTRY_UNAVAILABLE'])
             # Only the same exact original event, sample and actual sportsbook
             # quote may become a test decision. Forecast fallback never qualifies.
             dl=(d or {}).get('r26j_live_grade',{}).get('lanes',[])
@@ -8535,11 +8485,13 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
         options[key[0],key[1]].append((rank,rec))
     out=defaultdict(list)
     for (gid,m),opts in sorted(options.items()):
-        rank,best=max(opts,key=lambda x:(bool(x[1].get('direct_test_eligible')),x[0],x[1]['brain'],x[1]['system'],x[1]['book'],x[1]['signal_capture_ref']))
-        supported=[r for rr,r in opts if rr[0]==2]
+        # Real system opinions outrank standalone model forecasts even if the
+        # forecast has a stronger descriptive historical screen.
+        rank,best=max(opts,key=lambda x:(bool(x[1].get('direct_test_eligible')),_v55_system_origin(x[1]['brain']),x[0],x[1]['brain'],x[1]['system'],x[1]['book'],x[1]['signal_capture_ref']))
+        supported=[r for rr,r in opts if rr[0]==2 and _v55_system_origin(r['brain'])]
         same=[r for r in supported if r['side']==best['side']];opp=[r for r in supported if r['side']!=best['side']]
         best=dict(best, supporting_brains=sorted({r['brain'] for r in same if r['brain']!=best['brain']}), opposing_brains=sorted({r['brain'] for r in opp}),
-            support_independence_certified=False,decision='PASS — CONFLICT' if opp else 'UNCERTIFIED')
+            support_independence_certified=False,decision='FORECAST ONLY' if best.get('forecast_only') else 'PASS — CONFLICT' if opp else 'UNCERTIFIED')
         if direct_enabled and best.get('direct_test_eligible') and not opp:
             best['decision']='TEST BET'
             # No independence uplift or wager authority in this rollout.
@@ -15368,7 +15320,7 @@ def integration_test_main(argv=None):
 # Compatibility with the existing immutable R28 validity registry. The relocated
 # implementation has its own exact source-block digest; no registry rewrite needed.
 _V55_R28_LEGACY_QUALIFIER_SHA256 = 'afae8351fdb607de2637a28df6a209d19ca2f86a1c6ce8a800ff330eefcc4f9f'
-_V55_R28_EMBEDDED_SHA256 = '94374a15b74e8df57661eab6802e756026443e104ceba721d1eddddf3bbc0005'
+_V55_R28_EMBEDDED_SHA256 = '3772c9e38cad9cf3502b1a238bbf08a7f9b052252655fa598ffaab63e883dbc3'
 def _v55_r28_embedded_code_verified():
     try:
         source = Path(__file__).read_text(encoding='utf-8')
@@ -15541,6 +15493,8 @@ def _v55_r28_evaluate_live(registry, validity, events, shadow, at):
     picks,counts=_v55_r28_registry().live_picks(registry,events,shadow,at,_v55_r28_backend)
     eligible=[]; rejected=Counter(); directions=defaultdict(set)
     for p in picks:
+        if not _v55_system_origin(p.get('source_family')):
+            rejected['MODEL_FORECAST_ONLY']+=1;continue
         key='|'.join((p['source_family'],p['system_id'],p['market']));v=validity['systems'].get(key,{})
         if not v.get('system_valid'):rejected['SYSTEM_NOT_VALID']+=1;continue
         base=registry['systems'][key]
