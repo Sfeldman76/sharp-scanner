@@ -8384,6 +8384,39 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now):
     at=clock(now)
     q=(history or {}).get('r4_qualification') or {}
     picks=(q.get('r16_unified_handoff') or {}).get('picks') or []
+    # R26L3: persistent exact historical lookup is a separate research lane.
+    # Retain the existing authority evaluator and non-registry research lanes.
+    if os.getenv('NCAAF_V55_RESEARCH_REGISTRY_URI'):
+        try:
+            import v55_research_registry as registry_lookup
+            reg=registry_lookup.load((history or {}).get('sha256'),sys.modules[__name__])
+            fresh,stats=registry_lookup.live_picks(reg,events,shadow,at,sys.modules[__name__])
+            def rk(p):return (_v55_r4_quote_key(p),clock(p.get('kickoff_utc')),p.get('source_family'),p.get('system_id'),p.get('signal_capture_ref'))
+            merged={};ambiguous=set()
+            for p in picks:
+                k=rk(p)
+                if k in merged and merged[k]!=p:ambiguous.add(k)
+                merged[k]=p
+            for p in fresh:
+                k=rk(p)
+                if k in ambiguous:continue
+                old=merged.get(k,{})
+                new_lane=p['r26j_live_grade']['lanes'][0]
+                grade=old.get('r26j_live_grade') or {}
+                old_lanes=grade.get('lanes') or []
+                direct=[l for l in old_lanes if l.get('mode')=='R18_PINNED_DIRECT_REFERENCE']
+                if direct and any(l.get('sample_sha256')!=new_lane['sample_sha256'] or l.get('numerical_pass')!=new_lane['numerical_pass'] for l in direct):
+                    stats['EXISTING_REFERENCE_DISAGREEMENT']=stats.get('EXISTING_REFERENCE_DISAGREEMENT',0)+1
+                    # Do not choose between disagreeing sources; keep only a
+                    # separately labeled point forecast, never a reference pass.
+                    merged[k]={**old,'r26j_live_grade':None,'qualification_holds':list(old.get('qualification_holds') or [])+['REGISTRY_REFERENCE_DISAGREEMENT']}
+                    continue
+                merged[k]={**old,**p,'qualification_holds':sorted(set((old.get('qualification_holds') or [])+p['qualification_holds'])),
+                    'r26j_live_grade':{**grade,**p['r26j_live_grade'],'lanes':[new_lane]+[l for l in old_lanes if l.get('mode')!='R18_PINNED_DIRECT_REFERENCE']}}
+            picks=[v for k,v in merged.items() if k not in ambiguous]
+            print('[NCAAF-V55-R26L3-REGISTRY] '+json.dumps({'status':'PASS_RESEARCH_LOOKUP','registry_sha256':os.getenv('NCAAF_V55_RESEARCH_REGISTRY_SHA256'),'indexed_systems':reg['indexed_systems'],'counts':stats,'bet_authority':0},sort_keys=True))
+        except Exception as exc:
+            print('[NCAAF-V55-R26L3-REGISTRY] '+json.dumps({'status':'HOLD_REGISTRY_LOOKUP','error':type(exc).__name__+':'+str(exc)[:200],'existing_research_path_preserved':True,'bet_authority':0},sort_keys=True))
     links={(x['family'],x['system_id'],x['market']):x for x in (q.get('r5_recovered_history_links') or {}).get('records',[])}
     review={(x['family'],x['system_id'],x['market']):x for x in (q.get('r20_original_evidence_review') or {}).get('systems',[])}
     current={}; collisions=set()
