@@ -1,0 +1,44 @@
+steps:
+- id: Build
+  name: gcr.io/cloud-builders/docker
+  args:
+  - build
+  - -f
+  - Dockerfile
+  - -t
+  - gcr.io/sharplogger/github.com/sfeldman76/sharp-scanner:$COMMIT_SHA
+  - .
+- id: Verify-runtime-files
+  name: gcr.io/cloud-builders/docker
+  args:
+  - run
+  - --rm
+  - --entrypoint
+  - python
+  - gcr.io/sharplogger/github.com/sfeldman76/sharp-scanner:$COMMIT_SHA
+  - -m
+  - py_compile
+  - /app/ncaaf_v55_backend.py
+  - /app/ncaaf_v55_board.py
+  - /app/ncaaf_v55_research.py
+  - /app/v55_research_registry.py
+- id: Push-commit
+  name: gcr.io/cloud-builders/docker
+  args:
+  - push
+  - gcr.io/sharplogger/github.com/sfeldman76/sharp-scanner:$COMMIT_SHA
+- id: Deploy
+  name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+  entrypoint: gcloud
+  args:
+  - run
+  - services
+  - update
+  - sharp-scanner
+  - --project=sharplogger
+  - --region=us-east4
+  - --image=gcr.io/sharplogger/github.com/sfeldman76/sharp-scanner:$COMMIT_SHA
+  - --update-labels=commit-sha=$COMMIT_SHA,gcb-build-id=$BUILD_ID
+  - --quiet
+options:
+  logging: CLOUD_LOGGING_ONLY

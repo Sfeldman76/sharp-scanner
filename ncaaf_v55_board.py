@@ -161,6 +161,55 @@ def _verify_authorized_rows(weekly,audit):
     return True
 
 
+# R26L4: lossless bounded transport for large board snapshots. Existing small
+# DATA/COMPLETE snapshots remain readable; no schema migration is required.
+_V55_PART_CHARS = 400_000
+_V55_MAX_WIRE_BYTES = 8_000_000
+
+
+def _v55_wire_bytes(record):
+    return len(json.dumps(record, ensure_ascii=True, allow_nan=False).encode('utf-8'))
+
+
+def _v55_board_data_records(base, payload):
+    single = {**base, 'record_kind':'DATA', 'payload_json':payload, 'audit_json':None}
+    if len(payload.encode('utf-8')) <= _V55_MAX_WIRE_BYTES and _v55_wire_bytes(single) <= _V55_MAX_WIRE_BYTES:
+        return [single]
+    parts = [payload[i:i+_V55_PART_CHARS] for i in range(0,len(payload),_V55_PART_CHARS)]
+    records = [{**base, 'record_kind':f'DATA_PART:{i:08d}:{len(parts):08d}',
+                'payload_json':part, 'audit_json':None} for i,part in enumerate(parts)]
+    if any(_v55_wire_bytes(r)>_V55_MAX_WIRE_BYTES for r in records):
+        raise RuntimeError('V55_BOARD_PART_WIRE_LIMIT')
+    return records
+
+
+def _v55_reassemble_board_data(rows, identity):
+    # identity can be a COMPLETE row or an expected publication namespace.
+    if not rows:
+        raise RuntimeError('V55_BQ_PUBLICATION_INCOMPLETE_OR_MISSING')
+    for r in rows:
+        if (str(r.snapshot_id)!=str(identity.snapshot_id) or r.payload_sha256!=identity.payload_sha256
+                or r.row_count!=identity.row_count or r.publication_type!=identity.publication_type
+                or not isinstance(r.payload_json,str)):
+            raise RuntimeError('V55_BQ_SNAPSHOT_IDENTITY_MISMATCH')
+    if len(rows)==1 and rows[0].record_kind=='DATA':
+        payload=rows[0].payload_json
+    else:
+        parts={}; total=None
+        for r in rows:
+            m=re.fullmatch(r'DATA_PART:(\d{8}):(\d{8})',str(r.record_kind))
+            if not m:raise RuntimeError('V55_BQ_INVALID_DATA_PART')
+            i,n=map(int,m.groups())
+            if n<1 or i>=n or i in parts or (total is not None and total!=n):
+                raise RuntimeError('V55_BQ_INVALID_DATA_PART')
+            total=n;parts[i]=r.payload_json
+        if len(parts)!=total:raise RuntimeError('V55_BQ_MISSING_DATA_PART')
+        payload=''.join(parts[i] for i in range(total))
+    if hashlib.sha256(payload.encode('utf-8')).hexdigest()!=identity.payload_sha256:
+        raise RuntimeError('V55_BQ_SNAPSHOT_HASH_MISMATCH')
+    return payload
+
+
 def publish_dataframe(weekly, audit, *, bq_client=None, publication_type="WEEKLY"):
     """Publish a whole V5.5 forecast only after its source assertions pass.
 
@@ -183,8 +232,6 @@ def publish_dataframe(weekly, audit, *, bq_client=None, publication_type="WEEKLY
     # to_json converts datetimes/NaN to transport-safe values; do not synthesize
     # missing price fields or normalize data away from the model's own results.
     payload = safe.to_json(orient="records", date_format="iso", date_unit="ms")
-    if len(payload.encode("utf-8")) > 8_000_000:
-        raise RuntimeError("V55_BOARD_PAYLOAD_OVER_8MB")
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
     snapshot_id = uuid.uuid4().hex
     now = _utcnow().isoformat()
@@ -196,9 +243,11 @@ def publish_dataframe(weekly, audit, *, bq_client=None, publication_type="WEEKLY
             "publication_type":publication_type}
     client = bq_client or bigquery.Client(project="sharplogger")
     _ensure_table(client)
-    data = {**base, "record_kind":"DATA", "payload_json":payload, "audit_json":None}
+    records = _v55_board_data_records(base,payload)
     try:
-        errors = client.insert_rows_json(TABLE,[data],row_ids=[snapshot_id+":DATA"])
+        for data in records:
+            errors = client.insert_rows_json(TABLE,[data],row_ids=[snapshot_id+":"+data["record_kind"]])
+            if errors:raise RuntimeError("V55_BQ_DATA_WRITE_FAILED:"+str(errors)[:600])
     except Exception as exc:
         # No silent fallback to V1, no dashboard cache masquerading as a publish.
         if "bigquery.tables.updateData" in str(exc) or "Access Denied: Table" in str(exc):
@@ -213,19 +262,21 @@ def publish_dataframe(weekly, audit, *, bq_client=None, publication_type="WEEKLY
         raise
     if errors:
         raise RuntimeError("V55_BQ_DATA_WRITE_FAILED:" + str(errors)[:600])
-    # Verify the staged DATA is query-visible before exposing a COMPLETE marker.
-    q = f"SELECT payload_sha256,row_count FROM `{TABLE}` WHERE snapshot_id=@sid AND record_kind='DATA'"
+    # Verify actual persisted bytes, not only their stored hash metadata.
+    from types import SimpleNamespace
+    q = f"SELECT snapshot_id,record_kind,payload_json,payload_sha256,row_count,publication_type FROM `{TABLE}` WHERE snapshot_id=@sid AND (record_kind='DATA' OR STARTS_WITH(record_kind,'DATA_PART:'))"
     cfg=bigquery.QueryJobConfig(query_parameters=[bigquery.ScalarQueryParameter("sid","STRING",snapshot_id)])
-    matches=[]
     for attempt in range(4):
         matches=list(client.query(q,job_config=cfg).result())
-        if len(matches)==1 and matches[0].payload_sha256==digest and int(matches[0].row_count)==len(weekly):
+        try:
+            restored=_v55_reassemble_board_data(matches,SimpleNamespace(**base))
+            if restored!=payload:raise RuntimeError('V55_BQ_DATA_READBACK_MISMATCH')
             break
-        if attempt < 3:
+        except RuntimeError:
+            if attempt==3:raise
             import time
             time.sleep(1.0)
-    if len(matches)!=1 or matches[0].payload_sha256!=digest or int(matches[0].row_count)!=len(weekly):
-        raise RuntimeError("V55_BQ_DATA_NOT_QUERY_VISIBLE")
+    logging.info('[NCAAF-V55-R26L4-BOARD-TRANSPORT] payload_bytes=%d parts=%d max_record_wire_bytes=%d',len(payload.encode('utf-8')),len(records),max(map(_v55_wire_bytes,records)))
     commit = {**base, "record_kind":"COMPLETE", "payload_json":None,"audit_json":audit_json}
     try:
         errors=client.insert_rows_json(TABLE,[commit],row_ids=[snapshot_id+":COMPLETE"])
@@ -261,17 +312,13 @@ def read_published_latest(*, bq_client=None, max_market_age_minutes=180):
                            WHERE record_kind='COMPLETE'
                            ORDER BY published_at DESC LIMIT 1)"""
     rows=list(client.query(q).result())
-    if len(rows)!=2 or {str(r.record_kind) for r in rows}!={"DATA","COMPLETE"}:
-        raise RuntimeError("V55_BQ_PUBLICATION_INCOMPLETE_OR_MISSING")
-    data=next(r for r in rows if r.record_kind=="DATA")
-    commit=next(r for r in rows if r.record_kind=="COMPLETE")
-    if str(data.snapshot_id)!=str(commit.snapshot_id) or data.payload_sha256!=commit.payload_sha256 or data.row_count!=commit.row_count:
-        raise RuntimeError("V55_BQ_SNAPSHOT_IDENTITY_MISMATCH")
-    if hashlib.sha256(data.payload_json.encode("utf-8")).hexdigest()!=commit.payload_sha256:
-        raise RuntimeError("V55_BQ_SNAPSHOT_HASH_MISMATCH")
+    commits=[r for r in rows if r.record_kind=='COMPLETE']
+    if len(commits)!=1:raise RuntimeError('V55_BQ_PUBLICATION_INCOMPLETE_OR_MISSING')
+    commit=commits[0]
+    payload=_v55_reassemble_board_data([r for r in rows if r.record_kind!='COMPLETE'],commit)
     audit=json.loads(commit.audit_json)
     _verify_audit(audit)
-    vals=json.loads(data.payload_json)
+    vals=json.loads(payload)
     if not isinstance(vals,list) or len(vals)!=int(commit.row_count):
         raise RuntimeError("V55_BQ_ROW_COUNT_MISMATCH")
     frame=pd.DataFrame(vals)
