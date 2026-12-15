@@ -1,0 +1,5 @@
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+RUN python -c "import hashlib; from pathlib import Path; allowed={'ncaaf_v55_backend.py':{'afa54b3c90826046d309c5570265712540e5e5e15942023571fa12755aca9091','fb9151607492635b75169a56b1ed77f187585d0d62f56f7d39ef0a7aba78df80','9cf0d393570500e278404be29f85e74aaf2960a3a5bbe1f98034cdb107a25d4c'},'ncaaf_v55_research.py':{'b635b4dc1ce83a4a2768cb3b1aa2c21333a85d81cc9dafd385dc9037ee689d27','e4dd8236450009ee836b42318229204429d9a700d502172bb7b056545b519e1d'},'ncaaf_v55_board.py':{'19032d0b56f5cfc25c2ba9c76c4d4fcce014fc96e647a8efd9dd72fbd7200881','65ee88bc4d551a2b655d77ca7ab9a1e8336c74324d32ffa883ca60dd5b43c9a3'}}; actual={k:hashlib.sha256((Path('/app')/k).read_bytes()).hexdigest() for k in allowed}; print(actual); assert all(v in allowed[k] for k,v in actual.items()), 'UNKNOWN_SCANNER_BASE_SOURCE_STOP'"
+COPY ncaaf_v55_backend.py ncaaf_v55_research.py ncaaf_v55_board.py /app/
+RUN python -m py_compile /app/ncaaf_v55_backend.py /app/ncaaf_v55_research.py /app/ncaaf_v55_board.py

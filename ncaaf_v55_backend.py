@@ -8597,7 +8597,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     # future rows. The separate historical seven-brain and ML artifacts remain
     # independent; do not reconstruct a retired CORE weekly prediction.
     weekly,source_audit=read_current_cfbd_fixture_slate(bq)
-    log('[NCAAF-V55-CANONICAL-FIXTURE-SOURCE] '+json.dumps(source_audit,sort_keys=True))
+    log('[NCAAF-V55-CANONICAL-FIXTURE-SOURCE] '+json.dumps(source_audit,sort_keys=True,default=str))
     # Clear older authority and candidate fields from input before the new
     # engine writes a fresh canonical record. Preserve CORE's original pick.
     base=weekly.copy()
@@ -8687,7 +8687,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     if (producer_audit.get('status')=='PASS_PROSPECTIVE_CAPTURED' and
             seven_brain_input_audit.get('status')=='NOT_CONFIGURED'):
         seven_brain_input_audit['status']='PASS_PROSPECTIVE_PRODUCER_CAPTURE'
-    log('[NCAAF-V55-SEVEN-BRAIN-INPUT-AUDIT] '+json.dumps(seven_brain_input_audit,sort_keys=True))
+    log('[NCAAF-V55-SEVEN-BRAIN-INPUT-AUDIT] '+json.dumps(seven_brain_input_audit,sort_keys=True,default=str))
     registry_uri=s(os.environ.get('NCAAF_V55_ROI_REGISTRY_URI')) or (
         'gs://'+bucket+'/research/ncaaf/v55/two_engine_roi/current_registry.json')
     try:
@@ -8706,7 +8706,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     registry_audit['clean_rows']=int((registry or {}).get('clean_rows') or 0) if isinstance(registry,dict) else 0
     registry_audit['source_handoff_status']=s((registry or {}).get('source_handoff_status')) if isinstance(registry,dict) else ''
     registry_audit['needs_original_event_ledger']=bool(registry_audit['clean_rows']==0)
-    log('[NCAAF-V55-SEVEN-BRAIN-ROI-READINESS] '+json.dumps(registry_audit,sort_keys=True))
+    log('[NCAAF-V55-SEVEN-BRAIN-ROI-READINESS] '+json.dumps(registry_audit,sort_keys=True,default=str))
 
     ml_uri=s(os.environ.get('NCAAF_V55_ML_MANIFEST_URI')) or (
         'gs://'+bucket+'/research/ncaaf/v55/ml/current_manifest.json')
@@ -8717,7 +8717,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
         active_manifest=None
         ml_audit={'status':'HOLD_ML_MANIFEST_UNAVAILABLE',
                   'error':type(exc).__name__+':'+str(exc),'bet_authority':0}
-    log('[NCAAF-V55-ML-SHADOW-MANIFEST] '+json.dumps(ml_audit,sort_keys=True))
+    log('[NCAAF-V55-ML-SHADOW-MANIFEST] '+json.dumps(ml_audit,sort_keys=True,default=str))
     # Full-history score-regression research artifacts are loaded only when
     # current pregame CFBD feature records are supplied with exact provenance.
     # No hidden feature inference from the weekly board or postgame warehouse.
@@ -8764,7 +8764,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
         ml_feature_rows=[]
         feature_audit={'status':'HOLD_LIVE_CFBD_FEATURE_SOURCE',
                        'error':type(exc).__name__+':'+str(exc),'bet_authority':0}
-    log('[NCAAF-V55-FULL-HISTORY-FEATURE-AUDIT] '+json.dumps(feature_audit,sort_keys=True))
+    log('[NCAAF-V55-FULL-HISTORY-FEATURE-AUDIT] '+json.dumps(feature_audit,sort_keys=True,default=str))
     # Full-history Miner V5 evaluates side-specific, audited pregame feature
     # records; no V2 votes and no retrospective replay promoted to live.
     try:
@@ -8794,7 +8794,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     try:
         extra_market,extra_market_audit=read_current_other_market_quotes(bq,board_rows,horizon_days=14)
         extra_quotes.extend(extra_market)
-        log('[NCAAF-V55-H2H-TOTAL-QUOTE-SOURCE] '+json.dumps(extra_market_audit,sort_keys=True))
+        log('[NCAAF-V55-H2H-TOTAL-QUOTE-SOURCE] '+json.dumps(extra_market_audit,sort_keys=True,default=str))
     except Exception as exc:
         log('[NCAAF-V55-H2H-TOTAL-QUOTE-HOLD] '+type(exc).__name__+':'+str(exc)[:240])
     quote_clock=datetime.now(timezone.utc)
@@ -8825,7 +8825,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
         except Exception as exc:
             library_audit={'status':'HOLD_PUBLISHED_MINER_LIBRARY',
                            'error':type(exc).__name__+':'+str(exc)[:240]}
-    log('[NCAAF-V55-PUBLISHED-MINER-LIBRARY] '+json.dumps(library_audit,sort_keys=True))
+    log('[NCAAF-V55-PUBLISHED-MINER-LIBRARY] '+json.dumps(library_audit,sort_keys=True,default=str))
     signals=[event for event in signals
              if isinstance(event,dict) and event.get('producer')!=V55_RECOVERED_MARKET_PRODUCER]
     signals,live_identity_audit=canonicalize_live_signal_game_ids(signals,board)
@@ -8833,19 +8833,19 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
         source_hold=None
     combination_audit=seven_brain_live_combination_audit(signals)
     log('[NCAAF-V55-SEVEN-BRAIN-LIVE-COMBINATIONS] '+json.dumps(
-        {k:v for k,v in combination_audit.items() if k!='examples'},sort_keys=True))
+        {k:v for k,v in combination_audit.items() if k!='examples'},sort_keys=True,default=str))
     history={}
     try:
         history=grade_v55_live_picks_from_history(gcs,bucket,signals,verified_pairs,bq_client=bq)
     except Exception as exc:
         history={'status':'HOLD_HISTORICAL_GRADE_SOURCE','error':type(exc).__name__+':'+str(exc)[:200]}
     history_summary={k:v for k,v in history.items() if k not in ('picks','exact_combinations')}
-    log('[NCAAF-V55-CURRENT-PICK-HISTORICAL-GRADES] '+json.dumps(history_summary,sort_keys=True))
+    log('[NCAAF-V55-CURRENT-PICK-HISTORICAL-GRADES] '+json.dumps(history_summary,sort_keys=True,default=str))
     output,audit=evaluate_v55_grade_handoff(
         board_rows,signals,registry,history,extra_quotes=extra_quotes,allow_authority=(mode=='LIVE'))
     handoff=audit['graded_pick_authority_handoff']
     handoff.pop('picks')
-    log('[NCAAF-V55-GRADED-PICK-AUTHORITY-HANDOFF] '+json.dumps(handoff,sort_keys=True))
+    log('[NCAAF-V55-GRADED-PICK-AUTHORITY-HANDOFF] '+json.dumps(handoff,sort_keys=True,default=str))
     audit['two_engine_live_identity_matching']=live_identity_audit
     audit['seven_brain_live_combinations']={k:v for k,v in combination_audit.items() if k!='examples'}
     seven_brain_input_audit['total_original_events_including_new_capture']=len(signals)
@@ -8899,11 +8899,11 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
                 row['V55_ML_Full_History_Shadow_JSON']=json.dumps(per_game.get(gid,[]),sort_keys=True,allow_nan=False)
                 row['V55_ML_Full_History_Shadow_Status']=shadow['status'] if gid in per_game else 'NO_MATCHED_ML_SHADOW'
             log('[NCAAF-V55-FULL-HISTORY-LIVE-SCORING] '+json.dumps(
-                {k:v for k,v in shadow.items() if k!='records'},sort_keys=True))
+                {k:v for k,v in shadow.items() if k!='records'},sort_keys=True,default=str))
         except Exception as exc:
             shadow={'status':'HOLD_FULL_HISTORY_SCORING_EXCEPTION',
                     'error':type(exc).__name__+':'+str(exc),'bet_authority':0}
-            log('[NCAAF-V55-FULL-HISTORY-SCORING-HOLD] '+json.dumps(shadow,sort_keys=True))
+            log('[NCAAF-V55-FULL-HISTORY-SCORING-HOLD] '+json.dumps(shadow,sort_keys=True,default=str))
     # R13: reconcile all producer outputs AFTER model capture, not the early input-only audit.
     signals,live_identity_audit=canonicalize_live_signal_game_ids(signals,board)
     signals,final_capture_audit=v55_reconcile_seven_brain_captures(signals,now=datetime.now(timezone.utc))
@@ -8914,7 +8914,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     seven_brain_input_audit['final_capture_reconciliation']=final_capture_audit
     seven_brain_input_audit['published_miner_library']=library_audit
     seven_brain_input_audit['model_capture']=shadow.get('r4_prospective_model_capture',{})
-    log('[NCAAF-V55-R13-FINAL-SEVEN-BRAIN-CAPTURE] '+json.dumps(final_capture_audit,sort_keys=True))
+    log('[NCAAF-V55-R13-FINAL-SEVEN-BRAIN-CAPTURE] '+json.dumps(final_capture_audit,sort_keys=True,default=str))
     if signals and source_hold=='LIVE_ORIGINAL_DIRECTIONAL_SIGNAL_FEED_NOT_CONFIGURED':source_hold=None
     # R4: final decision is made here, AFTER scoring. Legacy and R4 inputs
     # share one selection, conflict veto, emergency switch and game cap.
@@ -8983,7 +8983,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
         audit['v55_authorized_bet_rows']=sum(int(bool(r.get('V55_Bet_Authority'))) for r in output)
         audit['v55_bet_authority']=1
         audit['v55_policy_status']='VERIFIED_COMBINED_ML_EDGES_PUBLISHED'
-    log('[NCAAF-V55-COMBINED-MODEL-AUTHORITY] '+json.dumps(combined_audit,sort_keys=True))
+    log('[NCAAF-V55-COMBINED-MODEL-AUTHORITY] '+json.dumps(combined_audit,sort_keys=True,default=str))
     audit['ml_full_history_live_handoff']={k:v for k,v in shadow.items() if k!='records'}
     audit['ml_full_history_forward_feature_source']=feature_audit
 
@@ -9047,7 +9047,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
             'games':len(output),'prices':pricing.get('priced_games'),
             'live_signal_rows':len(signals),'certificates':audit.get('v55_validated_edge_certificates'),
             'would_authorize':audit.get('v55_authorized_bet_rows'),
-            'hold':source_hold,'old_authority_executed':False},sort_keys=True))
+            'hold':source_hold,'old_authority_executed':False},sort_keys=True,default=str))
         return {'status':'SHADOW_NO_PUBLICATION','rows':len(output),
                 'signals':len(signals),'authority':0,'hold':source_hold}
 
@@ -9062,7 +9062,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     result=publish_snapshot(output,audit,client=bq)
     log('[NCAAF-V55-TWO-ENGINE-BACKEND-PUBLISH] '+json.dumps({
         **result,'signals':len(signals),'certificates':audit.get('v55_validated_edge_certificates'),
-        'source_holds':source_hold,'old_authority_executed':False},sort_keys=True))
+        'source_holds':source_hold,'old_authority_executed':False},sort_keys=True,default=str))
     return result
 
 def main(argv=None):
