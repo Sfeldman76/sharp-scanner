@@ -8320,6 +8320,99 @@ def _v55_r26j2_board_forecast(f):
     return out
 
 
+
+# R29: direct identity matching before price filtering; no administrative approval.
+def _v55_r29_live_picks(doc,events,shadow,at,b):
+    """Only original executed captures against an exact fresh paired market.
+    No historical rule firing inferred; no automatic certification."""
+    quotes={};bad=set();counts=Counter();index={};conflict=set()
+    for f in shadow.get('records',[]):
+        k=(b._v55_r4_quote_key(f,proposal=True),b.clock(f.get('kickoff_utc')));qt=k[0][-1];old=b.clock(f.get('oldest_pair_quote_observed_at_utc'));kick=k[1]
+        if not(qt and old and kick and old<=qt<=at<kick and at-old<=timedelta(minutes=30) and b.profit(k[0][5]) is not None):continue
+        if k in quotes and quotes[k]!=f:bad.add(k)
+        quotes[k]=f
+    # Verify both price sides really exist in the same book, line and kickoff.
+    groups=defaultdict(list)
+    for k,f in quotes.items():
+        if k in bad:continue
+        gid,m,side,book,line,odds,qt=k[0]
+        if m not in ('spreads','totals') or line is None:continue
+        groups[(gid,m,book,abs(line) if m=='spreads' else line,k[1])].append(k)
+    paired=set()
+    for group,ks in groups.items():
+        a,c=('HOME','AWAY') if group[1]=='spreads' else ('OVER','UNDER')
+        xs=[k for k in ks if k[0][2]==a];ys=[k for k in ks if k[0][2]==c]
+        if len(xs)!=1 or len(ys)!=1:continue
+        x,y=xs[0],ys[0]
+        if group[1]=='spreads' and abs(x[0][4]+y[0][4])>1e-8:continue
+        if abs((x[0][-1]-y[0][-1]).total_seconds())>900:continue
+        paired.update((x,y))
+    for e in events:
+        if not isinstance(e,dict):continue
+        fam=b.family(e.get('source_family'));sid=b.s(e.get('system_id'));m=b.market(e.get('market'));key='|'.join((fam,sid,m));r=doc['systems'].get(key)
+        if not r:counts['EXACT_KEY_ABSENT']+=1;continue
+        counts['EXACT_KEY_MATCH']+=1
+        if not r.get('definition_sha256'):counts['HISTORICAL_DEFINITION_ABSENT']+=1;continue
+        if e.get('frozen_definition_sha256')!=r['definition_sha256']:counts['DEFINITION_DRIFT']+=1;continue
+        counts['DEFINITION_MATCH']+=1
+        k=(b._v55_r4_quote_key(e),b.clock(e.get('kickoff_utc')));obs=b.clock(e.get('signal_observed_at_utc'));ref=b.s(e.get('signal_capture_ref'))
+        if k not in paired or not(ref and obs and k[0][-1]<=obs<=at<k[1] and b.s(e.get('quote_capture_ref')) and b.truth(e.get('direction_verified')) and e.get('original_event_created_prospectively') is True):counts['CAPTURE_OR_FRESH_PAIR_HOLD']+=1;continue
+        if e.get('frozen_definition_sha256')!=r['definition_sha256']:counts['DEFINITION_DRIFT']+=1;continue
+        if fam=='SYSTEM_MINER':
+            if e.get('producer')!=b.V55_LIBRARY_MINER_PRODUCER or e.get('rule_registry_sha256')!=r.get('library_sha256'):counts['MINER_SOURCE_DRIFT']+=1;continue
+        elif fam in ('CORE','STAT'):
+            if e.get('model_artifact_sha256')!=r.get('model_artifact_sha256') or e.get('model_recipe_sha256')!=r.get('recipe_sha256') or not b._v55_r14_model_reference_capture_valid(e,e,at):counts['MODEL_RECIPE_OR_CAPTURE_DRIFT']+=1;continue
+        elif not b._v55_system_origin(fam):counts['UNSUPPORTED_ORIGIN']+=1;continue
+        # Expert families require exact saved definition and original capture.
+        # Historical rule equivalence and source evidence remain required downstream.
+        d=_v55_r28_registry().lookup(doc,key,k[0][2],k[0][4],k[0][5],b)
+        if not d:counts['NO_EXACT_REFERENCE_STRATUM']+=1;continue
+        z=(key,k,ref)
+        item={'source_family':fam,'system_id':sid,'market':m,'game_id':k[0][0],'side':k[0][2],'book':k[0][3],'line':k[0][4],'odds':k[0][5],
+              'quote_observed_at_utc':k[0][-1].isoformat(),'kickoff_utc':k[1].isoformat(),'signal_capture_ref':ref,'qualification_holds':r['production_holds'],
+              'r26j_live_grade':{'status':'R26J_LIVE_REFERENCE_GRADED','lanes':[d]},'bet_authority':0}
+        if z in index and index[z]!=item:conflict.add(z)
+        index[z]=item
+    picks=[v for k,v in index.items() if k not in conflict]
+    counts['LOOKUP_MATCHED']=len(picks);counts['NUMERICAL_PASS']=sum(p['r26j_live_grade']['lanes'][0]['numerical_pass'] for p in picks);counts['DUPLICATE_CONFLICT']=len(conflict)
+    return picks,dict(counts)
+
+
+def _v55_r29_system_holds(v, r):
+    # The pinned records contain substantive evidence findings, not approvals.
+    # Never infer source evidence from a statistical pass or a matching name.
+    if not v or not r or not isinstance(v.get('holds'),list): return ['HISTORICAL_EVIDENCE_NOT_LINKED']
+    holds=set(v.get('holds') or [])
+    if v.get('historical_sample_sha256')!=r.get('historical_sample_sha256') or not r.get('definition_sha256') or v.get('definition_sha256')!=r.get('definition_sha256'):
+        holds.add('SYSTEM_IDENTITY_DRIFT')
+    if v.get('statistical_pass') is not True or v.get('historical_screen',{}).get('pass') is not True:
+        holds.add('HISTORICAL_SCREEN_NOT_PASSED')
+    # Explicit administrative gates only; substantive holds are never removed.
+    holds.discard('QUALIFICATION_REVIEW_NOT_APPROVED')
+    return sorted(holds)
+
+
+def _v55_r29_evaluate_live(registry, validity, events, shadow, at, *, native=None):
+    if validity.get('history_sha256')!=registry.get('history_sha256'):raise ValueError('HISTORY_DRIFT')
+    picks,counts=native if native is not None else _v55_r29_live_picks(registry,events,shadow,at,sys.modules[__name__])
+    eligible=[]; rejected=Counter(); directions=defaultdict(set)
+    for p in picks:
+        if not _v55_system_origin(p.get('source_family')):
+            rejected['MODEL_FORECAST_ONLY']+=1;continue
+        key='|'.join((p['source_family'],p['system_id'],p['market']));v=validity['systems'].get(key,{})
+        base=registry['systems'].get(key,{})
+        holds=_v55_r29_system_holds(v,base)
+        if holds:
+            rejected.update(holds);continue
+        lk=_v55_r28_registry().line_key(p['side'],p['line']);scope=v.get('eligible_reference_strata',{}).get(lk)
+        lane=p['r26j_live_grade']['lanes'][0]
+        if not scope or scope['sample_sha256']!=lane['sample_sha256']:rejected['REFERENCE_STRATUM_NOT_VERIFIED']+=1;continue
+        if not lane.get('numerical_pass'):rejected['CURRENT_EV_OR_STATISTICAL_HOLD']+=1;continue
+        g=(p['game_id'],p['market']);directions[g].add(p['side']);eligible.append({**p,'system_valid':True,'decision':'ELIGIBLE_DRY_RUN','bet_authority':0})
+    for p in eligible:
+        if len(directions[p['game_id'],p['market']])>1:p['decision']='PASS_CONFLICT';rejected['OPPOSING_QUALIFIED_SIGNAL']+=1
+    return eligible,{'native_lookup_counts':counts,'holds':dict(rejected),'eligible_rows':sum(p['decision']=='ELIGIBLE_DRY_RUN' for p in eligible),'bet_authority':0,'combined_independence_credit':0,'quote_max_minutes':30,'revision':'R29'}
+
 def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_audit=None):
     """Display-only shortlist, exact original event + exact paired quote.
 
@@ -8331,7 +8424,8 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
     q=(history or {}).get('r4_qualification') or {}
     picks=(q.get('r16_unified_handoff') or {}).get('picks') or []
     direct_enabled=os.getenv('NCAAF_V55_R281_DECISION_TEST','0')=='1'
-    direct_by_key={}; direct_systems={}; direct_status={'status':'DISABLED','bet_authority':0}
+    r29_enabled=direct_enabled and os.getenv('NCAAF_V55_R29_ENABLED','0')=='1'
+    reg={}; direct_by_key={}; direct_systems={}; direct_status={'status':'DISABLED','bet_authority':0}
     def direct_key(p):
         return (_v55_r4_quote_key(p),clock(p.get('kickoff_utc')),p.get('source_family'),p.get('system_id'),s(p.get('signal_capture_ref')))
     if direct_enabled:direct_status={'status':'HOLD_REGISTRY_NOT_LOADED','bet_authority':0}
@@ -8341,14 +8435,14 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
         try:
             import v55_research_registry as registry_lookup
             reg=registry_lookup.load((history or {}).get('sha256'),sys.modules[__name__])
-            fresh,stats=registry_lookup.live_picks(reg,events,shadow,at,sys.modules[__name__])
+            fresh,stats=(_v55_r29_live_picks if r29_enabled else registry_lookup.live_picks)(reg,events,shadow,at,sys.modules[__name__])
             if direct_enabled:
                 try:
                     vdoc=_v55_r28_load_validity(reg,os.getenv('NCAAF_V55_RESEARCH_REGISTRY_SHA256',''))
-                    dp,da=_v55_r28_evaluate_live(reg,vdoc,events,shadow,at)
+                    dp,da=_v55_r29_evaluate_live(reg,vdoc,events,shadow,at,native=(fresh,stats)) if r29_enabled else _v55_r28_evaluate_live(reg,vdoc,events,shadow,at)
                     direct_by_key={direct_key(p):p for p in dp}
                     direct_systems=vdoc['systems']
-                    direct_status={**da,'status':'PASS_DIRECT_DECISION_TEST','valid_systems':sum(v['system_valid'] for k,v in direct_systems.items() if _v55_system_origin(k.split('|',1)[0])),'valid_forecast_inputs':sum(v['system_valid'] for k,v in direct_systems.items() if family(k.split('|',1)[0]) in V55_FORECAST_ONLY_BRAINS),'validity_sha256':os.getenv('NCAAF_V55_R28_DIRECT_VALIDITY_SHA256'),'bet_authority':0}
+                    direct_status={**da,'status':'PASS_DIRECT_DECISION_TEST','valid_systems':sum((not _v55_r29_system_holds(v,reg['systems'].get(k,{})) if r29_enabled else v['system_valid']) for k,v in direct_systems.items() if _v55_system_origin(k.split('|',1)[0])),'valid_forecast_inputs':sum(v['system_valid'] for k,v in direct_systems.items() if family(k.split('|',1)[0]) in V55_FORECAST_ONLY_BRAINS),'validity_sha256':os.getenv('NCAAF_V55_R28_DIRECT_VALIDITY_SHA256'),'bet_authority':0}
                 except Exception as exc:
                     direct_by_key={};direct_systems={}
                     direct_status={'status':'HOLD_DIRECT_VALIDITY','error':type(exc).__name__+':'+str(exc)[:200],'bet_authority':0}
@@ -8384,7 +8478,7 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
     for f in shadow.get('records',[]):
         k=(_v55_r4_quote_key(f,proposal=True),clock(f.get('kickoff_utc')))
         qt=k[0][-1]; oldest=clock(f.get('oldest_pair_quote_observed_at_utc')); kick=k[1]
-        if not (at and qt and oldest and kick and oldest<=qt<=at<kick and at-oldest<=V55_EXECUTION_QUOTE_MAX_AGE):continue
+        if not (at and qt and oldest and kick and oldest<=qt<=at<kick and at-oldest<=(timedelta(minutes=30) if r29_enabled else V55_EXECUTION_QUOTE_MAX_AGE)):continue
         if k in current and current[k]!=f:collisions.add(k)
         current[k]=f
     evindex={}; conflicts=set()
@@ -8476,11 +8570,12 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
         if direct_enabled:
             v=direct_systems.get('|'.join(o),{})
             d=direct_by_key.get((k[0],k[1],o[0],o[1],z[2]))
-            rec['direct_system_valid']=_v55_system_origin(o[0]) and v.get('system_valid') is True
-            rec['direct_holds']=['MODEL_FORECAST_ONLY'] if rec['forecast_only'] else v.get('holds',['DIRECT_SYSTEM_NOT_LINKED_OR_REGISTRY_UNAVAILABLE'])
+            rec['direct_system_valid']=_v55_system_origin(o[0]) and (not _v55_r29_system_holds(v,reg.get('systems',{}).get('|'.join(o),{})) if r29_enabled else v.get('system_valid') is True)
+            rec['direct_holds']=['MODEL_FORECAST_ONLY'] if rec['forecast_only'] else (_v55_r29_system_holds(v,reg.get('systems',{}).get('|'.join(o),{})) if r29_enabled else v.get('holds',['DIRECT_SYSTEM_NOT_LINKED_OR_REGISTRY_UNAVAILABLE']))
             # Only the same exact original event, sample and actual sportsbook
             # quote may become a test decision. Forecast fallback never qualifies.
             dl=(d or {}).get('r26j_live_grade',{}).get('lanes',[])
+            rec['direct_conflict']=bool(d and d.get('decision')=='PASS_CONFLICT')
             rec['direct_test_eligible']=bool(d and d.get('decision')=='ELIGIBLE_DRY_RUN' and rec['direct_system_valid'] and dl and mode=='R18_PINNED_DIRECT_REFERENCE' and sample==dl[0].get('sample_sha256') and metrics.get('repriced_roi')==dl[0].get('hypothetical_current_price_return',{}).get('repriced_roi') and metrics.get('repriced_lower_roi')==dl[0].get('hypothetical_current_price_return',{}).get('repriced_lower_roi'))
         options[key[0],key[1]].append((rank,rec))
     out=defaultdict(list)
@@ -8488,7 +8583,7 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
         # Real system opinions outrank standalone model forecasts even if the
         # forecast has a stronger descriptive historical screen.
         rank,best=max(opts,key=lambda x:(bool(x[1].get('direct_test_eligible')),_v55_system_origin(x[1]['brain']),x[0],x[1]['brain'],x[1]['system'],x[1]['book'],x[1]['signal_capture_ref']))
-        supported=[r for rr,r in opts if rr[0]==2 and _v55_system_origin(r['brain'])]
+        supported=[r for rr,r in opts if rr[0]==2 and _v55_system_origin(r['brain']) and (not r29_enabled or r.get('direct_test_eligible') or r.get('direct_conflict'))]
         same=[r for r in supported if r['side']==best['side']];opp=[r for r in supported if r['side']!=best['side']]
         best=dict(best, supporting_brains=sorted({r['brain'] for r in same if r['brain']!=best['brain']}), opposing_brains=sorted({r['brain'] for r in opp}),
             support_independence_certified=False,decision='FORECAST ONLY' if best.get('forecast_only') else 'PASS — CONFLICT' if opp else 'UNCERTIFIED')
@@ -8500,6 +8595,7 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
         direct_status['displayed_test_bets']=sum(o.get('decision')=='TEST BET' for ops in out.values() for o in ops)
         direct_status['displayed_valid_system_opinions']=sum(o.get('direct_system_valid') is True for ops in out.values() for o in ops)
         print('[NCAAF-V55-R281-DIRECT-DECISION] '+json.dumps(direct_status,sort_keys=True,default=str))
+        if r29_enabled:print('[NCAAF-V55-R29-DIRECT-DECISION] '+json.dumps(direct_status,sort_keys=True,default=str))
     if direct_audit is not None:direct_audit.update(direct_status)
     return dict(out)
 
