@@ -7372,16 +7372,15 @@ def read_recent_v55_prospective_captures(storage_client, bucket, *, now=None,
         files.extend(storage_client.list_blobs(bucket,prefix=prefix+day+'/'))
     files=sorted((b for b in files if b.name.endswith('.jsonl')),
                  key=lambda b:b.name,reverse=True)[:max_objects]
-    accepted=[];seen=set();holds=Counter();by_family=Counter()
-    for blob in files:
+    accepted=[];seen=set();holds=Counter();by_family=Counter();cache_hits=0
+    copy_cached=_v55_r30_enabled()
+    for object_index,blob in enumerate(files):
         uri='gs://'+bucket+'/'+blob.name
-        try:payload=blob.download_as_text()
+        try:decoded,hit=_v55_r30_capture_rows(blob,bucket,admit=object_index<32);cache_hits+=int(hit)
         except Exception as exc:
             holds['CAPTURE_DOWNLOAD_'+type(exc).__name__]+=1;continue
-        for line in payload.splitlines():
-            if not line.strip():continue
-            try:ev=json.loads(line)
-            except (ValueError,TypeError):holds['INVALID_CAPTURE_JSON']+=1;continue
+        for ev,invalid in decoded:
+            if invalid:holds['INVALID_CAPTURE_JSON']+=1;continue
             if not isinstance(ev,dict):holds['INVALID_CAPTURE_ROW']+=1;continue
             fam=family(ev.get('source_family'))
             signal_time=clock(ev.get('signal_observed_at_utc'))
@@ -7415,9 +7414,9 @@ def read_recent_v55_prospective_captures(storage_client, bucket, *, now=None,
                 or not s(ev.get('game_id')) or not s(ev.get('system_id'))):
                 holds['INVALID_OR_EXPIRED_ORIGINAL_CAPTURE']+=1;continue
             if capture in seen:holds['DUPLICATE_CAPTURE_REF']+=1;continue
-            seen.add(capture);accepted.append(ev);by_family[fam]+=1
+            seen.add(capture);accepted.append(_r30_copy(ev) if copy_cached else ev);by_family[fam]+=1
     return accepted,{'status':'PASS' if accepted else 'NO_VALID_RECENT_PROSPECTIVE_EVENTS',
-        'scanned_objects':len(files),'accepted_events':len(accepted),
+        'scanned_objects':len(files),'accepted_events':len(accepted),'r30_cached_objects':cache_hits,'r30_read_objects':len(files)-cache_hits,
         'by_family':dict(by_family),'rejected':dict(holds),
         'source':'IMMUTABLE_V55_LIVE_PROSPECTIVE_CAPTURES',
         'original_capture_only':True,'bet_authority':0}
@@ -8321,6 +8320,116 @@ def _v55_r26j2_board_forecast(f):
 
 
 
+# R30: bounded immutable caches, enabled only for authority-OFF refresh.
+from collections import OrderedDict as _R30OrderedDict
+from functools import lru_cache as _r30_lru_cache
+from threading import RLock as _R30Lock
+from time import perf_counter as _r30_timer
+from copy import deepcopy as _r30_copy
+_R30_CAPTURE_CACHE=_R30OrderedDict()
+_R30_CAPTURE_LOCK=_R30Lock()
+_R30_CAPTURE_BYTES=0
+_R30_CAPTURE_MAX_BYTES=96*1024*1024
+
+def _v55_r30_enabled():
+    return (os.getenv('NCAAF_V55_R30_ENABLED','0')=='1'
+        and os.getenv('NCAAF_V55_R29_ENABLED','0')=='1'
+        and os.getenv('NCAAF_V55_R281_DECISION_TEST','0')=='1'
+        and os.getenv('NCAAF_V55_CUTOVER_MODE','SHADOW').upper()=='RESEARCH_BOARD'
+        and os.getenv('NCAAF_V55_BET_AUTHORITY_MODE','OFF').upper()=='OFF'
+        and os.getenv('NCAAF_V55_SAVED_HISTORY_REBUILD_R2','0')!='1')
+
+def _v55_r30_capture_rows(blob,bucket,*,admit=True):
+    """Cache decoded immutable GCS generations; never cache an unpinned object.
+    Temporal eligibility is rechecked by the reader on every invocation.
+    """
+    global _R30_CAPTURE_BYTES
+    generation=getattr(blob,'generation',None)
+    enabled=_v55_r30_enabled() and generation is not None
+    key=(bucket,blob.name,str(generation))
+    if enabled:
+        with _R30_CAPTURE_LOCK:
+            if key in _R30_CAPTURE_CACHE:
+                _R30_CAPTURE_CACHE.move_to_end(key)
+                return _R30_CAPTURE_CACHE[key][0],True
+    payload=(blob.download_as_text(if_generation_match=int(generation)) if enabled else blob.download_as_text())
+    rows=[]
+    for line in payload.splitlines():
+        if not line.strip():continue
+        try:rows.append((json.loads(line),False))
+        except (ValueError,TypeError):rows.append((None,True))
+    # Approximate decoded Python overhead, conservative bounded cache.
+    weight=len(payload.encode('utf-8'))*5+len(rows)*256
+    if enabled and admit and weight<=_R30_CAPTURE_MAX_BYTES:
+        with _R30_CAPTURE_LOCK:
+            if key not in _R30_CAPTURE_CACHE:
+                while _R30_CAPTURE_CACHE and _R30_CAPTURE_BYTES+weight>_R30_CAPTURE_MAX_BYTES:
+                    _,(_,old)=_R30_CAPTURE_CACHE.popitem(last=False);_R30_CAPTURE_BYTES-=old
+                _R30_CAPTURE_CACHE[key]=(rows,weight);_R30_CAPTURE_BYTES+=weight
+    return rows,False
+
+@_r30_lru_cache(maxsize=2)
+def _v55_r30_registry_cached(uri,pin,history_sha):
+    rr=_v55_r28_registry()
+    if not uri.startswith('gs://sharp-models/') or len(pin)!=64:raise ValueError('REGISTRY_PIN_REQUIRED')
+    return rr.decode(rr._read(uri,pin),pin,history_sha,sys.modules[__name__])
+
+@_r30_lru_cache(maxsize=2)
+def _v55_r30_validity_cached(uri,pin,registry_uri,registry_pin,history_sha):
+    import re
+    if not uri.startswith('gs://sharp-models/research/ncaaf/v55/qualification_evidence/r28_direct/') or not re.fullmatch(r'[0-9a-f]{64}',pin) or uri.rsplit('/',1)[-1]!='validity-'+pin+'.json.gz':raise ValueError('R28_EXACT_VALIDITY_PIN_REQUIRED')
+    reg=_v55_r30_registry_cached(registry_uri,registry_pin,history_sha)
+    return _v55_r28_decode_validity(_v55_r28_registry()._read(uri,pin),pin,reg,registry_pin)
+
+def _v55_r30_load_evidence(history_sha):
+    uri=os.getenv('NCAAF_V55_RESEARCH_REGISTRY_URI','');pin=os.getenv('NCAAF_V55_RESEARCH_REGISTRY_SHA256','')
+    reg=_v55_r30_registry_cached(uri,pin,history_sha)
+    v=_v55_r30_validity_cached(os.getenv('NCAAF_V55_R28_DIRECT_VALIDITY_URI',''),os.getenv('NCAAF_V55_R28_DIRECT_VALIDITY_SHA256',''),uri,pin,history_sha)
+    return reg,v
+
+def _v55_r30_initial_grades(fast,gcs,bucket,signals,verified_pairs,bq):
+    if fast:
+        return {'status':'R30_DEFERRED_REDUNDANT_REPLAY_TO_PINNED_HISTORY','bet_authority':0}
+    try:
+        return grade_v55_live_picks_from_history(gcs,bucket,signals,verified_pairs,bq_client=bq)
+    except Exception as exc:
+        return {'status':'HOLD_HISTORICAL_GRADE_SOURCE','error':type(exc).__name__+':'+str(exc)[:200]}
+
+def _v55_r30_pair_records(shadow,quotes,at):
+    """Use actual verified market quotes even without a model prediction.
+    Preserve model records, reject ambiguous pairs, never synthesize a side.
+    """
+    paired,_=v55_validate_shadow_quote_pairs(quotes)
+    groups=defaultdict(list)
+    for q in paired:groups[(s(q.get('game_id')),market(q.get('market')),s(q.get('book')).lower())].append(q)
+    records=list(shadow.get('records',[]));existing=defaultdict(list)
+    for q in records:existing[(_v55_r4_quote_key(q,proposal=True),clock(q.get('kickoff_utc')))].append(q)
+    added=0
+    for qs in groups.values():
+        if len(qs)!=2:continue
+        times=[clock(q.get('quote_observed_at_utc')) for q in qs];kick=clock(qs[0].get('kickoff_utc'))
+        oldest=[clock(q.get('oldest_pair_quote_observed_at_utc')) or t for q,t in zip(qs,times)]
+        if not all(times) or not all(oldest) or not kick or not min(oldest)<=min(times)<=max(times)<=at<kick:continue
+        if any(o>t for o,t in zip(oldest,times)):continue
+        # Preserve the existing quote_normal contract: verified backend source or original quote reference.
+        if not all(truth(q.get('paired_source_verified')) and (truth(q.get('backend_published_quote_verified')) or s(q.get('quote_capture_ref'))) for q in qs):continue
+        for q in qs:
+            k=(_v55_r4_quote_key(q),kick)
+            if k in existing:
+                for rec in existing[k]:
+                    old=clock(rec.get('oldest_pair_quote_observed_at_utc'))
+                    if old and old>min(oldest):
+                        for i,r in enumerate(records):
+                            if r is rec:records[i]={**r,'oldest_pair_quote_observed_at_utc':min(oldest).isoformat()}
+                continue
+            if at-min(oldest)>timedelta(minutes=30):continue
+            records.append({'game_id':q['game_id'],'market':q['market'],'side':q['side'],'book':q['book'],
+                'quoted_line':q.get('line'),'quoted_odds':q['odds'],'quote_observed_at_utc':q['quote_observed_at_utc'],
+                'kickoff_utc':q['kickoff_utc'],'oldest_pair_quote_observed_at_utc':min(oldest).isoformat(),
+                'models':{},'brain_signal_families':[],'r30_verified_market_only':True})
+            added+=1
+    return {**shadow,'records':records,'r30_market_only_quote_sides':added}
+
 # R29: direct identity matching before price filtering; no administrative approval.
 def _v55_r29_live_picks(doc,events,shadow,at,b):
     """Only original executed captures against an exact fresh paired market.
@@ -8434,11 +8543,14 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
     if os.getenv('NCAAF_V55_RESEARCH_REGISTRY_URI'):
         try:
             import v55_research_registry as registry_lookup
-            reg=registry_lookup.load((history or {}).get('sha256'),sys.modules[__name__])
+            if _v55_r30_enabled():
+                reg=_v55_r30_registry_cached(os.getenv('NCAAF_V55_RESEARCH_REGISTRY_URI',''),os.getenv('NCAAF_V55_RESEARCH_REGISTRY_SHA256',''),(history or {}).get('sha256'))
+            else:
+                reg=registry_lookup.load((history or {}).get('sha256'),sys.modules[__name__])
             fresh,stats=(_v55_r29_live_picks if r29_enabled else registry_lookup.live_picks)(reg,events,shadow,at,sys.modules[__name__])
             if direct_enabled:
                 try:
-                    vdoc=_v55_r28_load_validity(reg,os.getenv('NCAAF_V55_RESEARCH_REGISTRY_SHA256',''))
+                    vdoc=(_v55_r30_load_evidence((history or {}).get('sha256'))[1] if _v55_r30_enabled() else _v55_r28_load_validity(reg,os.getenv('NCAAF_V55_RESEARCH_REGISTRY_SHA256','')))
                     dp,da=_v55_r29_evaluate_live(reg,vdoc,events,shadow,at,native=(fresh,stats)) if r29_enabled else _v55_r28_evaluate_live(reg,vdoc,events,shadow,at)
                     direct_by_key={direct_key(p):p for p in dp}
                     direct_systems=vdoc['systems']
@@ -8596,6 +8708,9 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
         direct_status['displayed_valid_system_opinions']=sum(o.get('direct_system_valid') is True for ops in out.values() for o in ops)
         print('[NCAAF-V55-R281-DIRECT-DECISION] '+json.dumps(direct_status,sort_keys=True,default=str))
         if r29_enabled:print('[NCAAF-V55-R29-DIRECT-DECISION] '+json.dumps(direct_status,sort_keys=True,default=str))
+        if _v55_r30_enabled():
+            direct_status['revision']='R30'
+            print('[NCAAF-V55-R30-DIRECT-DECISION] '+json.dumps(direct_status,sort_keys=True,default=str))
     if direct_audit is not None:direct_audit.update(direct_status)
     return dict(out)
 
@@ -8708,6 +8823,15 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     if mode=='RESEARCH_BOARD' and s(os.getenv('NCAAF_V55_BET_AUTHORITY_MODE','OFF')).upper()!='OFF':
         raise RuntimeError('R21_RESEARCH_BOARD_REQUIRES_AUTHORITY_OFF')
 
+    r30_started=_r30_timer();r30_fast=False
+    if _v55_r30_enabled():
+        try:
+            if not os.getenv('NCAAF_V55_SAVED_HISTORY_URI','').startswith('gs://'):raise ValueError('R30_PINNED_HISTORY_URI_REQUIRED')
+            _v55_r30_load_evidence(os.getenv('NCAAF_V55_SAVED_HISTORY_SHA256',''))
+            r30_fast=True
+        except Exception as exc:
+            log('[NCAAF-V55-R30-FAST-PATH-HOLD] '+type(exc).__name__+':'+str(exc)[:180])
+    log('[NCAAF-V55-R30-FAST-PATH] enabled='+str(r30_fast))
     # Construct the two-sided upcoming fixture slate directly from canonical CFBD
     # future rows. The separate historical seven-brain and ML artifacts remain
     # independent; do not reconstruct a retired CORE weekly prediction.
@@ -8764,6 +8888,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
         signals=[];source_hold='LIVE_DIRECTIONAL_SIGNAL_FEED_INVALID:'+type(exc).__name__+':'+str(exc)
     if not isinstance(signals,list):
         raise RuntimeError('INVALID_LIVE_SIGNAL_FEED_SCHEMA')
+    r30_capture_started=_r30_timer()
     # Read existing immutable current-game captures without requiring a
     # separate manually maintained source manifest. Old research replay is
     # explicitly excluded. This is independent of CORE origination.
@@ -8778,6 +8903,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
         capture_read_audit={'status':'HOLD_CAPTURE_READ_ERROR',
                             'error':type(exc).__name__+':'+str(exc)[:180]}
     seven_brain_input_audit['existing_prospective_capture_reader']=capture_read_audit
+    log('[NCAAF-V55-R30-STAGE] capture_read_seconds='+str(round(_r30_timer()-r30_capture_started,3))+' cached_objects='+str(capture_read_audit.get('r30_cached_objects',0)))
     # The existing frozen expert feature evaluators are now a producer of
     # prospectively captured original decisions. This runs in the SAME backend
     # scan and enters the SAME seven-brain evaluator; no additional service or
@@ -8930,6 +9056,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
         except Exception as exc:
             pt_audit={'status':'HOLD_PT_PRODUCER','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0}
     seven_brain_input_audit['r18_pt_producer']=pt_audit
+    r30_miner_started=_r30_timer()
     library_audit={'status':'NO_MARKET_PAIRS_FOR_PUBLISHED_MINER'}
     if verified_pairs:
         try:
@@ -8941,6 +9068,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
             library_audit={'status':'HOLD_PUBLISHED_MINER_LIBRARY',
                            'error':type(exc).__name__+':'+str(exc)[:240]}
     log('[NCAAF-V55-PUBLISHED-MINER-LIBRARY] '+json.dumps(library_audit,sort_keys=True,default=str))
+    log('[NCAAF-V55-R30-STAGE] miner_seconds='+str(round(_r30_timer()-r30_miner_started,3)))
     signals=[event for event in signals
              if isinstance(event,dict) and event.get('producer')!=V55_RECOVERED_MARKET_PRODUCER]
     signals,live_identity_audit=canonicalize_live_signal_game_ids(signals,board)
@@ -8950,14 +9078,15 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     log('[NCAAF-V55-SEVEN-BRAIN-LIVE-COMBINATIONS] '+json.dumps(
         {k:v for k,v in combination_audit.items() if k!='examples'},sort_keys=True,default=str))
     history={}
-    try:
-        history=grade_v55_live_picks_from_history(gcs,bucket,signals,verified_pairs,bq_client=bq)
-    except Exception as exc:
-        history={'status':'HOLD_HISTORICAL_GRADE_SOURCE','error':type(exc).__name__+':'+str(exc)[:200]}
+    grade_started=_r30_timer()
+    history=_v55_r30_initial_grades(r30_fast,gcs,bucket,signals,verified_pairs,bq)
+    log('[NCAAF-V55-R30-STAGE] historical_grader_seconds='+str(round(_r30_timer()-grade_started,3)))
     history_summary={k:v for k,v in history.items() if k not in ('picks','exact_combinations')}
     log('[NCAAF-V55-CURRENT-PICK-HISTORICAL-GRADES] '+json.dumps(history_summary,sort_keys=True,default=str))
+    # The original authority evaluator is unnecessary in the first pass when
+    # the pinned-history final evaluator remains active and authority is OFF.
     output,audit=evaluate_v55_grade_handoff(
-        board_rows,signals,registry,history,extra_quotes=extra_quotes,allow_authority=(mode=='LIVE'))
+        board_rows,[] if r30_fast else signals,registry,history,extra_quotes=extra_quotes,allow_authority=(mode=='LIVE'))
     handoff=audit['graded_pick_authority_handoff']
     handoff.pop('picks')
     log('[NCAAF-V55-GRADED-PICK-AUTHORITY-HANDOFF] '+json.dumps(handoff,sort_keys=True,default=str))
@@ -9034,6 +9163,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     # R4: final decision is made here, AFTER scoring. Legacy and R4 inputs
     # share one selection, conflict veto, emergency switch and game cap.
     # The expert-only branch works even if no CORE/STAT model was available.
+    r4_started=_r30_timer()
     r4_history=shadow.get('saved_historical_direction_research') or {}
     if r4_history.get('status')!='PINNED_HISTORY_READ' and (s(os.getenv('NCAAF_V55_SAVED_HISTORY_URI')) or os.getenv('NCAAF_V55_SAVED_HISTORY_REBUILD_R2','0')=='1'):
         try:
@@ -9041,6 +9171,7 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
                                                      boards=board_rows,now=datetime.now(timezone.utc),active_manifest=active_manifest)
         except Exception as exc:r4_history={'status':'HOLD_SAVED_HISTORICAL_LIBRARY','error':type(exc).__name__+':'+str(exc)[:180]}
     shadow['saved_historical_direction_research']=r4_history
+    log('[NCAAF-V55-R30-STAGE] pinned_history_seconds='+str(round(_r30_timer()-r4_started,3)))
     r4_active=r4_history.get('status')=='PINNED_HISTORY_READ' and isinstance(r4_history.get('r4_qualification'),dict)
     if r4_active:
         final_rows,final_audit=evaluate(board_rows,signals,registry,extra_quotes=extra_quotes+qrows,
@@ -9170,7 +9301,13 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     # Missing original signal capture cannot be published as a deceptively
     # complete candidate board. It is safe to show a source HOLD via logs.
     if mode=='RESEARCH_BOARD':
-        return _v55_r21_publish_research_rows(output,audit,r4_history,shadow,client=bq,events=signals,now=datetime.now(timezone.utc))
+        decision_at=datetime.now(timezone.utc)
+        if r30_fast:
+            shadow=_v55_r30_pair_records(shadow,verified_pairs,decision_at)
+            log('[NCAAF-V55-R30-QUOTE-HANDOFF] market_only_sides='+str(shadow.get('r30_market_only_quote_sides',0)))
+        result=_v55_r21_publish_research_rows(output,audit,r4_history,shadow,client=bq,events=signals,now=decision_at)
+        log('[NCAAF-V55-R30-STAGE] backend_total_seconds='+str(round(_r30_timer()-r30_started,3)))
+        return result
     if source_hold:
         log('[NCAAF-V55-TWO-ENGINE-LIVE-HOLD] '+str(source_hold))
         return {'status':'HOLD_NO_PUBLICATION','hold':source_hold,'authority':0}
