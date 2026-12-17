@@ -8349,6 +8349,85 @@ def _v55_r32_enabled():
     return _v55_r31_enabled() and os.getenv('NCAAF_V55_R32_ENABLED','0')=='1'
 
 
+def _v55_r33_enabled():
+    return _v55_r32_enabled() and os.getenv('NCAAF_V55_R33_ENABLED','0')=='1'
+
+
+def _v55_direct_quote_minutes():
+    return 60 if _v55_r33_enabled() else 30
+
+
+def _v55_r33_direct_only():
+    return _v55_r33_enabled() and os.getenv('NCAAF_V55_R33_DIRECT_ONLY','1')=='1'
+
+
+_V55_R33_EXPERT_PIN={'uri':'gs://sharp-models/research/ncaaf/v55/brain_refresh/cfbd_expert_directional_cache_latest.json','sha256':'24ce3efdecbcfca7e72f05823cfa4203ed035a0fa800b11939d2a082c5f90e26'}
+
+
+def _v55_r33_expert_index(documents,receipts):
+    for name,doc in documents:
+        r=receipts.get(name,{})
+        if all(r.get(k)==v for k,v in _V55_R33_EXPERT_PIN.items()) and isinstance(doc,dict):
+            return doc
+    return {}
+
+
+def _v55_r33_source_facts(key,h,r,link,index):
+    """Use actual matched occurrence rows, not report-level approval flags.
+    Prior negative findings remain diagnostic. The current archive contains
+    no complete trial universe or per-feature vintage evidence; do not infer
+    either from counts, names, or correct final scores. Existing detailed
+    methodology records may independently supply those facts downstream.
+    """
+    reports,windows,selected,selection=index
+    rows=_v55_r4_occurrence_rows(h);fp=sha(rows);expected=r.get('historical_sample_sha256')
+    exact=bool(rows and fp==expected and r.get('definition_sha256') and link.get('identity_status')=='CURRENT_LIBRARY_IDENTITY_MATCH' and link.get('historical_occurrence_sha256')==fp and link.get('expected_live_definition_sha256')==r['definition_sha256'])
+    diag={'definition_link_exact':exact,'saved_rows':len(rows),'native_replay_reports':0,'exact_replay_rows':0,'original_grade_matches':0,'original_membership_complete':False,'original_selection_universe_complete':False,'original_selection_adjustment_verified':False,'original_feature_vintage_verified':False,'recorded_candidate_evaluations':0,'original_unmatched_rows':0,'source_fact_gaps':[]}
+    out={'rule_equivalence':False,'selection_control':False,'pregame_feature_lineage':False,'sources':{},'prior_findings':diag}
+    wanted={tuple(x) for x in rows};votes=[]
+    for uri,scope,x in reports.get(key,[]):
+        if scope.get('miner_library_sha256')!=r.get('library_sha256') or x.get('saved_sample_sha256')!=expected:continue
+        diag['native_replay_reports']+=1
+        raw=x.get('exact_three_way_rows') or []
+        actual=[tuple(z) for z in raw if isinstance(z,(list,tuple)) and len(z)==5]
+        diag['exact_replay_rows']=max(diag['exact_replay_rows'],len(wanted & set(actual)))
+        ok=bool(exact and len(actual)==len(raw)==len(rows) and len(set(actual))==len(rows) and set(actual)==wanted and sha([list(z) for z in sorted(actual)])==expected)
+        votes.append(ok)
+        if ok:out['sources']['rule_equivalence']=uri
+    out['rule_equivalence']=bool(votes and all(votes))
+    for uri,doc in selection:
+        if not key.startswith('SYSTEM_MINER|') or doc.get('scope',{}).get('miner_library_sha256')!=r.get('library_sha256'):continue
+        src=selected.get((uri,key),[]);actual=[tuple(z[2:7]) for z in src if z[-1] is True]
+        diag['original_grade_matches']=max(diag['original_grade_matches'],len(wanted & set(actual)))
+        diag['original_unmatched_rows']=max(diag['original_unmatched_rows'],len(src)-len(actual))
+        diag['original_membership_complete']|=bool(exact and len(actual)==len(src)==len(rows) and len(set(actual))==len(rows) and set(actual)==wanted)
+        # These are recorded trial counts, NOT an exhaustive enumeration of
+        # discovery trials or a verified multiplicity correction.
+        trial_counts=(doc.get('original_selection_summary') or {}).get('recorded_evaluations_by_market') or {}
+        n=trial_counts.get(key.rsplit('|',1)[-1],0)
+        if isinstance(n,int) and n>=0:diag['recorded_candidate_evaluations']=max(diag['recorded_candidate_evaluations'],n)
+    if not out['rule_equivalence']:diag['source_fact_gaps'].append('EXACT_HISTORICAL_EXECUTION_ROWS_INCOMPLETE')
+    if not diag['original_membership_complete']:diag['source_fact_gaps'].append('ORIGINAL_SELECTION_MEMBERSHIP_INCOMPLETE')
+    diag['source_fact_gaps'].extend(['COMPLETE_DISCOVERY_UNIVERSE_AND_ADJUSTMENT_NOT_ESTABLISHED','PREGAME_FEATURE_VALUES_AND_VINTAGE_NOT_ESTABLISHED'])
+    return out
+
+
+def _v55_r33_price_coverage(history,regrow,price_rows):
+    """Enumerate every exact side/line stratum, including incomplete ones.
+    No outcome-based filtering and no invented historical odds.
+    """
+    groups=defaultdict(dict)
+    for k,v in history.items():
+        if v[1] is not None and math.isfinite(v[1]) and v[1]*2==round(v[1]*2):groups[_v55_r28_registry().line_key(v[0],v[1])][k]=v
+    out={}
+    for lk,h in groups.items():
+        _,screen=_v55_r4_history_screen(h)
+        verified=sum(price_rows.get(k)==v for k,v in h.items())
+        ref=regrow.get('strata',{}).get(lk,{})
+        out[lk]={'games':len(h),'verified_pregame_rows':verified,'statistical_pass':bool(screen['pass']),'registry_sample_matches':ref.get('sample_sha256')==sha(_v55_r4_occurrence_rows(h)),'complete_reference':verified==len(h)}
+    return out
+
+
 def _v55_r32_report_index(documents, receipts, history_sha):
     """Index original native report records once. Read receipts are verified by R7/R20.
     No review envelope or positive status is inferred from a file name.
@@ -8428,6 +8507,7 @@ def _v55_r32_compile_systems(histories, verified, bundle, documents, receipts, r
     assembled,sources,disputed=_v55_r28_assemble(documents,targets,receipts)
     blocked=set(conflicts)|set(disputed); index=_v55_r32_report_index(documents,receipts,registry.get('history_sha256'))
     links={'|'.join((x['family'],x['system_id'],x['market'])):x for x in (recovery or {}).get('records',[])}
+    expert_index=_v55_r33_expert_index(documents,receipts) if _v55_r33_enabled() else {}
     refs=original_refs or {}
     if refs and not ((original_audit or {}).get('receipt') or {}).get('sha256'):refs={}
     systems={}; summary=Counter(); by_family=defaultdict(Counter)
@@ -8437,7 +8517,7 @@ def _v55_r32_compile_systems(histories, verified, bundle, documents, receipts, r
             systems[key]={'system_key':key,'system_valid':False,'statistical_pass':False,'historical_screen':{},'historical_sample_sha256':r.get('historical_sample_sha256'),'definition_sha256':r.get('definition_sha256'),'holds':['HISTORICAL_SAMPLE_NOT_AVAILABLE'],'eligible_reference_strata':{},'separate_certificate_required':False}
             by_family[origin[0]]['systems']+=1
             summary['HISTORICAL_SAMPLE_NOT_AVAILABLE']+=1;continue
-        facts=_v55_r32_native_facts(key,h,r,links.get(key,{}),index)
+        facts=(_v55_r33_source_facts if _v55_r33_enabled() else _v55_r32_native_facts)(key,h,r,links.get(key,{}),index)
         # Existing detailed source fields are optional alternate evidence, not a required envelope.
         # A complete native result does not need a legacy record. Explicit contrary
         # findings in a same-sample record are still a conflict, not a paperwork hold.
@@ -8455,6 +8535,19 @@ def _v55_r32_compile_systems(histories, verified, bundle, documents, receipts, r
         strata=_v55_r28_price_strata(h,r,_v55_r4_occurrence_rows(price_rows))
         v['eligible_reference_strata']=strata if not v['holds'] else {}
         v['source_diagnostics']={**facts['prior_findings'],'cfbd_grades_verified':verified.get(origin)==h,'verified_reference_rows':len(price_rows),'reference_basis_counts':bases,'passing_exact_price_strata':len(strata),'native_source_fields_present':p is not None}
+        if _v55_r33_enabled():
+            coverage=_v55_r33_price_coverage(h,r,price_rows)
+            v['source_diagnostics']['exact_reference_strata']=coverage
+            v['source_diagnostics']['complete_statistical_strata']=sum(x['statistical_pass'] and x['complete_reference'] and x['registry_sample_matches'] for x in coverage.values())
+            if origin[0] in ('BIG_AL','PATHI'):
+                v['source_diagnostics']['expert_link_status']='HISTORICAL_DEFINITION_LINKED' if r.get('definition_sha256') else 'HISTORICAL_PREDICATE_CONTRACT_NOT_RECOVERED'
+                record=expert_index.get(origin[1],{})
+                role=record.get('role') if record.get('family')==('BigAl' if origin[0]=='BIG_AL' else 'Pathi') else None
+                occ=record.get('occurrences') or []
+                v['source_diagnostics'].update({'expert_archive_role':role,'expert_archive_occurrences':len(occ),'expert_original_verified_occurrences':sum(x.get('original_expert_pick_verified') is True and x.get('historical_replay_only') is False for x in occ)})
+                if role=='context':
+                    v['holds']=sorted(set(v['holds'])|{'EXPERT_CONTEXT_ONLY_NOT_DIRECTIONAL'});v['system_valid']=False;v['eligible_reference_strata']={}
+
         if v['statistical_pass'] and not strata:
             v['holds']=sorted(set(v['holds'])|{'REFERENCE_STRATUM_NOT_VERIFIED'});v['system_valid']=False
         v['existing_evidence_sources']=sorted(set(sources.get(key,[]))|set(facts.get('sources',{}).values()))
@@ -8475,6 +8568,8 @@ def _v55_r32_current_validity(registry, handoff):
     for k,v in rows.items():
         r=registry['systems'][k]
         if v.get('system_key')!=k or v.get('historical_sample_sha256')!=r.get('historical_sample_sha256') or v.get('definition_sha256')!=r.get('definition_sha256'):raise ValueError('R32_SYSTEM_SCOPE_DRIFT')
+        if _v55_r33_enabled() and (v.get('system_valid') is not (not bool(v.get('holds'))) or (v.get('system_valid') and (not v.get('statistical_pass') or not v.get('eligible_reference_strata')))):
+            raise ValueError('R33_SYSTEM_VALIDITY_INCONSISTENT')
         for lk,scope in v.get('eligible_reference_strata',{}).items():
             ref=r.get('strata',{}).get(lk,{})
             if scope.get('sample_sha256')!=ref.get('sample_sha256') or scope.get('sample_games')!=ref.get('sample_games'):raise ValueError('R32_PRICE_SCOPE_DRIFT')
@@ -8649,7 +8744,7 @@ def _v55_r30_pair_records(shadow,quotes,at):
                         for i,r in enumerate(records):
                             if r is rec:records[i]={**r,'oldest_pair_quote_observed_at_utc':min(oldest).isoformat()}
                 continue
-            if at-min(oldest)>timedelta(minutes=30):continue
+            if at-min(oldest)>timedelta(minutes=_v55_direct_quote_minutes()):continue
             records.append({'game_id':q['game_id'],'market':q['market'],'side':q['side'],'book':q['book'],
                 'quoted_line':q.get('line'),'quoted_odds':q['odds'],'quote_observed_at_utc':q['quote_observed_at_utc'],
                 'kickoff_utc':q['kickoff_utc'],'oldest_pair_quote_observed_at_utc':min(oldest).isoformat(),
@@ -8664,7 +8759,7 @@ def _v55_r29_live_picks(doc,events,shadow,at,b):
     quotes={};bad=set();counts=Counter();index={};conflict=set()
     for f in shadow.get('records',[]):
         k=(b._v55_r4_quote_key(f,proposal=True),b.clock(f.get('kickoff_utc')));qt=k[0][-1];old=b.clock(f.get('oldest_pair_quote_observed_at_utc'));kick=k[1]
-        if not(qt and old and kick and old<=qt<=at<kick and at-old<=timedelta(minutes=30) and b.profit(k[0][5]) is not None):continue
+        if not(qt and old and kick and old<=qt<=at<kick and at-old<=timedelta(minutes=_v55_direct_quote_minutes()) and b.profit(k[0][5]) is not None):continue
         if k in quotes and quotes[k]!=f:bad.add(k)
         quotes[k]=f
     # Verify both price sides really exist in the same book, line and kickoff.
@@ -8692,7 +8787,15 @@ def _v55_r29_live_picks(doc,events,shadow,at,b):
         if e.get('frozen_definition_sha256')!=r['definition_sha256']:counts['DEFINITION_DRIFT']+=1;continue
         counts['DEFINITION_MATCH']+=1
         k=(b._v55_r4_quote_key(e),b.clock(e.get('kickoff_utc')));obs=b.clock(e.get('signal_observed_at_utc'));ref=b.s(e.get('signal_capture_ref'))
-        if k not in paired or not(ref and obs and k[0][-1]<=obs<=at<k[1] and b.s(e.get('quote_capture_ref')) and b.truth(e.get('direction_verified')) and e.get('original_event_created_prospectively') is True):counts['CAPTURE_OR_FRESH_PAIR_HOLD']+=1;continue
+        capture_ok=bool(ref and obs and k[0][-1] and k[1] and k[0][-1]<=obs<=at<k[1] and b.s(e.get('quote_capture_ref')) and b.truth(e.get('direction_verified')) and e.get('original_event_created_prospectively') is True)
+        if k not in paired or not capture_ok:
+            counts['CAPTURE_OR_FRESH_PAIR_HOLD']+=1
+            if _v55_r33_enabled():
+                if not capture_ok:counts['ORIGINAL_CAPTURE_CHRONOLOGY_OR_PROVENANCE_HOLD']+=1
+                if k not in paired:
+                    if k[0][-1] and at-k[0][-1]>timedelta(minutes=_v55_direct_quote_minutes()):counts['CAPTURE_QUOTE_EXPIRED']+=1
+                    else:counts['EXACT_CURRENT_SAME_BOOK_PAIR_NOT_FOUND']+=1
+            continue
         if e.get('frozen_definition_sha256')!=r['definition_sha256']:counts['DEFINITION_DRIFT']+=1;continue
         if fam=='SYSTEM_MINER':
             if e.get('producer')!=b.V55_LIBRARY_MINER_PRODUCER or e.get('rule_registry_sha256')!=r.get('library_sha256'):counts['MINER_SOURCE_DRIFT']+=1;continue
@@ -8747,7 +8850,7 @@ def _v55_r29_evaluate_live(registry, validity, events, shadow, at, *, native=Non
         g=(p['game_id'],p['market']);directions[g].add(p['side']);eligible.append({**p,'system_valid':True,'decision':'ELIGIBLE_DRY_RUN','bet_authority':0})
     for p in eligible:
         if len(directions[p['game_id'],p['market']])>1:p['decision']='PASS_CONFLICT';rejected['OPPOSING_QUALIFIED_SIGNAL']+=1
-    return eligible,{'native_lookup_counts':counts,'holds':dict(rejected),'eligible_rows':sum(p['decision']=='ELIGIBLE_DRY_RUN' for p in eligible),'bet_authority':0,'combined_independence_credit':0,'quote_max_minutes':30,'revision':'R29'}
+    return eligible,{'native_lookup_counts':counts,'holds':dict(rejected),'eligible_rows':sum(p['decision']=='ELIGIBLE_DRY_RUN' for p in eligible),'bet_authority':0,'combined_independence_credit':0,'quote_max_minutes':_v55_direct_quote_minutes(),'revision':'R29'}
 
 def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_audit=None):
     """Display-only shortlist, exact original event + exact paired quote.
@@ -8821,7 +8924,7 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
     for f in shadow.get('records',[]):
         k=(_v55_r4_quote_key(f,proposal=True),clock(f.get('kickoff_utc')))
         qt=k[0][-1]; oldest=clock(f.get('oldest_pair_quote_observed_at_utc')); kick=k[1]
-        if not (at and qt and oldest and kick and oldest<=qt<=at<kick and at-oldest<=(timedelta(minutes=30) if r29_enabled else V55_EXECUTION_QUOTE_MAX_AGE)):continue
+        if not (at and qt and oldest and kick and oldest<=qt<=at<kick and at-oldest<=(timedelta(minutes=_v55_direct_quote_minutes()) if r29_enabled else V55_EXECUTION_QUOTE_MAX_AGE)):continue
         if k in current and current[k]!=f:collisions.add(k)
         current[k]=f
     evindex={}; conflicts=set()
@@ -8966,13 +9069,14 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
             direct_status['r31_connected_systems']=len(q.get('r31_direct_source_handoff',{}).get('systems',{}))
             if not _v55_r32_enabled():print('[NCAAF-V55-R31-DIRECT-DECISION] '+json.dumps(direct_status,sort_keys=True,default=str),flush=True)
     if _v55_r32_enabled():
-        direct_status['revision']='R32'
+        direct_status['revision']='R33' if _v55_r33_enabled() else 'R32'
         direct_status.pop('validity_sha256',None)
         direct_status.pop('r31_connected_systems',None)
-        direct_status['historical_compiler']='R32_CURRENT_SOURCE_FACTS'
+        direct_status['historical_compiler']='R33_DIRECT_SOURCE_ROWS' if _v55_r33_enabled() else 'R32_CURRENT_SOURCE_FACTS'
+        if _v55_r33_enabled():direct_status['quote_max_minutes']=_v55_direct_quote_minutes()
         direct_status['static_validity_required']=False
         direct_status['historical_system_summary']={k:v for k,v in (q.get('r32_direct_systems') or {}).items() if k in ('status','by_family','statistical_pass_holds','valid_systems','source_fragments')}
-        print('[NCAAF-V55-R32-DIRECT-DECISION] '+json.dumps(direct_status,sort_keys=True,default=str),flush=True)
+        print(('[NCAAF-V55-R33-DIRECT-DECISION] ' if _v55_r33_enabled() else '[NCAAF-V55-R32-DIRECT-DECISION] ')+json.dumps(direct_status,sort_keys=True,default=str),flush=True)
     if direct_audit is not None:direct_audit.update(direct_status)
     return dict(out)
 
@@ -11167,7 +11271,7 @@ def _v55_r18_read_direct_proof_sources(gcs,source_receipts,proofs,*,issues):
             'conflicting_records_withheld':sorted(blocked),'required_current_json':False}
 
 
-def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, recovery, proofs, receipts, *, bucket, direct_documents=None):
+def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, recovery, proofs, receipts, *, bucket, direct_documents=None, direct_only=False):
     """Read original pinned research evidence directly, not a mandatory alias.
 
     R7 regrading/identity is not evidence of selection controls or feature vintage.
@@ -11199,6 +11303,8 @@ def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, rec
         for name,rec in _V55_R31_ORIGINAL_REPORT_PINS.items():
             if name in source_receipts and source_receipts[name]!=rec:raise ValueError('R31_ORIGINAL_REPORT_PIN_CONFLICT:'+name)
             if not any(isinstance(x,dict) and x.get('uri')==rec['uri'] and x.get('sha256')==rec['sha256'] for x in source_receipts.values()):source_receipts[name]=dict(rec)
+    if direct_only and bucket=='sharp-models' and not any(isinstance(x,dict) and all(x.get(k)==v for k,v in _V55_R33_EXPERT_PIN.items()) for x in source_receipts.values()):
+        source_receipts.setdefault('R33_ARCHIVED_EXPERT_CACHE',dict(_V55_R33_EXPERT_PIN))
     # The R7 source read receipts can contain previously completed review JSON
     # not present in the old registry's source list. Read only pinned JSON,
     # not replays, model fitting, or a mutable filename without a digest.
@@ -11217,6 +11323,7 @@ def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, rec
             receipts[name]=resolved
             inspected[name]={'uri':resolved['uri'],'sha256':resolved['sha256'],'schema':data.get('schema'),'status':data.get('status')}
             original_documents.append((name,data))
+            if direct_only:continue
             complete_fields=('pregame_feature_audit','multiple_testing_audit','live_recipe')
             found={k:p for k,p in _v55_r18_direct_reviewed_records(data).items() if all(isinstance(p.get(f),dict) for f in complete_fields)}
             # Existing per-system review records may be stored in an original
@@ -11241,6 +11348,17 @@ def _v55_r20_original_evidence_review(gcs, doc, bundle, histories, verified, rec
                 else:recovered[k]=p
         except Exception as exc:errors[name]=type(exc).__name__+':'+str(exc)[:180]
     if direct_documents is not None:direct_documents.extend(original_documents)
+    if direct_only:
+        # Check exact named source references in optional detailed records.
+        requested=set()
+        for _,data in original_documents:
+            for field in ('records','systems','qualification_records','reviewed_systems'):
+                rr=data.get(field);rr=rr.values() if isinstance(rr,dict) else rr if isinstance(rr,list) else []
+                requested.update(s(x.get('pinned_source_name')) for x in rr if isinstance(x,dict) and x.get('pinned_source_name'))
+        for name in sorted(requested-set(receipts)):
+            try:_v55_r7_read_source(gcs,source_receipts,name);receipts[name]=dict(source_receipts[name])
+            except Exception as exc:errors[name]=type(exc).__name__+':'+str(exc)[:180]
+        return {'status':'R33_PINNED_NATIVE_SOURCES_READ','inspected_sources':inspected,'source_errors':errors,'conflicting_records_withheld':[],'bet_authority':0}
     from ncaaf_v55_research import v55_assemble_existing_qualification_fragments
     linked={(r['family'],r['system_id'],r['market']):r.get('expected_live_definition_sha256') for r in recovery.get('records',[])}
     scope={'|'.join(o):(sha(_v55_r4_occurrence_rows(h)),linked.get(o)) for o,h in histories.items() if (verified or {}).get(o)==h}
@@ -13686,6 +13804,62 @@ def _v55_r26i_live_pair(row,away_priors,home_priors,fixture,gid,teams,held_teams
 
 
 
+def _v55_r33_history_cache(gcs,bucket,registry,histories,verified,bundle,documents,receipts,refs,ref_audit,recovery,miner_rules,source_audit):
+    """Content-addressed, create-only result cache. Reuse only after the original
+    inputs were independently re-read and verified, and exact code/scope match.
+    No mutable qualification pointer or separate approval requirement.
+    """
+    import gzip
+    # Include code and every input used by the compiler. No live quotes/outcomes.
+    scope={'schema':'V55_R33_DIRECT_CACHE_V1','backend_sha256':hashlib.sha256(open(__file__,'rb').read()).hexdigest(),
+        'research_code_sha256':hashlib.sha256(open(__import__('ncaaf_v55_research').__file__,'rb').read()).hexdigest(),
+        'registry_code_sha256':hashlib.sha256(open(_v55_r28_registry().__file__,'rb').read()).hexdigest(),
+        'registry_sha256':sha(registry),'history_sha256':registry['history_sha256'],
+        'samples':sorted((('|'.join(o),sha(_v55_r4_occurrence_rows(h)),verified.get(o)==h) for o,h in histories.items())),
+        'bundle_sha256':sha(bundle),'source_documents':sorted((name,sha(data)) for name,data in documents),'receipts':receipts,
+        'reference_rows_sha256':sha(sorted((list(k),v) for k,v in refs.items())), 'reference_receipt':ref_audit.get('receipt'),
+        'definition_links_sha256':sha(recovery),'miner_rules_sha256':sha(miner_rules),'source_audit_sha256':sha(source_audit)}
+    # Canonicalize tuple/list types before comparing serialized cache scope.
+    scope=json.loads(json.dumps(scope,sort_keys=True,allow_nan=False,default=str))
+    # Don't reuse a transient failed read as a positive result.
+    root=V55_R7_ROOT+'r33_direct_history/';path=root+'by_scope/'+sha(scope)+'.json';store=gcs.bucket(bucket)
+    try:
+        ptr=json.loads(store.blob(path).download_as_bytes());pin=ptr['sha256']
+        if ptr.get('scope')!=scope or len(pin)!=64 or ptr.get('uri')!='gs://'+bucket+'/'+root+pin+'.json.gz':raise ValueError('R33_CACHE_SCOPE_DRIFT')
+        raw=store.blob(root+pin+'.json.gz').download_as_bytes()
+        if hashlib.sha256(raw).hexdigest()!=pin:raise ValueError('R33_CACHE_HASH_DRIFT')
+        envelope=json.loads(gzip.decompress(raw))
+        if envelope.get('scope')!=scope:raise ValueError('R33_CACHE_PAYLOAD_SCOPE_DRIFT')
+        q=envelope['result'];_v55_r32_current_validity(registry,q)
+        return q,{'status':'R33_EXACT_SCOPE_CACHE_HIT','receipt':{'uri':ptr['uri'],'sha256':pin}}
+    except Exception:pass
+    q=_v55_r32_compile_systems(histories,verified,bundle,documents,receipts,registry,original_refs=refs,original_audit=ref_audit,miner_rules=miner_rules,recovery=recovery)
+    cache={'status':'R33_COMPILED_NOT_CACHED'}
+    try:
+        raw=gzip.compress(json.dumps({'scope':scope,'result':q},sort_keys=True,separators=(',',':'),allow_nan=False,default=str).encode(),mtime=0)
+        pin=hashlib.sha256(raw).hexdigest();receipt=_v55_r7_write_immutable(gcs,bucket,root+pin+'.json.gz',raw,'application/gzip')
+        _v55_r7_write_immutable(gcs,bucket,path,json.dumps({'scope':scope,**receipt},sort_keys=True,separators=(',',':')).encode(),'application/json')
+        cache={'status':'R33_COMPILED_AND_PERSISTED','receipt':receipt}
+    except Exception as exc:cache['error']=type(exc).__name__+':'+str(exc)[:180]
+    return q,cache
+
+
+def _v55_r33_history_only(gcs,bucket,doc,histories,library,digest,current_digest,receipts,recovery,bundle,verified,r7_audit,build_receipt):
+    """One direct historical lane. Legacy research remains opt-in via flag."""
+    documents=[]
+    source=_v55_r20_original_evidence_review(gcs,doc,bundle,histories,verified,recovery,{},receipts,bucket=bucket,direct_documents=documents,direct_only=True)
+    refs,refaudit=_v55_r23_original_reference_evidence(gcs,bucket,doc,bundle,r7_audit.get('receipt')) if bundle else ({},{'status':'HOLD_R7_REQUIRED'})
+    registry=_v55_r30_registry_cached(os.getenv('NCAAF_V55_RESEARCH_REGISTRY_URI',''),os.getenv('NCAAF_V55_RESEARCH_REGISTRY_SHA256',''),digest)
+    # Only historical link identity participates in the cache. A conflicting
+    # live definition is rejected by the exact capture matcher on every cycle.
+    stable_recovery={**recovery,'records':[{**r,'observed_live_definitions':[]} for r in recovery['records']]}
+    stable_recovery['identity_counts']=dict(Counter(x['identity_status'] for x in stable_recovery['records']))
+    q,cache=_v55_r33_history_cache(gcs,bucket,registry,histories,verified,bundle,documents,receipts,refs,refaudit,stable_recovery,{r['rule_id']:r for r in library},source)
+    qualification={'backend_revision':'R33_DIRECT_SOURCE_ROWS','status':'R33_DIRECT_HISTORY_EVALUATED','historical_systems':len(histories),'historical_proof_ready':q['valid_systems'],'qualified_current_edges':0,'hold_counts':q['statistical_pass_holds'],'r32_direct_systems':q,'r33_history_cache':cache,'r7_reference_qualification':r7_audit,'r23_original_reference_source':refaudit,'r20_original_evidence_review':source,'r5_recovered_history_links':recovery,'legacy_qualification_skipped':True,'bet_authority':0}
+    print('[NCAAF-V55-R33-HISTORY] '+json.dumps({'by_family':q['by_family'],'valid_systems':q['valid_systems'],'statistical_pass_holds':q['statistical_pass_holds'],'cache':cache,'legacy_qualification_skipped':True,'bet_authority':0},sort_keys=True),flush=True)
+    return {'status':'PINNED_HISTORY_READ','sha256':digest,'r2_build_receipt':build_receipt,'eligible_saved_systems':len(histories),'r4_qualification':qualification,'r4_decision_engine':{'status':'R33_DEFERRED_TO_SHARED_DIRECT_DECISION','bet_authority':0},'r4_candidates':[],'combination_order_counts':{},'truncated':False,'by_family':dict(Counter(k[0] for k in histories)),'unmatched_proposals':{},'limitations':doc['limitations'],'results':[],'bet_authority':0}
+
+
 def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), storage_client=None, boards=(), now=None, active_manifest=None):
     """Read a pinned library, match exact current quotes; no authority mutation."""
     uri=os.getenv('NCAAF_V55_SAVED_HISTORY_URI','').strip()
@@ -13726,7 +13900,9 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
     qualification=None;handoff=None;r4_candidates=[]
     if doc.get('revision')=='R2':
         at=now or datetime.now(timezone.utc)
-        proofs,receipts,proof_audit=_v55_r4_read_proofs(doc,gcs,bucket)
+        if _v55_r33_direct_only():
+            proofs,receipts,proof_audit={},{},{}
+        else:proofs,receipts,proof_audit=_v55_r4_read_proofs(doc,gcs,bucket)
         # The library reader already checked the exact bytes and atom evaluator.
         # Reuse this actual receipt for identity linkage; no guessed receipt.
         receipts['CURRENT_EXECUTABLE_MINER']={'uri':library_uri,'sha256':current_digest}
@@ -13737,6 +13913,9 @@ def v55_saved_history_live_research(signals, proposals, *, verified_quotes=(), s
             # Fail closed for qualification if a requested reference release is unavailable.
             r7_bundle=None;r7_verified={};r7_audit={'status':'HOLD_R7_PINNED_REFERENCE_READ','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0}
             proofs={}
+
+        if _v55_r33_direct_only():
+            return _v55_r33_history_only(gcs,bucket,doc,histories,library,digest,current_digest,receipts,recovery,r7_bundle,r7_verified or {},r7_audit,build_receipt)
 
         r7_review={'status':'R7_NOT_CONFIGURED','accepted_proof_records':0,'bet_authority':0}
         r9_prices=None;r9_audit={'status':'R9_NOT_CONFIGURED','bet_authority':0}
@@ -14551,7 +14730,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
         # Identical decision function as production publication; no board write.
         try:
             r32_direct_audit=_v55_r32_audit_decisions(inputs,quotes,combined_events,saved_history,records,now=datetime.now(timezone.utc))
-            print('[NCAAF-V55-R32-AUDIT-DECISION] '+json.dumps({k:v for k,v in r32_direct_audit.items() if k!='test_decisions'},sort_keys=True,default=str),flush=True)
+            print(('[NCAAF-V55-R33-AUDIT-DECISION] ' if _v55_r33_enabled() else '[NCAAF-V55-R32-AUDIT-DECISION] ')+json.dumps({k:v for k,v in r32_direct_audit.items() if k!='test_decisions'},sort_keys=True,default=str),flush=True)
         except Exception as exc:
             r32_direct_audit={'status':'HOLD_R32_AUDIT_DECISION','error':type(exc).__name__+':'+str(exc)[:300],'bet_authority':0}
             print('[NCAAF-V55-R32-AUDIT-DECISION] '+json.dumps(r32_direct_audit,sort_keys=True),flush=True)
