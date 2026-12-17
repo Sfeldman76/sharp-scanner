@@ -8353,6 +8353,166 @@ def _v55_r33_enabled():
     return _v55_r32_enabled() and os.getenv('NCAAF_V55_R33_ENABLED','0')=='1'
 
 
+# R38: bounded historical-to-live integration. This registry is research-only.
+# Its bytes and replay sample are embedded from the verified R37 Cloud Shell export.
+_R38_EVIDENCE = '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'
+_R38_EVIDENCE_SHA = '1ee5c89424259d028c9d56082ebdfafb7edf7c1013f849f058b5f3790aa94824'
+_R38_RULE_ID = 'UNIFIED-36D8BA3F1BD4AEF44EE14542'
+_R38_LIBRARY_SHA = '744fa751047fed3945a98bf20899417c90e00f7d9ec4817bd5ccfb018fb87e7a'
+_R38_SCOPE = 'OPEN_TOTAL_SINGLE_INTERVAL_FIXED_ARCHIVE_2021_2025'
+_R38_GLOBAL_HOLD = 'GLOBAL_RULE_FAMILY_AND_DATA_SCOPE_SELECTION_NOT_CONTROLLED'
+
+def _v55_r38_enabled():
+    return _v55_r33_enabled() and os.getenv('NCAAF_V55_R38_ENABLED','0')=='1'
+
+def _v55_r38_historical(rules, digest):
+    import base64,gzip
+    from scipy.stats import beta
+    raw=gzip.decompress(base64.b64decode(_R38_EVIDENCE))
+    if hashlib.sha256(raw).hexdigest()!=_R38_EVIDENCE_SHA:raise ValueError('R38_EMBEDDED_EVIDENCE_DRIFT')
+    doc=json.loads(raw); registry=doc['registry']; rows=doc['rows']; results=doc['results']
+    if (registry['schema']!='R37_SCOPED_HISTORICAL_RESEARCH_REGISTRY_V1' or registry['scope']!=_R38_SCOPE
+            or registry['bet_authority']!=0 or registry['production_authorized'] is not False
+            or len(registry['systems'])!=1 or digest!=_R38_LIBRARY_SHA or results['source_hashes']['02_library.json']!=digest):raise ValueError('R38_SCOPE_OR_LIBRARY_DRIFT')
+    r=registry['systems'][0]; matches=[x for x in rules if x.get('rule_id')==_R38_RULE_ID]
+    if len(matches)!=1 or sha(matches[0])!=r['definition_sha256'] or r['system_id']!=_R38_RULE_ID or matches[0]['atoms']!=['TOTAL_58_PLUS'] or matches[0]['direction']!='FADE' or matches[0]['market']!='totals':raise ValueError('R38_FROZEN_RULE_DRIFT')
+    if r not in results['systems'] or sha(rows)!=r['historical_sample_sha256'] or len(rows)!=len({(x[0],x[1]) for x in rows}) or any(x[2]!='UNDER' or not 58<=x[3]<=150 or x[4] not in ('WIN','LOSS','PUSH') for x in rows):raise ValueError('R38_REPLAY_SCOPE_DRIFT')
+    c=Counter(x[4] for x in rows); w,l,p=(c[k] for k in ('WIN','LOSS','PUSH')); years=sorted({x[0] for x in rows if x[4]!='PUSH'}); prob=float(beta.sf(.5,w+1,l+1)); st=r['stats']; scan=r['selection_scan']; g=scan['independent_game']['upper_mc_99']; week=scan['week_block']['upper_mc_99']
+    if (w,l,p,w+l,years)!=(st['wins'],st['losses'],st['pushes'],st['decisions'],st['seasons']) or abs(prob-st['posterior'])>1e-10:raise ValueError('R38_HISTORICAL_STATS_DRIFT')
+    eligible=w+l>=12 and len(years)>=3 and prob>=.8 and g<=.05 and week<=.05
+    if not eligible or r['restricted_family_historical_eligible'] is not True or r['global_selection_control_established'] is not False or r['production_qualified'] is not False:raise ValueError('R38_SCOPED_ELIGIBILITY_HOLD')
+    return {'system':r,'stats':st,'scoped_historical_eligible':True,'production_qualified':False,'global_selection_control_established':False,'global_hold':_R38_GLOBAL_HOLD,'selection_sensitivity_max_family_count':math.floor(.05/max(g,week)),'historical_evidence_sha256':_R38_EVIDENCE_SHA,'reference_line_range':[min(x[3] for x in rows),max(x[3] for x in rows)],'bet_authority':0}
+
+def _v55_r38_fixture_index(boards,at):
+    from ncaaf_v55_board import _norm_team
+    grouped=defaultdict(set)
+    for r in boards:
+        gid=s(r.get('Game_ID') or r.get('game_id')); k=clock(r.get('Game_Start_UTC')); h=_norm_team(r.get('Home_Team')); a=_norm_team(r.get('Away_Team'))
+        if gid and k and at<k<=at+timedelta(days=14) and h and a and h!=a:grouped[h,a,k].add(gid)
+    return {key:next(iter(ids)) for key,ids in grouped.items() if len(ids)==1}
+
+def _v55_r38_market_snapshot(boards,opening_rows,price_rows,*,asof):
+    """All explicit observed openers, one invariant value/provider; latest price per side, never fallback to old pair."""
+    from ncaaf_v55_board import _norm_team, _v7_book_id, V7_RECREATIONAL_BOOK_ALIASES
+    from statistics import median
+    named_books=V7_RECREATIONAL_BOOK_ALIASES | {"pinnacle","bookmaker","betonlineag","betonline","bovada","lowvig","circa","circasports","williamhill_us","unibet_us","superbook","wynnbet","mybookieag"}
+    fixtures=_v55_r38_fixture_index(boards,asof); opens=defaultdict(lambda:defaultdict(set)); observed=defaultdict(lambda:defaultdict(list)); prices=defaultdict(list); holds=Counter()
+    def identity(r):
+        k=clock(r.get('Game_Start')); t=clock(r.get('Snapshot_Timestamp')); gid=fixtures.get((_norm_team(r.get('Home_Team_Norm')),_norm_team(r.get('Away_Team_Norm')),k)); book=s(r.get('Bookmaker') or r.get('Book')).casefold(); side=s(r.get('Outcome')).upper().split()[:1]
+        if not (gid and k and t and t<=asof<k and book and side and side[0] in ('OVER','UNDER')):return None
+        return gid,k,t,book,side[0]
+    for r in opening_rows:
+        key=identity(r); line=num(r.get('Open_Value'))
+        if not key or line is None or not 1<=line<=150:continue
+        gid,k,t,book,side=key; opens[gid,k][book].add(line); observed[gid,k][book].append(t)
+    references={}
+    for (gid,k),books in opens.items():
+        if any(len(v)!=1 for v in books.values()):holds['CONFLICTING_EXPLICIT_PROVIDER_OPENERS']+=1;continue
+        values={b:next(iter(v)) for b,v in books.items()}; references[gid,k]={'median_open_total':median(values.values()),'provider_openers':values,'provider_first_observed_at_utc':{b:min(observed[gid,k][b]).isoformat() for b in values},'open_available_at_utc':max(min(observed[gid,k][b]) for b in values).isoformat(),'source':'sharplogger.sharp_data.moves_with_features_merged.Open_Value','policy':'ONE_INVARIANT_EXPLICIT_OPENER_PER_NAMED_PROVIDER_MEDIAN'}
+    for r in price_rows:
+        key=identity(r)
+        if not key:continue
+        gid,k,t,book,side=key
+        if _v7_book_id(book) not in named_books:
+            holds['NON_SPORTSBOOK_OR_UNRECOGNIZED_PRICE_SOURCE']+=1;continue
+        # Keep latest row even if its line or odds are invalid, so it cannot fall back.
+        prices[gid,k,book,side].append((t,num(r.get('Value')),num(r.get('Odds_Price'))))
+    pairs=[]
+    for gid,k,book in sorted({x[:3] for x in prices}):
+        qs=[]
+        for side in ('OVER','UNDER'):
+            rows=prices.get((gid,k,book,side),[])
+            if not rows:break
+            stamp=max(x[0] for x in rows); latest=set(x for x in rows if x[0]==stamp)
+            if len(latest)!=1:break
+            t,line,odds=next(iter(latest))
+            if asof-t>timedelta(minutes=60) or line is None or not 1<=line<=150 or round(line*2)!=line*2 or profit(odds) is None:break
+            q={'game_id':gid,'market':'totals','side':side,'book':book,'line':line,'odds':odds,'quote_observed_at_utc':t.isoformat(),'kickoff_utc':k.isoformat(),'paired_source_verified':True}
+            q['quote_capture_ref']='bq://sharplogger.sharp_data.sharp_moves_master#'+sha(q);qs.append(q)
+        if len(qs)!=2 or qs[0]['line']!=qs[1]['line'] or abs((clock(qs[0]['quote_observed_at_utc'])-clock(qs[1]['quote_observed_at_utc'])).total_seconds())>120:holds['NO_UNAMBIGUOUS_LATEST_PAIR']+=1;continue
+        pairs.append(qs)
+    return references,pairs,{'canonical_fixtures':len(fixtures),'games_with_median_opener':len(references),'fresh_pairs':len(pairs),'holds':dict(holds)}
+
+def _v55_r38_read_market(bq,boards,asof):
+    from google.cloud import bigquery
+    # The archived /lines median and current explicit Open_Value median are comparable
+    # by construction, but the provider universes need not be identical. Report this.
+    cfg=bigquery.QueryJobConfig(query_parameters=[bigquery.ScalarQueryParameter('now','TIMESTAMP',asof)])
+    out=[]
+    for table,opening,lookback in [('moves_with_features_merged',True,'90 DAY'),('sharp_moves_master',False,'60 MINUTE')]:
+        name='sharplogger.sharp_data.'+table; fields={f.name for f in bq.get_table(name).schema}; need={'Sport','Market','Game_Start','Home_Team_Norm','Away_Team_Norm','Outcome','Snapshot_Timestamp',*(['Open_Value'] if opening else ['Value','Odds_Price'])}
+        book=[f for f in ('Bookmaker','Book') if f in fields]
+        if not need<=fields or not book:raise ValueError('R38_SOURCE_FIELDS_MISSING:'+name+':'+str(sorted(need-fields)))
+        columns=','.join('`'+c+'`' for c in sorted(need|set(book)))
+        sql=f'''SELECT DISTINCT {columns} FROM `{name}` WHERE UPPER(TRIM(CAST(Sport AS STRING)))='NCAAF' AND LOWER(TRIM(CAST(Market AS STRING))) IN ('total','totals') AND Game_Start>@now AND Game_Start<=TIMESTAMP_ADD(@now, INTERVAL 14 DAY) AND Snapshot_Timestamp BETWEEN TIMESTAMP_SUB(@now, INTERVAL {lookback}) AND @now AND Snapshot_Timestamp<Game_Start'''
+        if opening:sql+=' AND Open_Value IS NOT NULL'
+        out.append([dict(r.items()) for r in bq.query(sql,job_config=cfg).result()])
+    refs,pairs,diag=_v55_r38_market_snapshot(boards,*out,asof=asof);diag.update(opening_source_rows=len(out[0]),price_source_rows=len(out[1]),opening_lookback_days=90,quote_max_minutes=60,provider_universe_equivalence_established=False)
+    return refs,pairs,diag
+
+def _v55_r38_price_screen(hist,line,opener,odds):
+    from scipy.stats import beta
+    # UNDER at a higher line cannot turn a win into a loss. Use pushes as
+    # losses for conservative repricing; transport is still a research assumption.
+    st=hist['stats']; w,l,p=(st[k] for k in ('wins','losses','pushes')); b=profit(odds)
+    if b is None or line<opener:return {'pass':False,'hold':'UNDER_LINE_WORSE_THAN_HISTORICAL_REFERENCE' if line<opener else 'INVALID_ODDS'}
+    m=(w+1)/(w+l+p+2); low=float(beta.ppf(.2,w+1,l+p+1)); ev=m*b-(1-m); lower=low*b-(1-low)
+    return {'pass':ev>=.02 and lower>0,'mean_ev':ev,'lower_ev':lower,'mean_probability_conservative':m,'lower_probability_conservative':low,'hold':None if ev>=.02 and lower>0 else 'EV_OR_LOWER_BOUND_HOLD','policy':'PUSH_AS_LOSS_CONSERVATIVE_BETA_REPRICING_AT_EQUAL_OR_BETTER_UNDER_LINE','transport_assumption':'Historical marginal cover distribution transfers to current comparable opener cohort; not independently established.'}
+
+def _v55_r38_decide(hist,evaluator,refs,pairs,*,at):
+    import pandas as pd
+    holds=Counter(); candidates=[]
+    for qs in pairs:
+        if len(qs)!=2:holds['NO_PAIR']+=1;continue
+        byside={q['side']:q for q in qs}
+        if set(byside)!={'UNDER','OVER'}:holds['NO_PAIR']+=1;continue
+        under,over=byside['UNDER'],byside['OVER']; gid=under['game_id']; k=clock(under['kickoff_utc']); qt=[clock(q['quote_observed_at_utc']) for q in qs]
+        if not (k and all(qt) and max(qt)<=at<k and at-min(qt)<=timedelta(minutes=60) and abs((qt[0]-qt[1]).total_seconds())<=120 and all(q['game_id']==gid and clock(q['kickoff_utc'])==k and q['book']==under['book'] and q['line']==under['line'] and q.get('paired_source_verified') is True and q.get('quote_capture_ref') and profit(q['odds']) is not None for q in qs)):holds['FINAL_PAIR_INVALID_OR_EXPIRED']+=1;continue
+        ref=refs.get((gid,k)); available=clock((ref or {}).get('open_available_at_utc'))
+        if not ref or not available or available>at:holds['NO_VERIFIED_MEDIAN_OPENER']+=1;continue
+        opener=ref['median_open_total']; lo,hi=hist['reference_line_range']
+        if not lo<=opener<=hi:holds['OUTSIDE_HISTORICAL_OPENER_SUPPORT']+=1;continue
+        atoms=evaluator(pd.DataFrame({'Opening_Total':[opener]}),for_live=True,market='totals',enforce_support_floor=False)
+        mask=[a['mask'] for a in atoms if a['name']=='TOTAL_58_PLUS']
+        if len(mask)!=1 or not bool(list(mask[0])[0]):holds['FROZEN_RULE_FALSE_OR_MISSING']+=1;continue
+        screen=_v55_r38_price_screen(hist,under['line'],opener,under['odds'])
+        if not screen['pass']:holds[screen['hold']]+=1;continue
+        candidates.append({'game_id':gid,'market':'totals','side':'UNDER','book':under['book'],'line':under['line'],'odds':under['odds'],'quote_utc':under['quote_observed_at_utc'],'oldest_quote_utc':min(qt).isoformat(),'kickoff_utc':k.isoformat(),'decision_at_utc':at.isoformat(),'brain':'SYSTEM_MINER','system':_R38_RULE_ID,'definition_sha256':hist['system']['definition_sha256'],'sample_sha256':hist['system']['historical_sample_sha256'],'opening_reference':ref,'quote_pair':qs,'price_screen':screen,'reference_return':screen['mean_ev'],'reference_lower_return':screen['lower_ev'],'posterior':hist['stats']['posterior'],'wins':hist['stats']['wins'],'losses':hist['stats']['losses'],'pushes':hist['stats']['pushes'],'sample_games':sum(hist['stats'][x] for x in ('wins','losses','pushes')),'historical_lane':'R38_SCOPED_OPEN_TOTAL_REFERENCE','basis':'Restricted-family historical screen; conservative price transfer; not globally qualified','why':'FADE TOTAL_58_PLUS using explicit provider median opener','decision':'SCOPED TEST BET','direct_system_valid':False,'direct_test_eligible':False,'direct_holds':[_R38_GLOBAL_HOLD,'LIVE_PROVIDER_UNIVERSE_AND_HISTORICAL_TRANSPORT_NOT_ESTABLISHED'],'supporting_brains':[],'opposing_brains':[],'bet_authority':0,'independence_group':'OPEN_TOTAL_INTERVAL_FAMILY_ONE_VOTE_MAX'})
+    best={}
+    for c in sorted(candidates,key=lambda x:(x['reference_return'],x['line'],x['quote_utc'],x['book']),reverse=True):best.setdefault(c['game_id'],c)
+    return list(best.values()),dict(holds)
+
+def _v55_r38_run_final(*,bq=None,gcs=None,bucket=None,blocked_game_ids=()):
+    """Shared final-stage manual audit/worker research lane, no authority mutation."""
+    if not _v55_r38_enabled():return {'status':'NOT_REQUESTED','bet_authority':0}
+    try:
+        if bq is None:
+            from google.cloud import bigquery
+            bq=bigquery.Client(project='sharplogger')
+        if gcs is None:
+            from google.cloud import storage
+            gcs=storage.Client(project='sharplogger')
+        bucket=bucket or os.getenv('MODEL_BUCKET','sharp-models')
+        rules,_,uri,digest,evaluator=_v55_published_miner_library(gcs,bucket); hist=_v55_r38_historical(rules,digest)
+        asof=datetime.now(timezone.utc); frame,fixture_audit=read_current_cfbd_fixture_slate(bq,now=asof,horizon_days=14)
+        refs,pairs,market_audit=_v55_r38_read_market(bq,frame.to_dict('records'),asof)
+        at=datetime.now(timezone.utc); candidates,holds=_v55_r38_decide(hist,evaluator,refs,pairs,at=at)
+        blocked=set(blocked_game_ids); before=len(candidates); candidates=[c for c in candidates if c['game_id'] not in blocked]
+        if before!=len(candidates):holds['EXISTING_DIRECT_TOTAL_DECISION_OR_CONFLICT']=before-len(candidates)
+        receipt={'schema':'R38_PROSPECTIVE_SCOPED_CAPTURE_V1','observed_at_utc':at.isoformat(),'source_read_asof_utc':asof.isoformat(),'historical_evidence_sha256':_R38_EVIDENCE_SHA,'library_sha256':digest,'candidates':candidates,'bet_authority':0}
+        payload=json.dumps(receipt,sort_keys=True,separators=(',',':'),allow_nan=False).encode(); digest_capture=hashlib.sha256(payload).hexdigest();path='research/ncaaf/v55/r38_scoped_prospective_captures/'+digest_capture+'.json'
+        blob=gcs.bucket(bucket).blob(path);blob.upload_from_string(payload,content_type='application/json',if_generation_match=0)
+        if hashlib.sha256(blob.download_as_bytes()).hexdigest()!=digest_capture:raise ValueError('R38_CAPTURE_READBACK_MISMATCH')
+        final=datetime.now(timezone.utc); accepted=[]
+        for c in candidates:
+            if final>=clock(c['kickoff_utc']) or final-clock(c['oldest_quote_utc'])>timedelta(minutes=60):holds['QUOTE_EXPIRED_DURING_CAPTURE_PERSIST']=holds.get('QUOTE_EXPIRED_DURING_CAPTURE_PERSIST',0)+1;continue
+            accepted.append({**c,'signal_capture_ref':'gs://'+bucket+'/'+path+'#'+c['game_id'],'original_event_created_prospectively':True,'capture_sha256':digest_capture})
+        report={'status':'PASS_R38_SCOPED_INTEGRATION','revision':'R38','historical':hist,'fixture_source':fixture_audit,'market_refresh':market_audit,'live_holds':holds,'scoped_test_candidates':len(accepted),'scoped_test_decisions':accepted,'production_qualified_systems':0,'test_decisions':[],'capture_uri':'gs://'+bucket+'/'+path,'bet_authority':0}
+    except Exception as exc:report={'status':'HOLD_R38_INTEGRATION','revision':'R38','error':type(exc).__name__+':'+str(exc)[:400],'scoped_test_decisions':[],'production_qualified_systems':0,'bet_authority':0}
+    print('[NCAAF-V55-R38-FINAL] '+json.dumps({k:v for k,v in report.items() if k!='scoped_test_decisions'},sort_keys=True,default=str),flush=True)
+    return report
+
+
 def _v55_direct_quote_minutes():
     return 60 if _v55_r33_enabled() else 30
 
@@ -9088,6 +9248,7 @@ def _v55_r32_audit_decisions(inputs,quotes,events,history,records,*,now):
     audit={}
     opinions=_v55_r26l_display_opinions(inputs,history,shadow,events,now=now,direct_audit=audit)
     audit['test_decisions']=[{'game_id':gid,**o} for gid,ops in opinions.items() for o in ops if o.get('decision') in ('TEST BET','TEST STRONG BET')]
+    if _v55_r38_enabled():audit['r38_blocked_total_games']=sorted(gid for gid,ops in opinions.items() if any(o.get('market')=='totals' and o.get('decision') in ('TEST BET','TEST STRONG BET','PASS — CONFLICT') for o in ops))
     return audit
 
 
@@ -9124,6 +9285,15 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
     direct_audit={}
     opinions=_v55_r26l_display_opinions(rows,history,shadow,events,now=now or datetime.now(timezone.utc),direct_audit=direct_audit)
     compact['r281_direct_decision']=direct_audit
+    if _v55_r38_enabled():
+        blocked=[gid for gid,ops in opinions.items() if any(o.get('market')=='totals' and o.get('decision') in ('TEST BET','TEST STRONG BET','PASS — CONFLICT') for o in ops)]
+        report=shadow.get('r38_final') or _v55_r38_run_final(bq=client,blocked_game_ids=blocked)
+        compact['r38_final']={k:v for k,v in report.items() if k not in ('scoped_test_decisions','fixture_source')}
+        # Scoped results are displayed separately from certified or direct test bets.
+        for c in report.get('scoped_test_decisions',[]):
+            gid=c['game_id']; old=opinions.get(gid,[])
+            if any(o.get('market')=='totals' and o.get('decision') in ('TEST BET','TEST STRONG BET','PASS — CONFLICT') for o in old):continue
+            opinions[gid]=[o for o in old if o.get('market')!='totals']+[c]
     display_rows=[]
     for r in rows:
         if r.get('V55_Bet_Decision') in ('BET','STRONG BET'):raise RuntimeError('R21_RESEARCH_ROW_HAS_BET_ACTION')
@@ -14734,12 +14904,13 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
         except Exception as exc:
             r32_direct_audit={'status':'HOLD_R32_AUDIT_DECISION','error':type(exc).__name__+':'+str(exc)[:300],'bet_authority':0}
             print('[NCAAF-V55-R32-AUDIT-DECISION] '+json.dumps(r32_direct_audit,sort_keys=True),flush=True)
+    r38_final=_v55_r38_run_final(gcs=storage_client,blocked_game_ids=r32_direct_audit.get('r38_blocked_total_games',())) if not defer_history and _v55_r38_enabled() else {'status':'NOT_REQUESTED','bet_authority':0}
     research_publication={'status':'NOT_REQUESTED','bet_authority':0}
     if not defer_history and os.getenv('NCAAF_V55_R21_PUBLISH_RESEARCH_BOARD','0')=='1':
         try:
             research_publication=_v55_r21_publish_from_completed_score(inputs,quotes,combined_events,saved_history,
                 {'scored_market_sides':len(records),'scored_games':len({r['game_id'] for r in records}),
-                 'r20_final_seven_brain_reconciliation':post_capture,'records':records},now=datetime.now(timezone.utc))
+                 'r20_final_seven_brain_reconciliation':post_capture,'records':records,'r38_final':r38_final},now=datetime.now(timezone.utc))
         except Exception as exc:
             research_publication={'status':'HOLD_R21_RESEARCH_BOARD_PUBLICATION','error':type(exc).__name__+':'+str(exc)[:500],'bet_authority':0}
         print('[NCAAF-V55-R21-RESEARCH-BOARD] '+json.dumps(research_publication,sort_keys=True,default=str))
@@ -14755,7 +14926,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
             'r4_prospective_model_capture':model_capture_audit,
             'r20_final_seven_brain_reconciliation':post_capture,
             'r21_research_board_publication':research_publication,
-            'r32_direct_audit_decision':r32_direct_audit,
+            'r32_direct_audit_decision':r32_direct_audit,'r38_final':r38_final,
             '_r10_captured_model_events':captured,
             'model_directional_shadow_candidates':model_origins,
             'model_directional_shadow_counts':dict(Counter(c['source_family'] for c in model_origins)),
