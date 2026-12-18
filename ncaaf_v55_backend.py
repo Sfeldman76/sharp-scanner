@@ -2329,8 +2329,23 @@ def _v55_recorded_opener_pairs(captures, recorded_lines, *, earliest=False):
             if len(values)==1 and len(recorded_lines.get((fixture,mkt,book,kick,side),()))==1:
                 grouped[(fixture,mkt,book,kick)][side].append((stamp,next(iter(values))))
     pairs={}
+    # R39 shares the chronology resolver for the first two-sided totals
+    # reference used by the Miner's fallback. Do not change spread semantics
+    # or reinterpret the later paired-reference path as an opening event.
+    if earliest and _v55_r39_enabled():
+        histories=defaultdict(list)
+        for (fixture,mkt,book,kick,stamp),sides in captures.items():
+            if mkt!='totals' or not stamp or not kick or stamp>=kick:continue
+            for side,values in sides.items():
+                histories[fixture,mkt,book,kick].extend((stamp,side,v) for v in values)
+        for key,rows in histories.items():
+            resolution=_v55_r39_resolve_provider_openers(rows,asof=max(r[0] for r in rows))
+            times=resolution.get('first_side_observed_at_utc',{})
+            if 'line' in resolution and set(times)=={'OVER','UNDER'}:
+                pairs[key]=(max(clock(x) for x in times.values()),resolution['line'])
     from bisect import bisect_left, bisect_right
     for key,sides in grouped.items():
+        if earliest and _v55_r39_enabled() and key[1]=='totals':continue
         fixture,mkt,book,kick=key
         first,second=fixture if mkt=='spreads' else ('OVER','UNDER')
         left=sorted(sides.get(first,())); right=sorted(sides.get(second,()))
@@ -2429,6 +2444,7 @@ def v55_observed_openers(bq_client, board, quotes, *, now, horizon_days, trace_l
                 as_of_targets[(key[0],key[1],key[2],key[1],key[4],key[-1])].append((key,identity,-1))
     opposite_matches=set()
     exact_matches=set()
+    r39_history=defaultdict(list)
     captures=defaultdict(lambda:defaultdict(set))
     recorded_lines=defaultdict(set)
     requested_fixtures=set(fixtures.values())
@@ -2451,6 +2467,8 @@ def v55_observed_openers(bq_client, board, quotes, *, now, horizon_days, trace_l
             if fixture in requested_fixtures and home and away and home!=away and book and side in expected_sides:
                 captures[fixture,mkt,book,kick,captured][side].add(opener)
                 recorded_lines[fixture,mkt,book,kick,side].add(opener)
+        if _v55_r39_enabled() and key[2]=='totals' and key[3] in ('OVER','UNDER') and key[4]:
+            r39_history[(*key[:3],_v55_r39_provider_id(key[4]),key[-1])].append((captured,key[3],opener))
         for expected, identity, sign in as_of_targets.get((*key[:5],key[-1]),()):
             if expected[-2] is None or captured>expected[-2]:
                 continue
@@ -2462,11 +2480,22 @@ def v55_observed_openers(bq_client, board, quotes, *, now, horizon_days, trace_l
             if key==expected:
                 exact_matches.add(identity)
     matched={key:next(iter(lines)) for key,lines in candidates.items() if len(lines)==1}
+    r39_counts=Counter()
+    if _v55_r39_enabled() and as_of:
+        for expected,identity in wanted.items():
+            if expected[2]!='totals':continue
+            matched.pop(identity,None)
+            quote_at=expected[-2]
+            if quote_at is None:continue
+            result=_v55_r39_resolve_provider_openers(r39_history.get((*expected[:3],_v55_r39_provider_id(expected[4]),expected[-1]),()),asof=quote_at)
+            r39_counts[result['status']]+=1
+            if 'line' in result:matched[identity]=result['line']
     audit={'status':'PASS' if matched else ('NO_AS_OF_PUBLISHED_OPENERS' if as_of
                                            else 'NO_EXACT_PUBLISHED_OPENERS'),
            'matched_quotes':len(matched),
            'conflicting_openers':sum(len(lines)>1 for lines in candidates.values()),
            'quotes_searched':len(wanted)}
+    if _v55_r39_enabled() and as_of:audit['r39_source_specific_totals_resolver']=dict(r39_counts)
     if as_of:
         audit.update(join_policy='RECORDED_SAME_FIXTURE_BOOK_SIDE_AS_OF_QUOTE',
                      opener_lookback_days=lookback_days,
@@ -8391,12 +8420,159 @@ def _v55_r38_fixture_index(boards,at):
         if gid and k and at<k<=at+timedelta(days=14) and h and a and h!=a:grouped[h,a,k].add(gid)
     return {key:next(iter(ids)) for key,ids in grouped.items() if len(ids)==1}
 
+# R39: shared explicit opener resolution. This is a research reference, not a
+# claim that the first visible observation is the sportsbook's actual launch.
+def _v55_r39_enabled():
+    return _v55_r38_enabled() and os.getenv('NCAAF_V55_R39_ENABLED','0')=='1'
+
+
+def _v55_r39_provider_id(value):
+    from ncaaf_v55_board import _v7_book_id
+    b=_v7_book_id(value)
+    aliases={'sportsbook_draftkings':'draftkings','sportsbook_fanduel':'fanduel',
+             'caesars_sportsbook':'caesars','fanatics_sportsbook':'fanatics',
+             'espn_bet':'espnbet','hard_rock_bet':'hardrockbet',
+             'pointsbet_us':'pointsbetus','betonlineag':'betonline','circasports':'circa'}
+    return aliases.get(b,b)
+
+
+def _v55_r39_resolve_provider_openers(rows, *, asof):
+    """Input (timestamp, side, explicitly recorded open value) for one provider.
+
+    Invariant explicit fields need no inference. A changing field needs an
+    unambiguous earlier value corroborated on BOTH sides before any change.
+    Same-time disagreement or a change before corroboration holds the provider.
+    Never choose on outcome, best price, or later majority of snapshots.
+    """
+    bytime=defaultdict(lambda:defaultdict(set))
+    for stamp,side,line in rows:
+        if stamp and stamp<=asof and side in ('OVER','UNDER') and line is not None and 1<=line<=150:
+            bytime[stamp][side].add(line)
+    times=sorted(bytime); values=sorted({x for sides in bytime.values() for v in sides.values() for x in v})
+    diag={'observations':sum(len(v) for sides in bytime.values() for v in sides.values()),'distinct_values':values,'first_seen_utc':times[0].isoformat() if times else None,'last_seen_utc':times[-1].isoformat() if times else None}
+    if not times:return {**diag,'status':'NO_EXPLICIT_OPENER'}
+    first=times[0]; first_values=set().union(*bytime[first].values())
+    if len(first_values)!=1:return {**diag,'status':'AMBIGUOUS_FIRST_OBSERVATION'}
+    value=next(iter(first_values)); seen={}
+    change=None
+    for stamp in times:
+        sides=bytime[stamp]
+        if set().union(*sides.values())!={value}:
+            change=stamp;break
+        for side in sides:seen.setdefault(side,stamp)
+    diag.update(first_value=value,first_change_utc=change.isoformat() if change else None,first_side_observed_at_utc={k:v.isoformat() for k,v in seen.items()})
+    if change is None:
+        return {**diag,'status':'INVARIANT_EXPLICIT_OPENER','line':value,'available_at_utc':first.isoformat()}
+    if set(seen)!={'OVER','UNDER'} or abs((seen['OVER']-seen['UNDER']).total_seconds())>900:
+        return {**diag,'status':'CHANGE_BEFORE_UNAMBIGUOUS_TWO_SIDE_CORROBORATION'}
+    return {**diag,'status':'EARLIEST_CORROBORATED_EXPLICIT_OPENER','line':value,'available_at_utc':max(seen.values()).isoformat()}
+
+
+def _v55_r39_median_reference(provider_rows, *, asof):
+    from statistics import median
+    from ncaaf_v55_board import V7_RECREATIONAL_BOOK_ALIASES
+    named={_v55_r39_provider_id(x) for x in V7_RECREATIONAL_BOOK_ALIASES | {'pinnacle','bookmaker','betonlineag','betonline','bovada','lowvig','circa','circasports','williamhill_us','unibet_us','superbook','wynnbet','mybookieag'}}
+    # R37 archival aggregation includes an explicitly named consensus provider.
+    # It may be a reference, never an executable sportsbook or independent book.
+    allowed=named|{'consensus','teamrankings','numberfire','william_hill_new_jersey','caesars_sportsbook_colorado','caesars_pennsylvania'}
+    grouped=defaultdict(list); rejected=set()
+    for book,rows in provider_rows.items():
+        b=_v55_r39_provider_id(book)
+        if b not in allowed:rejected.add(b);continue
+        grouped[b].extend(rows)
+    details={b:_v55_r39_resolve_provider_openers(rows,asof=asof) for b,rows in sorted(grouped.items())}
+    resolved={b:x for b,x in details.items() if 'line' in x}; unresolved={b:x for b,x in details.items() if 'line' not in x}
+    audit={'providers':details,'unknown_provider_ids':sorted(rejected),'resolved_count':len(resolved),'unresolved_count':len(unresolved)}
+    if not resolved:return None,{**audit,'hold':'NO_RESOLVED_PROVIDER_OPENER'}
+    # Do not let one conflicting provider discard a game with independent
+    # support. Require two named books and a majority of resolved providers.
+    # Sensitivity interval includes all recorded unresolved values (not a claim
+    # to cover an unobserved true opener). Both ends must support the rule and
+    # the price decision; otherwise the scoped candidate is held.
+    if unresolved and (len(set(resolved)&named)<2 or len(resolved)<=len(unresolved) or any(not x['distinct_values'] for x in unresolved.values())):
+        return None,{**audit,'hold':'INSUFFICIENT_RESOLVED_PROVIDERS'}
+    values={b:x['line'] for b,x in resolved.items()}; md=median(values.values())
+    low=median(list(values.values())+[min(x['distinct_values']) for x in unresolved.values()]); high=median(list(values.values())+[max(x['distinct_values']) for x in unresolved.values()]);lo=min(md,low);hi=max(md,high)
+    ref={'median_open_total':md,'provider_openers':values,'provider_first_observed_at_utc':{b:x['first_seen_utc'] for b,x in resolved.items()},'open_available_at_utc':max(clock(x['available_at_utc']) for x in resolved.values()).isoformat(),'source':'sharplogger.sharp_data.moves_with_features_merged.Open_Value','policy':'R39_EARLIEST_EXPLICIT_PROVIDER_MEDIAN','observed_median_sensitivity':[lo,hi],'unresolved_providers':sorted(unresolved),'unknown_provider_ids':sorted(rejected),'provider_opening_diagnostics':details,'actual_book_launch_timestamp_verified':False}
+    return ref,audit
+
+
+def _v55_r39_selection_inventory(rules, hist):
+    """Use real frozen library to show expansion scope, not a guessed trial count."""
+    counts=Counter(); atom_counts=Counter()
+    for r in rules:
+        counts[r['market']]+=1;atom_counts[r['market'],len(r['atoms'])]+=1
+    maxfamilies=hist['selection_sensitivity_max_family_count']
+    return {'frozen_rules':len(rules),'by_market':dict(counts),'by_market_atom_count':{f'{m}|{n}':c for (m,n),c in sorted(atom_counts.items())},'max_comparable_families_at_5pct':maxfamilies,'global_selection_control_established':False,'hold':'FULL_DISCOVERY_FAMILY_AND_DATA_SCOPE_UNIVERSE_NOT_ESTABLISHED','note':'Frozen survivors are not the original trial universe. Family count is conditional sensitivity only.'}
+
+
+def _v55_r39_latest_pairs(boards, rows, *, asof):
+    """Latest same-book pair across all markets; no old-pair fallback."""
+    from ncaaf_v55_board import _norm_team, V7_RECREATIONAL_BOOK_ALIASES
+    named={_v55_r39_provider_id(x) for x in V7_RECREATIONAL_BOOK_ALIASES | {'pinnacle','bookmaker','betonlineag','betonline','bovada','lowvig','circa','circasports','williamhill_us','unibet_us','superbook','wynnbet','mybookieag'}}
+    fixtures=_v55_r38_fixture_index(boards,asof); grouped=defaultdict(list); holds=Counter()
+    for r in rows:
+        k=clock(r.get('Game_Start')); t=clock(r.get('Snapshot_Timestamp'))
+        h=_norm_team(r.get('Home_Team_Norm')); a=_norm_team(r.get('Away_Team_Norm'))
+        gid=fixtures.get((h,a,k)); book=s(r.get('Bookmaker') or r.get('Book')).lower(); m=market(r.get('Market')); m='h2h' if m=='moneylines' else m
+        if not (gid and k and t and asof-timedelta(minutes=60)<=t<=asof<k and _v55_r39_provider_id(book) in named and m in ('spreads','totals','h2h')):continue
+        outcome=s(r.get('Outcome')); team=_norm_team(outcome); side=(outcome.upper().split() or [''])[0] if m=='totals' else 'HOME' if team==h else 'AWAY' if team==a else ''
+        if side not in (('OVER','UNDER') if m=='totals' else ('HOME','AWAY')):continue
+        grouped[gid,k,m,book,side].append((t,num(r.get('Value')) if m!='h2h' else None,num(r.get('Odds_Price'))))
+    result=[]
+    for gid,k,m,book in sorted({x[:4] for x in grouped}):
+        pair=[]
+        for side in ('OVER','UNDER') if m=='totals' else ('HOME','AWAY'):
+            candidates=grouped.get((gid,k,m,book,side),[])
+            if not candidates:break
+            stamp=max(x[0] for x in candidates); latest=set(x for x in candidates if x[0]==stamp)
+            if len(latest)!=1:break
+            t,line,odds=next(iter(latest))
+            if profit(odds) is None or (m!='h2h' and (line is None or not math.isfinite(line) or line*2!=round(line*2) or (not 1<=line<=150 if m=='totals' else abs(line)>100))):break
+            q={'game_id':gid,'market':m,'side':side,'book':book,'line':line,'odds':odds,'kickoff_utc':k.isoformat(),'quote_observed_at_utc':t.isoformat(),'paired_source_verified':True}
+            q['quote_capture_ref']='bq://sharplogger.sharp_data.sharp_moves_master#'+sha(q);pair.append(q)
+        if len(pair)!=2:holds['NO_UNAMBIGUOUS_LATEST_PAIR']+=1;continue
+        approved,_=v55_validate_shadow_quote_pairs(pair)
+        if len(approved)!=2:holds['NO_UNAMBIGUOUS_LATEST_PAIR']+=1;continue
+        result.extend(approved)
+    return result,{'source_rows':len(rows),'fresh_pairs':len(result)//2,'by_market':dict(Counter(x['market'] for x in result)),'holds':dict(holds)}
+
+
+def _v55_r39_refresh_direct_shadow(boards,shadow,*,bq=None,at):
+    """Re-read current markets and retain only captures with unchanged EXACT quotes.
+
+    Changed lines/odds/timestamps require a new rule execution and original
+    capture. Never relabel stale captures. Retain original non-direct research.
+    """
+    try:
+        from google.cloud import bigquery
+        bq=bq or bigquery.Client(project='sharplogger')
+        name='sharplogger.sharp_data.sharp_moves_master'
+        fields={f.name for f in bq.get_table(name).schema}; need={'Sport','Market','Game_Start','Home_Team_Norm','Away_Team_Norm','Outcome','Snapshot_Timestamp','Value','Odds_Price'}; books=set(('Bookmaker','Book'))&fields
+        if not need<=fields or not books:raise ValueError('R39_FINAL_SOURCE_FIELDS_MISSING')
+        cfg=bigquery.QueryJobConfig(query_parameters=[bigquery.ScalarQueryParameter('now','TIMESTAMP',at)])
+        cols=','.join('`'+x+'`' for x in sorted(need|books))
+        sql=f"""SELECT DISTINCT {cols} FROM `{name}` WHERE UPPER(TRIM(CAST(Sport AS STRING)))='NCAAF' AND LOWER(TRIM(CAST(Market AS STRING))) IN ('spreads','spread','totals','total','h2h','moneyline','moneylines') AND Game_Start>@now AND Game_Start<=TIMESTAMP_ADD(@now, INTERVAL 14 DAY) AND Snapshot_Timestamp BETWEEN TIMESTAMP_SUB(@now, INTERVAL 60 MINUTE) AND @now AND Snapshot_Timestamp<Game_Start"""
+        raw=[dict(r.items()) for r in bq.query(sql,job_config=cfg).result()]
+        fresh,audit=_v55_r39_latest_pairs(boards,raw,asof=at)
+        matched=_v55_r39_restrict_original_records(shadow.get('records',[]),fresh)
+        audit.update(status='PASS_FINAL_EXACT_PRICE_RECHECK',retained_original_quote_sides=len(matched),original_quote_sides=len(shadow.get('records',[])),new_capture_required=True)
+    except Exception as exc:
+        matched=[];audit={'status':'HOLD_FINAL_PRICE_RECHECK','error':type(exc).__name__+':'+str(exc)[:250],'retained_original_quote_sides':0}
+    return {**shadow,'r39_direct_fresh_records':matched,'r39_final_quote_recheck':audit}
+
+
+def _v55_r39_restrict_original_records(records,fresh):
+    keys={(_v55_r4_quote_key(q),clock(q.get('kickoff_utc'))) for q in fresh}
+    return [r for r in records if (_v55_r4_quote_key(r,proposal=True),clock(r.get('kickoff_utc'))) in keys]
+
+
 def _v55_r38_market_snapshot(boards,opening_rows,price_rows,*,asof):
     """All explicit observed openers, one invariant value/provider; latest price per side, never fallback to old pair."""
     from ncaaf_v55_board import _norm_team, _v7_book_id, V7_RECREATIONAL_BOOK_ALIASES
     from statistics import median
     named_books=V7_RECREATIONAL_BOOK_ALIASES | {"pinnacle","bookmaker","betonlineag","betonline","bovada","lowvig","circa","circasports","williamhill_us","unibet_us","superbook","wynnbet","mybookieag"}
-    fixtures=_v55_r38_fixture_index(boards,asof); opens=defaultdict(lambda:defaultdict(set)); observed=defaultdict(lambda:defaultdict(list)); prices=defaultdict(list); holds=Counter()
+    fixtures=_v55_r38_fixture_index(boards,asof); opens=defaultdict(lambda:defaultdict(set)); observed=defaultdict(lambda:defaultdict(list)); prices=defaultdict(list); holds=Counter(); provider_rows=defaultdict(lambda:defaultdict(list))
     def identity(r):
         k=clock(r.get('Game_Start')); t=clock(r.get('Snapshot_Timestamp')); gid=fixtures.get((_norm_team(r.get('Home_Team_Norm')),_norm_team(r.get('Away_Team_Norm')),k)); book=s(r.get('Bookmaker') or r.get('Book')).casefold(); side=s(r.get('Outcome')).upper().split()[:1]
         if not (gid and k and t and t<=asof<k and book and side and side[0] in ('OVER','UNDER')):return None
@@ -8405,8 +8581,16 @@ def _v55_r38_market_snapshot(boards,opening_rows,price_rows,*,asof):
         key=identity(r); line=num(r.get('Open_Value'))
         if not key or line is None or not 1<=line<=150:continue
         gid,k,t,book,side=key; opens[gid,k][book].add(line); observed[gid,k][book].append(t)
-    references={}
+        if _v55_r39_enabled():provider_rows[gid,k][book].append((t,side,line))
+    references={}; opener_diagnostics={}; provider_rows_by_status=Counter()
     for (gid,k),books in opens.items():
+        if _v55_r39_enabled():
+            ref,diag=_v55_r39_median_reference(provider_rows[gid,k],asof=asof)
+            opener_diagnostics[gid+'|'+k.isoformat()]=diag
+            provider_rows_by_status.update(x['status'] for x in diag['providers'].values())
+            if ref is None:holds[diag['hold']]+=1
+            else:references[gid,k]=ref
+            continue
         if any(len(v)!=1 for v in books.values()):holds['CONFLICTING_EXPLICIT_PROVIDER_OPENERS']+=1;continue
         values={b:next(iter(v)) for b,v in books.items()}; references[gid,k]={'median_open_total':median(values.values()),'provider_openers':values,'provider_first_observed_at_utc':{b:min(observed[gid,k][b]).isoformat() for b in values},'open_available_at_utc':max(min(observed[gid,k][b]) for b in values).isoformat(),'source':'sharplogger.sharp_data.moves_with_features_merged.Open_Value','policy':'ONE_INVARIANT_EXPLICIT_OPENER_PER_NAMED_PROVIDER_MEDIAN'}
     for r in price_rows:
@@ -8431,7 +8615,7 @@ def _v55_r38_market_snapshot(boards,opening_rows,price_rows,*,asof):
             q['quote_capture_ref']='bq://sharplogger.sharp_data.sharp_moves_master#'+sha(q);qs.append(q)
         if len(qs)!=2 or qs[0]['line']!=qs[1]['line'] or abs((clock(qs[0]['quote_observed_at_utc'])-clock(qs[1]['quote_observed_at_utc'])).total_seconds())>120:holds['NO_UNAMBIGUOUS_LATEST_PAIR']+=1;continue
         pairs.append(qs)
-    return references,pairs,{'canonical_fixtures':len(fixtures),'games_with_median_opener':len(references),'fresh_pairs':len(pairs),'holds':dict(holds)}
+    return references,pairs,{'canonical_fixtures':len(fixtures),'games_with_median_opener':len(references),'fresh_pairs':len(pairs),'holds':dict(holds),**({'r39_provider_status_counts':dict(provider_rows_by_status),'r39_opener_diagnostics':opener_diagnostics} if _v55_r39_enabled() else {})}
 
 def _v55_r38_read_market(bq,boards,asof):
     from google.cloud import bigquery
@@ -8443,11 +8627,16 @@ def _v55_r38_read_market(bq,boards,asof):
         name='sharplogger.sharp_data.'+table; fields={f.name for f in bq.get_table(name).schema}; need={'Sport','Market','Game_Start','Home_Team_Norm','Away_Team_Norm','Outcome','Snapshot_Timestamp',*(['Open_Value'] if opening else ['Value','Odds_Price'])}
         book=[f for f in ('Bookmaker','Book') if f in fields]
         if not need<=fields or not book:raise ValueError('R38_SOURCE_FIELDS_MISSING:'+name+':'+str(sorted(need-fields)))
-        columns=','.join('`'+c+'`' for c in sorted(need|set(book)))
+        extra=({'Value','Odds_Price','First_Line_Value','Open_Odds','First_Odds'} & fields) if opening and _v55_r39_enabled() else set()
+        columns=','.join('`'+c+'`' for c in sorted(need|set(book)|extra))
         sql=f'''SELECT DISTINCT {columns} FROM `{name}` WHERE UPPER(TRIM(CAST(Sport AS STRING)))='NCAAF' AND LOWER(TRIM(CAST(Market AS STRING))) IN ('total','totals') AND Game_Start>@now AND Game_Start<=TIMESTAMP_ADD(@now, INTERVAL 14 DAY) AND Snapshot_Timestamp BETWEEN TIMESTAMP_SUB(@now, INTERVAL {lookback}) AND @now AND Snapshot_Timestamp<Game_Start'''
         if opening:sql+=' AND Open_Value IS NOT NULL'
         out.append([dict(r.items()) for r in bq.query(sql,job_config=cfg).result()])
     refs,pairs,diag=_v55_r38_market_snapshot(boards,*out,asof=asof);diag.update(opening_source_rows=len(out[0]),price_source_rows=len(out[1]),opening_lookback_days=90,quote_max_minutes=60,provider_universe_equivalence_established=False)
+    if _v55_r39_enabled():
+        diag['r39_raw_opening_rows']=json.loads(json.dumps(out[0],default=str,allow_nan=False))
+        diag['r39_raw_price_rows']=json.loads(json.dumps(out[1],default=str,allow_nan=False))
+        diag['r39_resolved_references']=[{'game_id':g,'kickoff_utc':k.isoformat(),**v} for (g,k),v in refs.items()]
     return refs,pairs,diag
 
 def _v55_r38_price_screen(hist,line,opener,odds):
@@ -8475,7 +8664,16 @@ def _v55_r38_decide(hist,evaluator,refs,pairs,*,at):
         atoms=evaluator(pd.DataFrame({'Opening_Total':[opener]}),for_live=True,market='totals',enforce_support_floor=False)
         mask=[a['mask'] for a in atoms if a['name']=='TOTAL_58_PLUS']
         if len(mask)!=1 or not bool(list(mask[0])[0]):holds['FROZEN_RULE_FALSE_OR_MISSING']+=1;continue
-        screen=_v55_r38_price_screen(hist,under['line'],opener,under['odds'])
+        price_opener=opener
+        if _v55_r39_enabled():
+            bounds=ref.get('observed_median_sensitivity')
+            if not bounds or len(bounds)!=2 or not lo<=bounds[0]<=opener<=bounds[1]<=hi:
+                holds['OPENER_MEDIAN_SENSITIVITY_OUTSIDE_HISTORICAL_SUPPORT']+=1;continue
+            endpoint_atoms=evaluator(pd.DataFrame({'Opening_Total':bounds}),for_live=True,market='totals',enforce_support_floor=False)
+            endpoint=[a['mask'] for a in endpoint_atoms if a['name']=='TOTAL_58_PLUS']
+            if len(endpoint)!=1 or not all(list(endpoint[0])):holds['OPENER_MEDIAN_SENSITIVITY_RULE_HOLD']+=1;continue
+            price_opener=bounds[1]
+        screen=_v55_r38_price_screen(hist,under['line'],price_opener,under['odds'])
         if not screen['pass']:holds[screen['hold']]+=1;continue
         candidates.append({'game_id':gid,'market':'totals','side':'UNDER','book':under['book'],'line':under['line'],'odds':under['odds'],'quote_utc':under['quote_observed_at_utc'],'oldest_quote_utc':min(qt).isoformat(),'kickoff_utc':k.isoformat(),'decision_at_utc':at.isoformat(),'brain':'SYSTEM_MINER','system':_R38_RULE_ID,'definition_sha256':hist['system']['definition_sha256'],'sample_sha256':hist['system']['historical_sample_sha256'],'opening_reference':ref,'quote_pair':qs,'price_screen':screen,'reference_return':screen['mean_ev'],'reference_lower_return':screen['lower_ev'],'posterior':hist['stats']['posterior'],'wins':hist['stats']['wins'],'losses':hist['stats']['losses'],'pushes':hist['stats']['pushes'],'sample_games':sum(hist['stats'][x] for x in ('wins','losses','pushes')),'historical_lane':'R38_SCOPED_OPEN_TOTAL_REFERENCE','basis':'Restricted-family historical screen; conservative price transfer; not globally qualified','why':'FADE TOTAL_58_PLUS using explicit provider median opener','decision':'SCOPED TEST BET','direct_system_valid':False,'direct_test_eligible':False,'direct_holds':[_R38_GLOBAL_HOLD,'LIVE_PROVIDER_UNIVERSE_AND_HISTORICAL_TRANSPORT_NOT_ESTABLISHED'],'supporting_brains':[],'opposing_brains':[],'bet_authority':0,'independence_group':'OPEN_TOTAL_INTERVAL_FAMILY_ONE_VOTE_MAX'})
     best={}
@@ -8499,8 +8697,9 @@ def _v55_r38_run_final(*,bq=None,gcs=None,bucket=None,blocked_game_ids=()):
         at=datetime.now(timezone.utc); candidates,holds=_v55_r38_decide(hist,evaluator,refs,pairs,at=at)
         blocked=set(blocked_game_ids); before=len(candidates); candidates=[c for c in candidates if c['game_id'] not in blocked]
         if before!=len(candidates):holds['EXISTING_DIRECT_TOTAL_DECISION_OR_CONFLICT']=before-len(candidates)
-        receipt={'schema':'R38_PROSPECTIVE_SCOPED_CAPTURE_V1','observed_at_utc':at.isoformat(),'source_read_asof_utc':asof.isoformat(),'historical_evidence_sha256':_R38_EVIDENCE_SHA,'library_sha256':digest,'candidates':candidates,'bet_authority':0}
-        payload=json.dumps(receipt,sort_keys=True,separators=(',',':'),allow_nan=False).encode(); digest_capture=hashlib.sha256(payload).hexdigest();path='research/ncaaf/v55/r38_scoped_prospective_captures/'+digest_capture+'.json'
+        receipt={'schema':('R39_PROSPECTIVE_SCOPED_CAPTURE_V1' if _v55_r39_enabled() else 'R38_PROSPECTIVE_SCOPED_CAPTURE_V1'),'observed_at_utc':at.isoformat(),'source_read_asof_utc':asof.isoformat(),'historical_evidence_sha256':_R38_EVIDENCE_SHA,'library_sha256':digest,'candidates':candidates,'bet_authority':0}
+        if _v55_r39_enabled():receipt['opening_source_audit']={k:v for k,v in market_audit.items() if k not in ('r39_raw_opening_rows','r39_raw_price_rows')}
+        payload=json.dumps(receipt,sort_keys=True,separators=(',',':'),allow_nan=False).encode(); digest_capture=hashlib.sha256(payload).hexdigest();path='research/ncaaf/v55/'+('r39' if _v55_r39_enabled() else 'r38')+'_scoped_prospective_captures/'+digest_capture+'.json'
         blob=gcs.bucket(bucket).blob(path);blob.upload_from_string(payload,content_type='application/json',if_generation_match=0)
         if hashlib.sha256(blob.download_as_bytes()).hexdigest()!=digest_capture:raise ValueError('R38_CAPTURE_READBACK_MISMATCH')
         final=datetime.now(timezone.utc); accepted=[]
@@ -8509,7 +8708,13 @@ def _v55_r38_run_final(*,bq=None,gcs=None,bucket=None,blocked_game_ids=()):
             accepted.append({**c,'signal_capture_ref':'gs://'+bucket+'/'+path+'#'+c['game_id'],'original_event_created_prospectively':True,'capture_sha256':digest_capture})
         report={'status':'PASS_R38_SCOPED_INTEGRATION','revision':'R38','historical':hist,'fixture_source':fixture_audit,'market_refresh':market_audit,'live_holds':holds,'scoped_test_candidates':len(accepted),'scoped_test_decisions':accepted,'production_qualified_systems':0,'test_decisions':[],'capture_uri':'gs://'+bucket+'/'+path,'bet_authority':0}
     except Exception as exc:report={'status':'HOLD_R38_INTEGRATION','revision':'R38','error':type(exc).__name__+':'+str(exc)[:400],'scoped_test_decisions':[],'production_qualified_systems':0,'bet_authority':0}
-    print('[NCAAF-V55-R38-FINAL] '+json.dumps({k:v for k,v in report.items() if k!='scoped_test_decisions'},sort_keys=True,default=str),flush=True)
+    if _v55_r39_enabled():
+        report['r39_revision']='R39'
+        if report.get('status')=='PASS_R38_SCOPED_INTEGRATION':
+            report['r39_selection_inventory']=_v55_r39_selection_inventory(rules,hist)
+    log_report={k:v for k,v in report.items() if k!='scoped_test_decisions'}
+    if _v55_r39_enabled():log_report['market_refresh']={k:v for k,v in report.get('market_refresh',{}).items() if k not in ('r39_raw_opening_rows','r39_raw_price_rows','r39_resolved_references','r39_opener_diagnostics')}
+    print(('[NCAAF-V55-R39-FINAL] ' if _v55_r39_enabled() else '[NCAAF-V55-R38-FINAL] ')+json.dumps(log_report,sort_keys=True,default=str),flush=True)
     return report
 
 
@@ -9037,7 +9242,8 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
                 reg=_v55_r30_registry_cached(os.getenv('NCAAF_V55_RESEARCH_REGISTRY_URI',''),os.getenv('NCAAF_V55_RESEARCH_REGISTRY_SHA256',''),(history or {}).get('sha256'))
             else:
                 reg=registry_lookup.load((history or {}).get('sha256'),sys.modules[__name__])
-            fresh,stats=(_v55_r29_live_picks if r29_enabled else registry_lookup.live_picks)(reg,events,shadow,at,sys.modules[__name__])
+            lookup_shadow={**shadow,'records':shadow.get('r39_direct_fresh_records',[])} if _v55_r39_enabled() else shadow
+            fresh,stats=(_v55_r29_live_picks if r29_enabled else registry_lookup.live_picks)(reg,events,lookup_shadow,at,sys.modules[__name__])
             if direct_enabled:
                 try:
                     if _v55_r32_enabled():
@@ -9045,7 +9251,8 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
                     else:
                         vdoc=(_v55_r30_load_evidence((history or {}).get('sha256'))[1] if _v55_r30_enabled() else _v55_r28_load_validity(reg,os.getenv('NCAAF_V55_RESEARCH_REGISTRY_SHA256','')))
                         if _v55_r31_enabled():vdoc=_v55_r31_merge_evidence(reg,vdoc,q.get('r31_direct_source_handoff'))
-                    dp,da=_v55_r29_evaluate_live(reg,vdoc,events,shadow,at,native=(fresh,stats)) if r29_enabled else _v55_r28_evaluate_live(reg,vdoc,events,shadow,at)
+                    dp,da=_v55_r29_evaluate_live(reg,vdoc,events,lookup_shadow,at,native=(fresh,stats)) if r29_enabled else _v55_r28_evaluate_live(reg,vdoc,events,shadow,at)
+                    if _v55_r39_enabled():da['r39_final_quote_recheck']=shadow.get('r39_final_quote_recheck',{'status':'HOLD_NOT_RECHECKED'})
                     direct_by_key={direct_key(p):p for p in dp}
                     direct_systems=vdoc['systems']
                     direct_status={**da,'status':'PASS_DIRECT_DECISION_TEST','valid_systems':sum((not _v55_r29_system_holds(v,reg['systems'].get(k,{})) if r29_enabled else v['system_valid']) for k,v in direct_systems.items() if _v55_system_origin(k.split('|',1)[0])),'valid_forecast_inputs':sum(v['system_valid'] for k,v in direct_systems.items() if family(k.split('|',1)[0]) in V55_FORECAST_ONLY_BRAINS),'validity_sha256':os.getenv('NCAAF_V55_R28_DIRECT_VALIDITY_SHA256'),'bet_authority':0}
@@ -9237,6 +9444,7 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
         direct_status['static_validity_required']=False
         direct_status['historical_system_summary']={k:v for k,v in (q.get('r32_direct_systems') or {}).items() if k in ('status','by_family','statistical_pass_holds','valid_systems','source_fragments')}
         print(('[NCAAF-V55-R33-DIRECT-DECISION] ' if _v55_r33_enabled() else '[NCAAF-V55-R32-DIRECT-DECISION] ')+json.dumps(direct_status,sort_keys=True,default=str),flush=True)
+    if _v55_r39_enabled():direct_status['r39_final_quote_recheck']=shadow.get('r39_final_quote_recheck',{'status':'HOLD_NOT_RECHECKED'})
     if direct_audit is not None:direct_audit.update(direct_status)
     return dict(out)
 
@@ -9246,7 +9454,8 @@ def _v55_r32_audit_decisions(inputs,quotes,events,history,records,*,now):
     if not _v55_r32_enabled():return {'status':'NOT_REQUESTED','bet_authority':0}
     shadow=_v55_r30_pair_records({'records':records,'scored_market_sides':len(records),'scored_games':len({r['game_id'] for r in records})},quotes,now)
     audit={}
-    opinions=_v55_r26l_display_opinions(inputs,history,shadow,events,now=now,direct_audit=audit)
+    if _v55_r39_enabled():shadow=_v55_r39_refresh_direct_shadow(inputs,shadow,at=now)
+    opinions=_v55_r26l_display_opinions(inputs,history,shadow,events,now=datetime.now(timezone.utc) if _v55_r39_enabled() else now,direct_audit=audit)
     audit['test_decisions']=[{'game_id':gid,**o} for gid,ops in opinions.items() for o in ops if o.get('decision') in ('TEST BET','TEST STRONG BET')]
     if _v55_r38_enabled():audit['r38_blocked_total_games']=sorted(gid for gid,ops in opinions.items() if any(o.get('market')=='totals' and o.get('decision') in ('TEST BET','TEST STRONG BET','PASS — CONFLICT') for o in ops))
     return audit
@@ -9283,12 +9492,14 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
     for f in shadow.get('records',[]):
         forecasts[s(f.get('game_id'))].append(_v55_r26j2_board_forecast(f))
     direct_audit={}
-    opinions=_v55_r26l_display_opinions(rows,history,shadow,events,now=now or datetime.now(timezone.utc),direct_audit=direct_audit)
+    if _v55_r39_enabled():shadow=_v55_r39_refresh_direct_shadow(rows,shadow,bq=client,at=datetime.now(timezone.utc))
+    opinions=_v55_r26l_display_opinions(rows,history,shadow,events,now=datetime.now(timezone.utc) if _v55_r39_enabled() else (now or datetime.now(timezone.utc)),direct_audit=direct_audit)
     compact['r281_direct_decision']=direct_audit
     if _v55_r38_enabled():
         blocked=[gid for gid,ops in opinions.items() if any(o.get('market')=='totals' and o.get('decision') in ('TEST BET','TEST STRONG BET','PASS — CONFLICT') for o in ops)]
         report=shadow.get('r38_final') or _v55_r38_run_final(bq=client,blocked_game_ids=blocked)
         compact['r38_final']={k:v for k,v in report.items() if k not in ('scoped_test_decisions','fixture_source')}
+        if _v55_r39_enabled():compact['r38_final']['market_refresh']={k:v for k,v in report.get('market_refresh',{}).items() if k not in ('r39_raw_opening_rows','r39_raw_price_rows','r39_resolved_references','r39_opener_diagnostics')}
         # Scoped results are displayed separately from certified or direct test bets.
         for c in report.get('scoped_test_decisions',[]):
             gid=c['game_id']; old=opinions.get(gid,[])
