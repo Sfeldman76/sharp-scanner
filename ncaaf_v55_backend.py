@@ -4878,6 +4878,22 @@ def _v55_pt_iso_date(value):
         return None
 
 
+_V55_R42_PT_PARSE_CACHE={}
+
+
+def _v55_r42_pt_parsed(payload,parse_csv,season):
+    # Content digest + parser identity + season; copy for callers. Never cache
+    # fixture joins, time eligibility, source generation or metadata checks.
+    import copy
+    key=(hashlib.sha256(payload).hexdigest(),id(parse_csv),int(season))
+    if key not in _V55_R42_PT_PARSE_CACHE:
+        frame,parsed=parse_csv(payload,int(season),source_context='LIVE_GCS_FIRST')
+        if len(_V55_R42_PT_PARSE_CACHE)>=32:_V55_R42_PT_PARSE_CACHE.clear()
+        _V55_R42_PT_PARSE_CACHE[key]=(frame.to_dict('records'),parsed,parse_csv)
+    rows,parsed,_=_V55_R42_PT_PARSE_CACHE[key]
+    return copy.deepcopy(rows),copy.deepcopy(parsed)
+
+
 def _v55_miner_current_pt_rows(storage_client,bucket,board_rows,at,team_key,parse_csv=None,*,bq_client=None):
     """Join the existing live PT feeds on season, Eastern date and ordered schools."""
     prefix='research/ncaaf/external/prediction_tracker/'
@@ -4940,9 +4956,11 @@ def _v55_miner_current_pt_rows(storage_client,bucket,board_rows,at,team_key,pars
                     diag.update(slate_status='READ',slate=slate_evidence)
                 records=[]
                 for season in sorted({key[0] for key in matchups.values()}):
-                    frame,parsed=parse_csv(payload,int(season),source_context='LIVE_GCS_FIRST')
+                    if _v55_r42_enabled():parsed_rows,parsed=_v55_r42_pt_parsed(payload,parse_csv,season)
+                    else:
+                        frame,parsed=parse_csv(payload,int(season),source_context='LIVE_GCS_FIRST');parsed_rows=frame.to_dict('records')
                     diag['raw_parser_status']=parsed.get('status')
-                    records.extend(frame.to_dict('records'))
+                    records.extend(parsed_rows)
             else:
                 records=list(csv.DictReader(io.StringIO(payload.decode('utf-8-sig'))))
         except Exception as exc:
@@ -8439,6 +8457,39 @@ def _v55_r41_enabled():
     return _v55_r40_enabled() and os.getenv('NCAAF_V55_R41_ENABLED','0')=='1'
 
 
+def _v55_r42_enabled():
+    return _v55_r41_enabled() and os.getenv('NCAAF_V55_R42_ENABLED','0')=='1'
+
+
+def _v55_r42_team_key(value):
+    """Same established school equivalences on both compact CFBD and feed labels."""
+    from ncaaf_v55_board import _norm_team, SCHOOL_EQUIVALENTS
+    name=_norm_team(value)
+    if not name:return ''
+    key=_v55_cfbd_school_key(name)
+    # Exact existing alias table only, including compact input form.
+    global _V55_R42_COMPACT_SCHOOLS
+    try:aliases=_V55_R42_COMPACT_SCHOOLS
+    except NameError:
+        pairs=defaultdict(set)
+        for a,b in SCHOOL_EQUIVALENTS.items():
+            pairs[_v55_cfbd_school_key(a)].add(_v55_cfbd_school_key(_norm_team(b)))
+        aliases={k:next(iter(v)) for k,v in pairs.items() if len(v)==1}
+        _V55_R42_COMPACT_SCHOOLS=aliases
+    return aliases.get(key,key)
+
+
+def _v55_r42_canonical_board_row(r, gid, kickoff):
+    """Preserve an explicit canonical ID and season from the verified forward input.
+    Do not infer a native ID from a market ID or season from calendar year."""
+    native={_v55_live_id(r.get(k)) for k in ('CFBD_Game_ID','cfbd_game_id') if s(r.get(k)) not in ('','nan','None','NaT')}
+    years={num(r.get(k)) for k in ('Season','season') if s(r.get(k)) not in ('','nan','None','NaT')}
+    if native!={gid} or len(years)!=1:return {},'CANONICAL_ID_OR_SEASON_NOT_ATTESTED'
+    y=next(iter(years))
+    if y is None or y!=int(y) or not 1900<=y<=2200:return {},'INVALID_CANONICAL_SEASON'
+    return {'CFBD_Game_ID':gid,'Season':int(y),'Game_Start_UTC':kickoff.isoformat()},'PASS_EXPLICIT_CFBD_ID_SEASON'
+
+
 def _v55_r41_active_shadow(shadow):
     # Fail closed when the final refresh failed or returned no paired prices.
     # Both lookup and rendering must consume the same final exact records.
@@ -8477,6 +8528,23 @@ def _v55_r41_identity_audit(registry, events, shadow, at):
         else:reason='EXACT_SYSTEM_IDENTITY'
         seen.add(ident);by[fam][reason]+=1;keys[key][reason]+=1
     return {'by_family':{f:dict(c) for f,c in by.items()},'by_system':{k:dict(c) for k,c in sorted(keys.items())},'definition_inventory':{k:dict(c) for k,c in sorted(definitions.items())},'bet_authority':0}
+
+
+def _v55_r42_identity_worklist(reg,events):
+    """Inventory actual live keys/definition hashes and historical candidates.
+    Similar names are never aliases; no new historical grade is inferred."""
+    systems=reg.get('systems',{}); by=defaultdict(Counter)
+    for e in events:
+        if not isinstance(e,dict):continue
+        key='|'.join((family(e.get('source_family')),s(e.get('system_id')),market(e.get('market'))))
+        digest=s(e.get('frozen_definition_sha256'))
+        if len(digest)==64 and (key not in systems or systems[key].get('definition_sha256')!=digest):
+            by[key][digest]+=1
+    return {key:{'live_definitions':dict(counts),'historical_key_exists':key in systems,
+        'historical_definition_sha256':systems.get(key,{}).get('definition_sha256'),
+        'same_family_market_historical_keys':sorted(k for k in systems if k.split('|')[0]==key.split('|')[0] and k.rsplit('|',1)[-1]==key.rsplit('|',1)[-1]),
+        'exact_definition_matches_other_keys':sorted(k for k,v in systems.items() if k!=key and v.get('definition_sha256') in counts),
+        'bet_authority':0} for key,counts in sorted(by.items())}
 
 
 def _v55_r41_historical_receipts(handoff):
@@ -9917,6 +9985,7 @@ def _v55_r40_history_report(rules,digest):
 def _v55_r40_fixture_index(boards,at):
     """Accept canonical board and verified forward-feature schemas, fail on contradictions."""
     from ncaaf_v55_board import _norm_team
+    _norm_team=_v55_r42_team_key if _v55_r42_enabled() else _norm_team
     grouped=defaultdict(set); byid=defaultdict(set); holds=Counter(); formats=Counter(); valid=[]; bad_ids=set()
     for r in boards:
         ids={_v55_live_id(r.get(k)) for k in ('Game_ID','game_id','CFBD_Game_ID','cfbd_game_id') if s(r.get(k)) not in ('','nan','None','NaT')}
@@ -10021,6 +10090,7 @@ def _v55_r39_selection_inventory(rules, hist):
 def _v55_r39_latest_pairs(boards, rows, *, asof):
     """Latest same-book pair across all markets; no old-pair fallback."""
     from ncaaf_v55_board import _norm_team, V7_RECREATIONAL_BOOK_ALIASES
+    _norm_team=_v55_r42_team_key if _v55_r42_enabled() else _norm_team
     named={_v55_r39_provider_id(x) for x in V7_RECREATIONAL_BOOK_ALIASES | {'pinnacle','bookmaker','betonlineag','betonline','bovada','lowvig','circa','circasports','williamhill_us','unibet_us','superbook','wynnbet','mybookieag'}}
     fixtures=_v55_r38_fixture_index(boards,asof); grouped=defaultdict(list); holds=Counter(); row_holds=Counter()
     ordered_teams=defaultdict(set); fixture_times=set(); mismatch=Counter(); examples=[]
@@ -10128,24 +10198,45 @@ def _v55_r40_reexecute(boards,features,events,fresh,raw,matched,*,bq,gcs,models,
     from ncaaf_v55_board import attach_verified_backend_quotes
     report={'status':'NO_CHANGED_MARKET_GROUPS','bet_authority':0,'producers':{},'new_events':0}
     original={(_v55_r4_quote_key(r,proposal=True),clock(r.get('kickoff_utc'))) for r in matched}
+    rescored=[]
     changed={(q['game_id'],q['market']) for q in fresh if (_v55_r4_quote_key(q),clock(q.get('kickoff_utc'))) not in original}
     report['changed_game_markets']=len(changed)
     # New exact market-only records are legitimate quote evidence even if a
     # native producer does not fire. Do not attach old probabilities to them.
     def fresh_records(now):
         eligible=[q for q in fresh if clock(q.get('oldest_pair_quote_observed_at_utc')) and now-clock(q['oldest_pair_quote_observed_at_utc'])<=timedelta(minutes=60) and now<clock(q['kickoff_utc'])]
-        return _v55_r30_pair_records({'records':_v55_r39_restrict_original_records(matched,eligible)},eligible,now)['records']
+        replaced={(_v55_r4_quote_key(r,proposal=True),clock(r.get('kickoff_utc'))) for r in rescored}
+        previous={(_v55_r4_quote_key(r,proposal=True),clock(r.get('kickoff_utc'))):r for r in matched}
+        records=[r for r in matched if (_v55_r4_quote_key(r,proposal=True),clock(r.get('kickoff_utc'))) not in replaced]
+        for r in rescored:
+            old=previous.get((_v55_r4_quote_key(r,proposal=True),clock(r.get('kickoff_utc'))),{})
+            records.append({**old,**r,'models':{**old.get('models',{}),**r.get('models',{})}})
+        return _v55_r30_pair_records({'records':_v55_r39_restrict_original_records(records,eligible)},eligible,now)['records']
     if not changed:return fresh_records(at),[],report
     # In the worker path the verified feature snapshots are supplied by the
     # current invocation; the job passes the very same audited inputs.
     if gcs is None:
         report['status']='HOLD_NATIVE_REEXECUTION_NO_STORAGE_CONTEXT';return fresh_records(at),[],report
-    index,_=_v55_r40_fixture_index(boards,at); byid={v:(h,a,k) for (h,a,k),v in index.items()}; normalized={}
+    index,_=_v55_r40_fixture_index(boards,at); byid={v:(h,a,k) for (h,a,k),v in index.items()}; normalized={}; canonical_receipts=Counter()
+    matched_labels=defaultdict(set)
+    if _v55_r42_enabled():
+        from ncaaf_v55_board import _norm_team
+        for r in raw:
+            h,a=(_norm_team(r.get(k)) for k in ('Home_Team_Norm','Away_Team_Norm'))
+            k=clock(r.get('Game_Start'));fid=index.get((_v55_r42_team_key(h),_v55_r42_team_key(a),k))
+            if fid:matched_labels[fid].add((h,a))
     for r in boards:
         gid=_v55_live_id(r.get('Game_ID') or r.get('game_id'))
         if gid not in byid:continue
         _,_,k=byid[gid]; h=r.get('Home_Team') or r.get('Home') or r.get('Home_Team_Norm'); a=r.get('Away_Team') or r.get('Away') or r.get('Away_Team_Norm')
+        if _v55_r42_enabled() and len(matched_labels[gid])==1:h,a=next(iter(matched_labels[gid]))
         normalized[gid]={**r,'Game_ID':gid,'Game_Start_UTC':k.isoformat(),'Home_Team':h,'Away_Team':a,'Home':h,'Away':a,'Matchup':str(a)+' @ '+str(h),'Selected_Team':None}
+        if _v55_r42_enabled() and len(matched_labels[gid])==1:
+            normalized[gid].update(Home_Team_Norm=h,Away_Team_Norm=a)
+        if _v55_r42_enabled():
+            canonical,status=_v55_r42_canonical_board_row(r,gid,k);canonical_receipts[status]+=1
+            normalized[gid].update(canonical)
+    if _v55_r42_enabled():report['r42_canonical_fixture_receipts']=dict(canonical_receipts)
     changed_games={g for g,m in changed}; subset=[q for q in fresh if (q['game_id'],q['market']) in changed]
     board=pd.DataFrame([normalized[g] for g in sorted(changed_games) if g in normalized]); bucket=os.getenv('MODEL_BUCKET','sharp-models'); new=[]
     def run(name,fn):
@@ -10177,6 +10268,15 @@ def _v55_r40_reexecute(boards,features,events,fresh,raw,matched,*,bq,gcs,models,
             rows,audit=persist_v55_prospective_events(generated,gcs,bucket,now=stamp);return rows,{**audit,'directional_holds':dict(holds)}
         run('MARKET_RICH',market_rich)
     else:report['producers']['MARKET_RICH']={'status':'HOLD_VERIFIED_LIVE_MODEL_CONTEXT_NOT_AVAILABLE'}
+    if _v55_r42_enabled() and models and manifest:
+        # Evaluate the same frozen forecast code against fresh pairs, not a
+        # copied probability. No recursion into history or other live producers.
+        def refresh_models():
+            result=score_snapshot({k:v for k,v in models.items() if k.startswith(('FULL_CORE_','FULL_STAT_'))},manifest,features,subset,
+                now=datetime.now(timezone.utc),storage_client=gcs,capture_model_origins=True,defer_history=True,r42_model_refresh_only=True)
+            rescored.extend(result['records'])
+            return result['_r10_captured_model_events'],result['r4_prospective_model_capture']
+        run('CORE_STAT',refresh_models)
     final=datetime.now(timezone.utc); accepted,holds=_v55_r40_verify_new_events(new,fresh,gcs,final)
     report.update(status='PASS_NATIVE_REEXECUTION' if not any(x.get('status','').startswith('HOLD') for x in report['producers'].values()) else 'PARTIAL_NATIVE_REEXECUTION',new_events=len(accepted),by_family=dict(Counter(family(e.get('source_family')) for e in accepted)),readback_holds=holds,decision_at_utc=final.isoformat())
     return fresh_records(final),accepted,report
@@ -10190,6 +10290,7 @@ def _v55_r39_restrict_original_records(records,fresh):
 def _v55_r38_market_snapshot(boards,opening_rows,price_rows,*,asof):
     """All explicit observed openers, one invariant value/provider; latest price per side, never fallback to old pair."""
     from ncaaf_v55_board import _norm_team, _v7_book_id, V7_RECREATIONAL_BOOK_ALIASES
+    _norm_team=_v55_r42_team_key if _v55_r42_enabled() else _norm_team
     from statistics import median
     named_books=V7_RECREATIONAL_BOOK_ALIASES | {"pinnacle","bookmaker","betonlineag","betonline","bovada","lowvig","circa","circasports","williamhill_us","unibet_us","superbook","wynnbet","mybookieag"}
     fixtures=_v55_r38_fixture_index(boards,asof); opens=defaultdict(lambda:defaultdict(set)); observed=defaultdict(lambda:defaultdict(list)); prices=defaultdict(list); holds=Counter(); provider_rows=defaultdict(lambda:defaultdict(list))
@@ -10490,6 +10591,25 @@ def _v55_r32_native_facts(key,h,r,link,index):
     return out
 
 
+def _v55_r42_missing_history_rows(key,h,r,index,price_rows):
+    """Exact recovery worklist, not a new discovery/qualification."""
+    reports,_,selected,selection=index
+    wanted={tuple(z) for z in _v55_r4_occurrence_rows(h)}
+    replay=set();members=set()
+    for _,scope,x in reports.get(key,[]):
+        if scope.get('miner_library_sha256')==r.get('library_sha256') and x.get('saved_sample_sha256')==r.get('historical_sample_sha256'):
+            replay.update(tuple(z) for z in x.get('exact_three_way_rows',[]) if isinstance(z,(list,tuple)) and len(z)==5)
+    for uri,doc in selection:
+        if doc.get('scope',{}).get('miner_library_sha256')==r.get('library_sha256'):
+            members.update(tuple(z[2:7]) for z in selected.get((uri,key),[]) if z[-1] is True)
+    price={tuple(z) for z in _v55_r4_occurrence_rows(price_rows)}
+    return {'schema':'R42_EXACT_MISSING_SOURCE_OCCURRENCES_V1','sample_sha256':r.get('historical_sample_sha256'),
+        'definition_sha256':r.get('definition_sha256'),'missing_replay_occurrences':[list(z) for z in sorted(wanted-replay)],
+        'missing_original_membership_occurrences':[list(z) for z in sorted(wanted-members)],
+        'missing_verified_reference_occurrences':[list(z) for z in sorted(wanted-price)],
+        'union_of_matching_rows_diagnostic_only':True,'bet_authority':0}
+
+
 def _v55_r32_compile_systems(histories, verified, bundle, documents, receipts, registry, *, original_refs=None, original_audit=None, miner_rules=None, recipe_audit=None, conflicts=(), recovery=None):
     """One authoritative dry-run historical compiler, based on actual source facts.
     No R28 validity artifact, legacy approval, or independent-system attestation
@@ -10542,6 +10662,8 @@ def _v55_r32_compile_systems(histories, verified, bundle, documents, receipts, r
 
         if v['statistical_pass'] and not strata:
             v['holds']=sorted(set(v['holds'])|{'REFERENCE_STRATUM_NOT_VERIFIED'});v['system_valid']=False
+        if _v55_r42_enabled() and v['statistical_pass']:
+            v['r42_source_recovery_worklist']=_v55_r42_missing_history_rows(key,h,r,index,price_rows)
         v['existing_evidence_sources']=sorted(set(sources.get(key,[]))|set(facts.get('sources',{}).values()))
         dep=(p or {}).get('source_independence_audit') or {}
         v['r31_dependency_groups']=sorted(_v55_r4_dependency_groups(origin,p,{},miner_rules or {})) if v['system_valid'] and dep.get('status')=='PASS' else []
@@ -11105,6 +11227,10 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
         direct_status['r41_historical_receipts']=_v55_r41_historical_receipts(q.get('r32_direct_systems'))
         direct_status['r41_final_record_sides']=len(shadow.get('records',[]))
         direct_status['r41_rendered_opinions']=sum(map(len,out.values()))
+        if _v55_r42_enabled():
+            direct_status['revision']='R42'
+            direct_status['r42_identity_recovery_worklist']=_v55_r42_identity_worklist(reg,events)
+            direct_status['r42_source_recovery_counts']={k:{n:len(v['r42_source_recovery_worklist'][n]) for n in ('missing_replay_occurrences','missing_original_membership_occurrences','missing_verified_reference_occurrences')} for k,v in direct_systems.items() if 'r42_source_recovery_worklist' in v}
     if direct_audit is not None:direct_audit.update(direct_status)
     return dict(out)
 
@@ -11127,7 +11253,7 @@ def _v55_r32_audit_decisions(inputs,quotes,events,history,records,*,now,gcs=None
 
 
 def _v55_r41_compact_decision(audit):
-    out={k:v for k,v in audit.items() if k not in ('r41_opinions','r41_historical_receipts','test_decisions')}
+    out={k:v for k,v in audit.items() if k not in ('r41_opinions','r41_historical_receipts','test_decisions','r42_identity_recovery_worklist','r42_source_recovery_counts')}
     if 'r41_historical_receipts' in audit:out['r41_historical_receipt_count']=len(audit['r41_historical_receipts'])
     if 'r41_identity_receipt' in out:out['r41_identity_receipt']={k:v for k,v in out['r41_identity_receipt'].items() if k not in ('by_system','definition_inventory')}
     if isinstance(out.get('r39_final_quote_recheck'),dict):
@@ -15603,7 +15729,7 @@ def _v55_r26h_qb_archive_priors(rows,fixtures,features,at):
     metric; partial coverage remains held. No new API calls.
     """
     from statistics import mean,median
-    games={};bad=set();players={};bad_metrics=set();counts=Counter();pending=[]
+    games={};bad=set();players={};bad_metrics=set();counts=Counter();pending=[];unmatched_details=Counter();unmatched_examples=defaultdict(list)
     for r in rows:
         try:
             y=int(r['Season']);ep=r['Endpoint'];q=json.loads(r['Params_JSON']);p=json.loads(r['Payload_JSON']);seen=clock(r['Retrieved_At'])
@@ -15644,6 +15770,18 @@ def _v55_r26h_qb_archive_priors(rows,fixtures,features,at):
             if _v55_r41_enabled():
                 reason='UNKNOWN_RESPONSE_PHASE' if phase and phase not in ('regular','postseason') else 'AMBIGUOUS_EXACT_SCHEDULE' if len(candidates)>1 else 'NO_MATCHING_NATIVE_GAME_ID_OR_TEAM_WEEK' if explicit else 'NO_EXACT_TEAM_OPPONENT_WEEK_PHASE'
                 counts['unmatched_'+reason]+=1
+                if _v55_r42_enabled():
+                    native=games.get((y,explicit)) if explicit else None
+                    if explicit and native:
+                        _,gw,gphase,gh,ga,_=native
+                        facts=('NATIVE_ID_PRESENT','WEEK_MATCH' if gw==week else 'WEEK_DIFFERS','PHASE_MATCH' if gphase==phase else 'PHASE_DIFFERS','TEAMS_MATCH' if (team,opp) in ((gh,ga),(ga,gh)) else 'TEAMS_DIFFER')
+                    elif explicit:facts=('NATIVE_ID_NOT_IN_SELECTED_SCHEDULE',)
+                    else:
+                        other=set().union(*(index.get((y,week,ph,team,opp),set()) for ph in ('regular','postseason')))
+                        facts=('NO_NATIVE_ID','MATCH_OTHER_PHASE' if other else 'NO_EXACT_TEAM_WEEK_IN_SCHEDULE')
+                    code='|'.join((ep,*facts));unmatched_details[code]+=1
+                    if len(unmatched_examples[code])<8:
+                        unmatched_examples[code].append({'season':y,'team':p.get('team'),'opponent':p.get('opponent'),'week':week,'phase':p.get('seasonType'),'gameId':p.get('gameId'),'schedule_game':list(native[:5]) if native else None,'payload_fields':sorted(p)})
             continue
         gid=next(iter(candidates));g=games[y,gid]
         if (y,gid) in bad or not g[5] or g[0]>=at:continue
@@ -15682,7 +15820,7 @@ def _v55_r26h_qb_archive_priors(rows,fixtures,features,at):
                         vals.append(sum(z[1] for z in v)/den)
                 if len(vals)==len(past):out.setdefault((gid,team),{})[field]=float(mean(vals));counts['recovered_team_metrics']+=1
                 else:counts['incomplete_prior_game_metrics']+=1
-    return out,{'status':'R26H_QB_CHRONOLOGICAL_ARCHIVE_RECOVERY','counts':dict(counts),'conflicting_game_keys':len(bad),'conflicting_player_metrics':len(bad_metrics),'target_team_sides':len(out),'requires_all_recorded_prior_games':True,'complete_original_response_attested':False,'bet_authority':0}
+    return out,{'status':'R26H_QB_CHRONOLOGICAL_ARCHIVE_RECOVERY','counts':dict(counts),'conflicting_game_keys':len(bad),'conflicting_player_metrics':len(bad_metrics),'target_team_sides':len(out),'requires_all_recorded_prior_games':True,'complete_original_response_attested':False,'bet_authority':0,**({'r42_unmatched_diagnostics':dict(unmatched_details),'r42_unmatched_examples':json.loads(json.dumps(unmatched_examples,default=str))} if _v55_r42_enabled() else {})}
 
 
 def _v55_r26h_read_qb_archive(bq,fixtures,features,seasons,at):
@@ -16336,7 +16474,7 @@ def _v55_r18_market_quote_inference(models, manifest, q, live_market, *, capture
 
 
 def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,storage_client=None,
-                   capture_model_origins=None, defer_history=False):
+                   capture_model_origins=None, defer_history=False, r42_model_refresh_only=False):
     """Score audited forward feature snapshots and actual fresh paired quotes.
 
     No probability or odds is synthesized if a required feature or current quote
@@ -16378,7 +16516,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
         oldest_by_pair[key]=min(oldest,oldest_by_pair.get(key,oldest))
     current_market_by_game=v55_live_market_rich_quote_features(quotes,now=now)
     models=dict(models); shared_artifact_audit={}; shared_pt_audit={'status':'NOT_REQUESTED','bet_authority':0}; shared_pt=[]
-    if storage_client is not None:
+    if storage_client is not None and not r42_model_refresh_only:
         import joblib
         for name in ('MARKET_RICH_spreads','MARKET_RICH_totals','MARKET_RICH_h2h'):
             ref=(manifest.get('artifacts') or {}).get(name) or {}
@@ -16782,6 +16920,8 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
     model_capture_audit['by_family']=dict(Counter(e.get('source_family') for e in captured))
     model_capture_audit['contract_counts']={k:v for k,v in holds.items() if k.startswith(('R5_MODEL_CAPTURE_','R13_MODEL_CAPTURE_'))}
     model_capture_audit['by_family_evaluation']={f:dict(c) for f,c in model_family_audit.items()}
+    if r42_model_refresh_only:
+        return {'records':records,'_r10_captured_model_events':captured,'r4_prospective_model_capture':model_capture_audit,'bet_authority':0}
     # The legacy train_job audit counts its inputs before this function. Return
     # authoritative post-producer counts, and annotate exact quote-level board
     # records, without feeding unqualified reference events to trained models.
@@ -16836,9 +16976,9 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
                 r32_direct_audit['r41_initial_exact_captures_by_family']={f:exact_counts.get(f,0) for f in sorted(BRAINS)}
             log_direct={k:v for k,v in r32_direct_audit.items() if k!='test_decisions'}
             if _v55_r40_enabled():
-                log_direct['revision']='R41' if _v55_r41_enabled() else 'R40';log_direct['r39_final_quote_recheck']={k:v for k,v in log_direct.get('r39_final_quote_recheck',{}).items() if k!='r40_raw_price_rows'}
+                log_direct['revision']='R42' if _v55_r42_enabled() else 'R41' if _v55_r41_enabled() else 'R40';log_direct['r39_final_quote_recheck']={k:v for k,v in log_direct.get('r39_final_quote_recheck',{}).items() if k!='r40_raw_price_rows'}
             if _v55_r41_enabled():log_direct=_v55_r41_compact_decision(log_direct)
-            print(('[NCAAF-V55-R41-AUDIT-DECISION] ' if _v55_r41_enabled() else '[NCAAF-V55-R40-AUDIT-DECISION] ' if _v55_r40_enabled() else '[NCAAF-V55-R33-AUDIT-DECISION] ' if _v55_r33_enabled() else '[NCAAF-V55-R32-AUDIT-DECISION] ')+json.dumps(log_direct,sort_keys=True,default=str),flush=True)
+            print(('[NCAAF-V55-R42-AUDIT-DECISION] ' if _v55_r42_enabled() else '[NCAAF-V55-R41-AUDIT-DECISION] ' if _v55_r41_enabled() else '[NCAAF-V55-R40-AUDIT-DECISION] ' if _v55_r40_enabled() else '[NCAAF-V55-R33-AUDIT-DECISION] ' if _v55_r33_enabled() else '[NCAAF-V55-R32-AUDIT-DECISION] ')+json.dumps(log_direct,sort_keys=True,default=str),flush=True)
         except Exception as exc:
             r32_direct_audit={'status':'HOLD_R32_AUDIT_DECISION','error':type(exc).__name__+':'+str(exc)[:300],'bet_authority':0}
             print('[NCAAF-V55-R32-AUDIT-DECISION] '+json.dumps(r32_direct_audit,sort_keys=True),flush=True)

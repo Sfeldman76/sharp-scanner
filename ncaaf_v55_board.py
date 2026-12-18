@@ -2721,7 +2721,11 @@ def derive_v55_other_qualified_events(board, live_rows, registry, *, now=None,
                     side_phase=_price(hit.get('V55_Is_Regular_Season'))
                     ready=_price(hit.get(rule['ready_field']))
                     flag=_price(hit.get(field))
-                    if phase!=1 or side_phase!=1:
+                    if r41 and os.getenv('NCAAF_V55_R42_ENABLED','0')=='1' and phase in (0,1) and side_phase in (0,1) and phase!=side_phase:
+                        reason='conflicting_phase'
+                    elif r41 and os.getenv('NCAAF_V55_R42_ENABLED','0')=='1' and phase==0 and side_phase==0:
+                        reason='verified_postseason_not_applicable'
+                    elif phase!=1 or side_phase!=1:
                         reason='regular_season_unverified'
                     elif ready is None:
                         reason='readiness_missing'
@@ -3815,7 +3819,7 @@ def r26l_decision_rows(frame, meta, *, now=None):
             if (m not in ('spreads','totals','h2h') or m==auth_market or m in seen or o.get('bet_authority')!=0 or o.get('decision') not in ('UNCERTIFIED','PASS — CONFLICT','TEST BET','TEST STRONG BET','FORECAST ONLY','SCOPED TEST BET') or
                 side not in (('OVER','UNDER') if m=='totals' else ('HOME','AWAY')) or time(o.get('kickoff_utc'))!=kick or not (q and old and old<=q<=at<kick and at-old<=V55_EXECUTION_QUOTE_MAX_AGE) or
                 not _valid_american(o.get('odds')) or (m!='h2h' and _price(o.get('line')) is None) or not o.get('system') or not o.get('signal_capture_ref') or not o.get('definition_sha256')):continue
-            if meta.get('r281_direct_decision',{}).get('revision')=='R41' and at-old>__import__('datetime').timedelta(minutes=60):continue
+            if meta.get('r281_direct_decision',{}).get('revision') in ('R41','R42') and at-old>__import__('datetime').timedelta(minutes=60):continue
             if o.get('historical_lane')=='R41_POOLED_DESCRIPTIVE_ONLY':
                 if o.get('decision')!='UNCERTIFIED' or o.get('direct_test_eligible') or any(o.get(k) is not None for k in ('reference_return','reference_lower_return','reference_win_probability','model_probability','model_ev')):continue
             if str(o.get('brain') or '').upper() in ('CORE','STAT'):
@@ -3833,9 +3837,9 @@ def r26l_decision_rows(frame, meta, *, now=None):
             if o.get('decision') in ('TEST BET','TEST STRONG BET'):
                 if o.get('decision')=='TEST STRONG BET':
                     support=o.get('r31_independent_support') or {}
-                    if not (meta.get('r281_direct_decision',{}).get('revision') in ('R31','R32','R33','R41') and support.get('verified_disjoint_groups_and_games') is True and support.get('brain') not in ('CORE','STAT',o.get('brain'),None) and support.get('sample_sha256')!=o.get('sample_sha256') and len(str(support.get('sample_sha256') or ''))==64 and support.get('system') and support.get('signal_capture_ref')):continue
+                    if not (meta.get('r281_direct_decision',{}).get('revision') in ('R31','R32','R33','R41','R42') and support.get('verified_disjoint_groups_and_games') is True and support.get('brain') not in ('CORE','STAT',o.get('brain'),None) and support.get('sample_sha256')!=o.get('sample_sha256') and len(str(support.get('sample_sha256') or ''))==64 and support.get('system') and support.get('signal_capture_ref')):continue
                 ev=_price(o.get('reference_return'));lower=_price(o.get('reference_lower_return'));posterior=_price(o.get('posterior'))
-                if not (meta.get('r281_direct_decision',{}).get('status')=='PASS_DIRECT_DECISION_TEST' and o.get('direct_system_valid') is True and o.get('direct_test_eligible') is True and not o.get('direct_holds') and not o.get('opposing_brains') and at-old<=__import__('datetime').timedelta(minutes=60 if meta.get('r281_direct_decision',{}).get('revision') in ('R33','R41') else 30 if meta.get('r281_direct_decision',{}).get('revision') in ('R29','R30','R31','R32') else 15) and ev is not None and ev>=0.02 and lower is not None and lower>0 and posterior is not None and posterior>=0.8 and o.get('historical_lane')=='R18_PINNED_DIRECT_REFERENCE' and len(str(o.get('sample_sha256') or ''))==64):continue
+                if not (meta.get('r281_direct_decision',{}).get('status')=='PASS_DIRECT_DECISION_TEST' and o.get('direct_system_valid') is True and o.get('direct_test_eligible') is True and not o.get('direct_holds') and not o.get('opposing_brains') and at-old<=__import__('datetime').timedelta(minutes=60 if meta.get('r281_direct_decision',{}).get('revision') in ('R33','R41','R42') else 30 if meta.get('r281_direct_decision',{}).get('revision') in ('R29','R30','R31','R32') else 15) and ev is not None and ev>=0.02 and lower is not None and lower>0 and posterior is not None and posterior>=0.8 and o.get('historical_lane')=='R18_PINNED_DIRECT_REFERENCE' and len(str(o.get('sample_sha256') or ''))==64):continue
             seen.add(m);w=_price(o.get('wins'));l=_price(o.get('losses'));p=_price(o.get('pushes'))
             winpct=w/(w+l) if w is not None and l is not None and w+l else None
             detail={**base,**o,'Pick':selection(r,m,side,o.get('line'))};details.append(detail)
@@ -3858,7 +3862,7 @@ def render_r26l_published_board(st,frame,meta):
     st.caption('Best available research opinion per priced game and market. Research estimates are not certified betting recommendations. Publication: '+str(meta.get('published_at_utc','unknown')))
     if meta.get('publication_status')!='PASS':st.warning('Stale publication: current opinions and prices are hidden.')
     elif 'V55_R26L_Opinions_JSON' not in frame.columns:st.warning('This snapshot predates R26L. A fresh R26L backend publication is required for ranked opinions.')
-    elif meta.get('r281_direct_decision',{}).get('status')=='PASS_DIRECT_DECISION_TEST':st.info((meta['r281_direct_decision'].get('revision') if meta['r281_direct_decision'].get('revision') in ('R29','R30','R31','R32','R33','R41') else 'R28.1')+' direct qualification test — '+str(meta['r281_direct_decision'].get('valid_systems',0))+' valid systems; TEST BET / TEST STRONG BET are simulations only. Betting authority OFF.')
+    elif meta.get('r281_direct_decision',{}).get('status')=='PASS_DIRECT_DECISION_TEST':st.info((meta['r281_direct_decision'].get('revision') if meta['r281_direct_decision'].get('revision') in ('R29','R30','R31','R32','R33','R41','R42') else 'R28.1')+' direct qualification test — '+str(meta['r281_direct_decision'].get('valid_systems',0))+' valid systems; TEST BET / TEST STRONG BET are simulations only. Betting authority OFF.')
     elif meta.get('r21_board_mode')=='RESEARCH_BOARD_AUTHORITY_OFF':st.info('Betting authority OFF — uncertified research only.')
     if meta.get('r38_final',{}).get('status')=='PASS_R38_SCOPED_INTEGRATION' and meta.get('publication_status')=='PASS':st.info(('R40' if meta.get('r38_final',{}).get('r40_revision')=='R40' else 'R39' if meta.get('r38_final',{}).get('r39_revision')=='R39' else 'R38')+': one restricted-family historical system linked. SCOPED TEST BET is a research simulation, not a fully qualified bet. Betting authority OFF.')
     cols=st.columns(5)
