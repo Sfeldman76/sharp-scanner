@@ -3859,6 +3859,10 @@ def r26l_decision_rows(frame, meta, *, now=None):
                 'Historical W-L-P':f'{int(w)}-{int(l)}-{int(p)}' if None not in (w,l,p) else '—','Win %':percent(winpct),'N':o.get('sample_games'),
                 'Bayesian confidence':percent(o.get('posterior')),'Model probability':percent(o.get('model_probability')),'Research EV':percent(o.get('reference_return') if o.get('reference_return') is not None else o.get('model_ev')),
                 'Certified EV':'—','Support':', '.join(o.get('supporting_brains') or []),'Opposition':', '.join(o.get('opposing_brains') or []),
+                'Recorded paper ROI':percent((o.get('r46_record') or {}).get('paper_roi')),
+                'Paper games':(o.get('r46_record') or {}).get('games'),
+                'Paper through UTC':(o.get('r46_record') or {}).get('through'),
+                'Independent support':', '.join(o.get('r46_support') or []) or '—',
                 'Forecast ROI at assumed -110':percent((o.get('r46_model_return') or {}).get('hypothetical_roi_per_decision')),
                 'Matched win probability':percent((o.get('r46_projection') or {}).get('win')),
                 'Decision':'PASS' if r46 and o.get('decision') in ('UNCERTIFIED','FORECAST ONLY') else o.get('decision'),'Certification':('Forecast input — not standalone betting evidence' if o.get('decision')=='FORECAST ONLY' else 'Scoped research test only — not globally qualified' if o.get('decision')=='SCOPED TEST BET' else 'Valid system — test only' if o.get('decision') in ('TEST BET','TEST STRONG BET') else 'Restrictions: '+', '.join(o.get('direct_holds') or []) if 'direct_holds' in o and o.get('direct_holds') else 'Uncertified — '+str(o.get('basis')))})
@@ -3897,17 +3901,18 @@ def render_r26l_published_board(st,frame,meta):
             show=['Game time (ET)','Game','Market','Best opinion','Brain','System','Why','Odds','Book','Historical W-L-P','Win %','Bayesian confidence','Model probability','Research EV','Decision','Certification']
             if meta.get('r281_direct_decision',{}).get('revision')=='R46':
                 show.insert(show.index('Research EV'),'Matched win probability')
-                show.append('Forecast ROI at assumed -110')
+                show.extend(['Recorded paper ROI','Paper games','Paper through UTC','Independent support','Forecast ROI at assumed -110'])
             for c in show:
                 if c not in df:df[c]=None
             st.dataframe(df[show],use_container_width=True,hide_index=True,column_config={'Why':st.column_config.TextColumn('Why',width='large'),'System':st.column_config.TextColumn('System',width='medium'),'Certification':st.column_config.TextColumn('Certification',width='large')})
             if meta.get('r281_direct_decision',{}).get('revision')=='R46':
+                st.caption('Recorded paper ROI uses one unit per game at original 2026 odds across the entire rule. It cannot qualify a recommendation. Historical W-L-P refers to the displayed reference sample.')
                 st.caption('The matched probability and research EV use historical results for this side and line at the displayed odds. PASS includes unverified matches. Only independent, qualified support at the same quote can produce TEST STRONG BET.')
             else:st.caption('Ranking fixes the historical source lane before comparing outcomes, then prioritizes passing research screens by lower repriced return, posterior and sample size. CORE and STAT are forecast inputs only; passing system opinions take priority. Opposing passing system directions remain PASS — CONFLICT. Reference return is hypothetical, not historical realized ROI; model EV uses a different probability basis. Support is descriptive, not certified independence.')
         else:st.caption('No upcoming fixtures in this verified publication.')
         if details:
             with st.expander('Selected opinion evidence and specific certification holds',expanded=False):
-                st.dataframe(pd.DataFrame([{k:d.get(k) for k in ('Game','Pick','brain','system','basis','historical_lane','sample_games','posterior_baseline','reference_win_probability','reference_return','reference_lower_return','model_ev','supporting_brains','opposing_brains','quote_utc','signal_capture_ref','definition_sha256','sample_sha256','holds')} for d in details]),use_container_width=True,hide_index=True)
+                st.dataframe(pd.DataFrame([{k:d.get(k) for k in ('Game','Pick','brain','system','basis','historical_lane','sample_games','posterior_baseline','reference_win_probability','reference_return','reference_lower_return','model_ev','supporting_brains','opposing_brains','r46_record','r46_joint','quote_utc','signal_capture_ref','definition_sha256','sample_sha256','holds')} for d in details]),use_container_width=True,hide_index=True)
     with tabs[1]:
         f=q.get('r26k_unified_grade_by_family') or {}; h=q.get('r26k_system_qualification_by_family') or {}; counts=q.get('exact_current_capture_counts') or {}
         st.dataframe([{'Brain':b,'Current captures':counts.get(b,0),'Picks traced':f.get(b,{}).get('traced_picks',0),'Research graded':f.get(b,{}).get('any_research_graded_picks',0),'Statistical passes':h.get(b,{}).get('statistical_passes',0),'Linked passes':h.get(b,{}).get('linked_statistical_passes',0),'Proofs ready':h.get(b,{}).get('production_proofs_ready',0)} for b in ('CORE','STAT','SYSTEM_MINER','PATHI','BIG_AL','PREDICTION_TRACKER','MARKET_RICH')],use_container_width=True,hide_index=True)
