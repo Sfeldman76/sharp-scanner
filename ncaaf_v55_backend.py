@@ -1315,6 +1315,7 @@ def normalize_v55_producer_events(raw_events, board_rows, qualified_registry, *,
         research_only=rule.get('historical_screen_only') is True
         reference=reference_quote and research_only and (
             (fam,sid) in V55_EXPERT_REFERENCE_RULES or rule.get('saved_directional_catalog') is True
+            or (_r52_enabled() and fam=='PATHI' and sid in V55_PATHI_MOVEMENT_RECIPE_IDS and rule.get('r52_executable_pathi_recipe') is True)
             or (rule.get('r20_exact_builtin_research_rule') is True and fam=='BIG_AL' and sid in ('BigAl_CF1_Week2Home42Win','BigAl_CF2_LateSeasonRevengeDog','BigAl_CF3_Fade19PlusFavoriteUpsetLoss')))
         if reference_quote and not reference:
             holds['RULE_NOT_ELIGIBLE_FOR_RESEARCH_REFERENCE']+=1;continue
@@ -1420,6 +1421,8 @@ def normalize_v55_producer_events(raw_events, board_rows, qualified_registry, *,
                 out[-1]['saved_directional_catalog']=True
             if rule.get('r20_exact_builtin_research_rule') is True:
                 out[-1]['r20_exact_builtin_research_rule']=True
+            if _r52_enabled() and rule.get('r52_executable_pathi_recipe') is True:
+                out[-1]['r52_executable_pathi_recipe']=True
         if pathi_key:
             out[-1]['trigger_opening_spread']=opener
         if fam in ('PATHI','BIG_AL'):
@@ -7100,6 +7103,9 @@ def _v55_saved_expert_recipes(storage_client,bucket,utils):
     # Missing current-cache occurrences do not make a real CFBD evaluation impossible.
     for sid in allowed['BIG_AL']:
         rules.setdefault(('BIG_AL',sid),False)
+    if _r52_enabled():
+        for sid in allowed['PATHI']:
+            rules.setdefault(('PATHI',sid),False)
     recipes={}
     for (fam,sid),saved in sorted(rules.items()):
         recipe={'family':fam,'id':sid,'signal':sid,'signal_type':'FLAG','direction':'PLAY_ON',
@@ -7110,6 +7116,8 @@ def _v55_saved_expert_recipes(storage_client,bucket,utils):
             recipe['saved_directional_catalog']=True
         if fam=='BIG_AL' and sid in allowed['BIG_AL'] and (fam,sid) not in V55_EXPERT_REFERENCE_RULES and not saved:
             recipe['r20_exact_builtin_research_rule']=True
+        if _r52_enabled() and fam=='PATHI' and not saved and (fam,sid) not in V55_EXPERT_REFERENCE_RULES:
+            recipe['r52_executable_pathi_recipe']=True
         recipes[(fam,sid)]=dict(recipe,report_sha256=sha(recipe))
     audit.update(research_rule_ids=[fam+'|'+sid for fam,sid in recipes],held_rules=holds,
                  bet_authority=0)
@@ -7495,6 +7503,7 @@ def read_recent_v55_prospective_captures(storage_client, bucket, *, now=None,
                         and ev.get('research_reference_quote') is True
                         and ((fam,s(ev.get('system_id'))) in V55_EXPERT_REFERENCE_RULES
                              or (ev.get('r20_exact_builtin_research_rule') is True and fam=='BIG_AL' and s(ev.get('system_id')) in ('BigAl_CF1_Week2Home42Win','BigAl_CF2_LateSeasonRevengeDog','BigAl_CF3_Fade19PlusFavoriteUpsetLoss'))
+                             or (_r52_enabled() and fam=='PATHI' and s(ev.get('system_id')) in V55_PATHI_MOVEMENT_RECIPE_IDS and ev.get('r52_executable_pathi_recipe') is True)
                              or (ev.get('saved_directional_catalog') is True
                                  and ((fam=='BIG_AL' and s(ev.get('system_id')).startswith(
                                      ('BigAl_CF1_','BigAl_CF2_','BigAl_CF3_')))
@@ -8541,6 +8550,197 @@ _R50_OPEN_DATA='H4sIAAAAAAACA3WdW5YFq4pF+3K/76nhA3y0pUb1vxslEnkS0+nYf2vtMMIXICL+
 def _r51_enabled():
     return _r50_enabled() and os.getenv('NCAAF_V55_R51_ENABLED')=='1'
 
+def _r52_enabled():
+    return _r51_enabled() and os.getenv('NCAAF_V55_R52_ENABLED')=='1'
+
+
+def _r52_pair_map(shadow,at):
+    """Research pairing for all three markets; leave the old authority pairing unchanged."""
+    records={};conflicts=set();groups=defaultdict(list)
+    for r in shadow.get('records',[]):
+        k=(_v55_r4_quote_key(r,proposal=True),clock(r.get('kickoff_utc')))
+        g,m,side,book,line,odds,qt=k[0];old=clock(r.get('oldest_pair_quote_observed_at_utc'))
+        if not (g and book and m in ('spreads','totals','h2h') and qt and old and k[1] and
+                old<=qt<=at<k[1] and at-old<=timedelta(minutes=_v55_direct_quote_minutes()) and profit(odds) is not None):continue
+        if m!='h2h' and line is None:continue
+        if k in records and records[k]!=r:conflicts.add(k)
+        records[k]=r
+    for k in records:
+        if k in conflicts:continue
+        g,m,side,book,line,odds,qt=k[0]
+        groups[(g,m,book,abs(line) if m=='spreads' else line,k[1])].append(k)
+    out={}
+    for (g,m,book,line,kick),ks in groups.items():
+        a,b=('OVER','UNDER') if m=='totals' else ('HOME','AWAY')
+        x=[k for k in ks if k[0][2]==a];y=[k for k in ks if k[0][2]==b]
+        if len(x)!=1 or len(y)!=1:continue
+        x,y=x[0],y[0]
+        if m=='spreads' and abs(x[0][4]+y[0][4])>1e-8:continue
+        if abs((x[0][-1]-y[0][-1]).total_seconds())>900:continue
+        out.update({x:records[x],y:records[y]})
+    return out
+
+
+def _r52_history(e,ident,registry,validity,context):
+    """Attach history independent of qualification. A same-name archive is not rule proof."""
+    f,sid,m,digest=ident;key='|'.join(ident[:3]);base=registry.get('systems',{}).get(key,{})
+    v=validity.get(key,{});diag=v.get('source_diagnostics') or {}
+    exact=bool(base.get('definition_sha256')==digest and base.get('historical_sample_sha256'))
+    result={'basis':'NO_HISTORICAL_RECORD','games':None,'wins':None,'losses':None,'pushes':None,
+            'posterior':None,'historical_sample_sha256':None,'verified_grades':False,'paper_roi':None,'paper_games':0,
+            'history_holds':list(v.get('holds',[]))}
+    screen=base.get('historical_screen') or {}
+    # Membership and statistical screen are reported even for a failed rule.
+    if base and screen:
+        result.update(basis='EXACT_DEFINITION_HISTORY' if exact else 'ARCHIVE_NAME_ONLY_UNBOUND',
+            games=base.get('sample_games'),wins=screen.get('wins'),losses=screen.get('losses'),
+            posterior=screen.get('posterior_prob'),historical_sample_sha256=base.get('historical_sample_sha256'),
+            verified_grades=diag.get('cfbd_grades_verified') is True)
+        if all(isinstance(result[x],int) for x in ('games','wins','losses')):
+            p=result['games']-result['wins']-result['losses']
+            result['pushes']=p if p>=0 else None
+        if not exact:result['history_holds']=sorted(set(result['history_holds'])|{'LIVE_DEFINITION_LINK_REQUIRED'})
+    archive=_r46_link(key,digest,base,s(e.get('game_id')),clock(e.get('quote_observed_at_utc')))
+    if not base and archive:
+        result['basis']='FROZEN_ARCHIVE_DESCRIPTIVE'
+        # Saved prior selection ledger counts are descriptive, not certified CFBD grade membership.
+        result.update(wins=archive.get('prior_w'),losses=archive.get('prior_l'),posterior=archive.get('prior_posterior'))
+        if isinstance(result['wins'],int) and isinstance(result['losses'],int):result['games']=result['wins']+result['losses']
+    if f in _R51_FAMILIES:
+        paper=_r51_join(e,ident,context)
+    else:paper=_r47_paper(e,ident)
+    if paper and paper.get('definition')==digest:
+        a=paper.get('all_rule',{});near=paper.get('same_side_range') or paper.get('same_side_line') or {}
+        result.update(paper_games=a.get('games',0),paper_roi=a.get('roi'),paper_wins=a.get('wins'),
+            paper_losses=a.get('losses'),paper_pushes=a.get('pushes'),matched_paper_games=near.get('games',0),
+            matched_paper_roi=near.get('roi'))
+        if result['basis']=='NO_HISTORICAL_RECORD' and a.get('games'):result['basis']='EXACT_DEFINITION_PAPER_ONLY'
+    if f in V55_FORECAST_ONLY_BRAINS:result['history_holds']=sorted(set(result['history_holds'])|{'FORECAST_ONLY_NO_VERIFIED_HISTORICAL_ROI'})
+    if not exact and not result['history_holds']:result['history_holds']=['HISTORICAL_RULE_NOT_BOUND']
+    return result
+
+
+def _r52_live_scenarios(reg,systems,events,shadow,at,native,qualified,context):
+    """One scenario per actual game/market/side/frozen definition, regardless of history.
+    The existing qualified per-price evaluator remains the final dry-run gate.
+    Other books are counted, not treated as additional independent systems.
+    """
+    pairs=_r52_pair_map(shadow,at); grouped={}; ambiguous=set(); candidates={};counts=defaultdict(Counter)
+    b=sys.modules[__name__]
+    def capture_key(e):return (s(e.get('signal_capture_ref')),(_v55_r4_quote_key(e),clock(e.get('kickoff_utc'))))
+    def native_key(e):return (_v55_r4_quote_key(e),clock(e.get('kickoff_utc')),e.get('source_family'),e.get('system_id'),s(e.get('signal_capture_ref')))
+    for e in events or []:
+        if not isinstance(e,dict):continue
+        f=family(e.get('source_family'));k=(_v55_r4_quote_key(e),clock(e.get('kickoff_utc')))
+        g,m,side,book,line,odds,qt=k[0];kick=k[1];obs=clock(e.get('signal_observed_at_utc'));ref=s(e.get('signal_capture_ref'))
+        if f not in BRAINS:continue
+        counts[f]['input_captures']+=1
+        if not(g and m in ('spreads','totals','h2h') and side in (('OVER','UNDER') if m=='totals' else ('HOME','AWAY'))
+            and ref and book and qt and obs and kick and qt<=obs<=at<kick and at-qt<=timedelta(minutes=_v55_direct_quote_minutes())
+            and e.get('direction_verified') is True and e.get('original_event_created_prospectively') is True and s(e.get('quote_capture_ref'))
+            and profit(odds) is not None and (m=='h2h' or line is not None)):counts[f]['noncurrent_or_invalid_capture']+=1;continue
+        ck=capture_key(e)
+        if ck in candidates and candidates[ck]!=e:ambiguous.add(ck)
+        candidates[ck]=e
+    for ck,e in candidates.items():
+        f=family(e.get('source_family'))
+        if ck in ambiguous:counts[f]['ambiguous_capture']+=1;continue
+        g,m,side,book,line,odds,qt=ck[1][0]
+        sid=s(e.get('system_id'));digest=s(e.get('frozen_definition_sha256'))
+        if not sid:counts[f]['missing_system_id']+=1;continue
+        try:ident=_v55_r43_capture_identity(e,clock(e.get('signal_observed_at_utc')))
+        except (KeyError,TypeError,ValueError,AttributeError):ident=None
+        sk=(g,m,side,f,sid,digest)
+        nk=native_key(e);qp=pairs.get(ck[1]);final=qualified.get(nk)
+        # Representative chooses eligible exact quote first, then fresh pair,
+        # recipe verification and time; never chooses a historical win rate.
+        rank=(bool(final and final.get('decision')=='ELIGIBLE_DRY_RUN'),bool(final and final.get('decision')=='PASS_CONFLICT'),bool(qp),bool(ident),qt,book,ck[0])
+        old=grouped.get(sk)
+        if old:
+            old['quotes'].add(ck[1])
+            if rank<=old['rank']:continue
+        grouped[sk]={'event':e,'ident':ident,'rank':rank,'quotes':old['quotes'] if old else {ck[1]},'native':native.get(nk),'final':final,'pair':qp}
+    rows=[]
+    for sk,entry in sorted(grouped.items()):
+        g,m,side,f,sid,digest=sk;e=entry['event'];ident=entry['ident'];v=systems.get('|'.join((f,sid,m)),{});base=reg.get('systems',{}).get('|'.join((f,sid,m)),{})
+        paired=entry['pair'];p=entry['native'];final=entry['final'];quote=clock(e['quote_observed_at_utc'])
+        try:
+            h=_r52_history(e,ident,reg,systems,context) if ident else {'basis':'CAPTURE_DEFINITION_UNVERIFIED','history_holds':['CAPTURE_DEFINITION_UNVERIFIED']}
+        except (KeyError,ValueError,TypeError,AttributeError):
+            h={'basis':'HISTORY_LOOKUP_ERROR','history_holds':['HISTORY_LOOKUP_ERROR']}
+        hold=list(h.get('history_holds',[]));price=[];a={}
+        if p:
+            try:a=_v55_r46_assess(p,v,base);hold=a['history'];price=a['price']
+            except (KeyError,TypeError,ValueError,AttributeError):hold=sorted(set(hold)|{'SCENARIO_ASSESSMENT_UNAVAILABLE'})
+        if not paired:price=sorted(set(price)|{'NO_CURRENT_SAME_BOOK_PAIR'})
+        if m=='h2h':price=sorted(set(price)|{'MONEYLINE_PRICE_MODEL_MISSING'})
+        if not p:hold=sorted(set(hold)|{'NO_EXACT_DECISION_INPUT'})
+        if not ident:hold=sorted(set(hold)|{'CAPTURE_DEFINITION_UNVERIFIED'})
+        decision='PASS'
+        if final and paired and ident and f not in V55_FORECAST_ONLY_BRAINS and m in ('spreads','totals'):
+            if final.get('decision')=='PASS_CONFLICT':decision='PASS — CONFLICT';hold=sorted(set(hold)|{'OPPOSING_QUALIFIED_SIGNAL'})
+            elif final.get('decision')=='ELIGIBLE_DRY_RUN' and not hold and not price:decision='TEST BET'
+        if decision=='PASS' and not hold and not price:hold=['FINAL_DECISION_NOT_QUALIFIED']
+        if f in V55_FORECAST_ONLY_BRAINS:decision='FORECAST ONLY'
+        rng=a.get('r48_range') or {}
+        row=dict(game=g,market=m,side=side,brain=f,system=sid,definition=digest,
+            capture=s(e.get('signal_capture_ref')),kickoff=e.get('kickoff_utc'),quote=e.get('quote_observed_at_utc'),
+            book=e.get('book'),line=e.get('line'),odds=e.get('odds'),quote_count=len(entry['quotes']),paired=bool(paired),
+            oldest_quote=paired.get('oldest_pair_quote_observed_at_utc') if paired else None,
+            definition_verified=bool(ident),history=h,history_holds=hold,price_holds=price,decision=decision,authority=0,
+            range_games=rng.get('games'),range_verified=rng.get('verified'),range_pass=rng.get('range_pass'),
+            range_posterior=rng.get('replay_posterior'),range_ev=rng.get('replay_ev') if rng.get('games') and rng.get('verified')==rng.get('games') else None,
+            forecast_only=f in V55_FORECAST_ONLY_BRAINS,atoms=e.get('r26l_trigger_atoms') or [],
+            why='Recorded rule: '+', '.join(map(str,e.get('r26l_trigger_atoms') or [])) if e.get('r26l_trigger_atoms') else 'Original live '+f+' scenario: '+sid)
+        rows.append(row);counts[f]['scenarios']+=1;counts[f]['paired']+=int(bool(paired));counts[f]['history_found']+=int(h.get('basis') not in ('NO_HISTORICAL_RECORD','CAPTURE_DEFINITION_UNVERIFIED','HISTORY_LOOKUP_ERROR'))
+        counts[f]['test_bet']+=int(decision=='TEST BET')
+    # Co-occurrence of actual scenario identities; never grant correlated signals extra votes.
+    groups=defaultdict(lambda:defaultdict(set))
+    for r in rows:
+        if r['paired'] and r['definition_verified']:groups[r['game'],r['market'],r['side']][r['brain']].add(r['system'])
+    # Evaluate saved joint histories across the whole live scenario set, not
+    # only the winning board opinion. Use only immutable definitions and a
+    # shared executable quote; overlapping history is never independent uplift.
+    archive=_r46_archive(); joint_index=defaultdict(dict)
+    for sk,en in grouped.items():
+        g,m,side,f,sid,digest=sk
+        if f in V55_FORECAST_ONLY_BRAINS or not en['ident']:continue
+        key='|'.join((f,sid,m));spec=archive['systems'].get(key) or {}
+        if spec.get('definition')!=digest:continue
+        if key in joint_index[g,m,side]:
+            joint_index[g,m,side][key]=set()  # distinct conflicting definitions cannot be combined
+        else:joint_index[g,m,side][key]=en['quotes'].intersection(pairs)
+    combinations=[]
+    for (g,m,side),fs in sorted(groups.items()):
+        members=joint_index.get((g,m,side),{});comparisons=[]
+        for pair,stats in archive.get('pairs',{}).items():
+            a,b=pair.split('~',1)
+            if not members.get(a) or not members.get(b) or not members[a]&members[b]:continue
+            comparisons.append(dict(systems=[a,b],cross_brain=a.split('|')[0]!=b.split('|')[0],
+                **dict(zip(('shared_games','opposed','wins','losses','pushes','adjusted_p'),stats)),authority=0))
+        combinations.append(dict(game=g,market=m,side=side,brains={f:len(v) for f,v in sorted(fs.items())},distinct_brains=len(fs),
+            archived_joint_pairs=len(comparisons),joint_history=comparisons,authority=0))
+    return rows,combinations,{f:dict(counts[f]) for f in sorted(BRAINS)}
+
+
+def _r52_fallback(row):
+    """A captured, paired scenario can fill an otherwise empty board slot. No authority."""
+    if not row['paired'] or not row['definition_verified'] or row['decision']=='TEST BET':return None
+    h=row['history']
+    return dict(market=row['market'],side=row['side'],book=row['book'],line=row['line'],odds=row['odds'],
+        quote_utc=row['quote'],oldest_quote_utc=row['oldest_quote'],kickoff_utc=row['kickoff'],brain=row['brain'],
+        system=row['system'],why=row['why'],definition_sha256=row['definition'],signal_capture_ref=row['capture'],
+        historical_lane='R52_SCENARIO_ONLY',basis=h['basis'],sample_sha256=h.get('historical_sample_sha256'),
+        wins=h.get('wins') if h['basis']=='EXACT_DEFINITION_HISTORY' else None,losses=h.get('losses') if h['basis']=='EXACT_DEFINITION_HISTORY' else None,
+        pushes=h.get('pushes') if h['basis']=='EXACT_DEFINITION_HISTORY' else None,
+        sample_games=h.get('games') if h['basis']=='EXACT_DEFINITION_HISTORY' else None,posterior=None,posterior_baseline=None,
+        reference_return=None,reference_lower_return=None,reference_win_probability=None,model_probability=None,model_ev=None,
+        holds=row['history_holds']+row['price_holds'],direct_holds=row['history_holds']+row['price_holds'],
+        direct_system_valid=False,direct_test_eligible=False,direct_conflict=row['decision']=='PASS — CONFLICT',
+        decision='FORECAST ONLY' if row['forecast_only'] else 'UNCERTIFIED',forecast_only=row['forecast_only'],bet_authority=0,evidence_group='',
+        r46_record={'paper_roi':h.get('paper_roi'),'games':h.get('paper_games')})
+
+
 _R51_FAMILIES={'BIG_AL','PATHI','PREDICTION_TRACKER','MARKET_RICH'}
 _R51_BASE='96b24a146671e005974a313c850dab022542fc923a25fc5663a920c2cb05a3d8'
 
@@ -8825,6 +9025,16 @@ def _r50_missing(e):
                 if not isinstance(meta,dict) or not meta.get('book') or not clock(meta.get('observed')):missing.append(a+':'+c+':SOURCE')
     return missing
 
+def _r52_restore_projection(original,processed):
+    # Recovery is limited to an original immutable capture with exact core identity
+    # and no contradictory surviving fields. Never substitute a different quote.
+    identity=('capture_id','signal_capture_ref','quote_capture_ref','game_id','market','side','book','line','odds',
+              'quote_observed_at_utc','signal_observed_at_utc','kickoff_utc','system_id','source_family','producer',
+              'rule_registry_sha256','frozen_definition_sha256','direction_verified','original_event_created_prospectively')
+    if any(k not in original or k not in processed or original[k]!=processed[k] for k in identity):return False
+    return all(k in original and original[k]==v for k,v in processed.items() if k!='r46_inputs')
+
+
 def _r50_restore(events,gcs,at):
     """Reconnect a stripped field from the original object, never a different event."""
     import re
@@ -8855,12 +9065,20 @@ def _r50_restore(events,gcs,at):
                 if len(matches)!=1:audit['ambiguous_or_missing']+=1;continue
                 row=matches[0]
                 if {k:v for k,v in row.items() if k!='r46_inputs'}!=e:
-                    audit['event_mismatch']+=1;continue
+                    if not (_r52_enabled() and _r52_restore_projection(row,e)):
+                        audit['event_mismatch']+=1
+                        if _r52_enabled():
+                            for name in set(row)|set(e):
+                                if name!='r46_inputs' and (name not in row or name not in e or row[name]!=e[name]):audit['mismatch_field:'+name]+=1
+                        continue
+                    audit['projection_match']+=1
                 if 'r46_inputs' not in row:audit['absent_at_source']+=1;continue
                 key='SYSTEM_MINER|'+e['system_id']+'|'+e['market']
                 if _r47_parent(row)!=e['capture_id'] or _r46_miner_hold(row,key):
                     audit['invalid_original']+=1;continue
                 result[i]=dict(e,r46_inputs=_r30_copy(row['r46_inputs']))
+                if _r52_enabled() and 'r26l_trigger_atoms' not in e and 'r26l_trigger_atoms' in row:
+                    result[i]['r26l_trigger_atoms']=_r30_copy(row['r26l_trigger_atoms'])
                 audit['restored']+=1
         except Exception as exc:audit['read_hold_'+type(exc).__name__]+=1
     return result,dict(audit)
@@ -9955,7 +10173,7 @@ def _v55_r43_capture_identity(e, observed):
         rule={'family':fam,'id':sid,'signal':sid,'signal_type':'FLAG','direction':'PLAY_ON',
               'key':fam+'|COLLEGE_FOOTBALL','historical_screen_only':True,
               'ready_field':'Pathi_FB_Key_DataReady' if fam=='PATHI' else sid+'_DataReady'}
-        for field in ('saved_directional_catalog','r20_exact_builtin_research_rule'):
+        for field in ('saved_directional_catalog','r20_exact_builtin_research_rule','r52_executable_pathi_recipe'):
             if e.get(field) is True:rule[field]=True
         if sha(rule)!=e.get('rule_registry_sha256') or _v55_producer_definition_hash(rule,fam,sid,sha(rule))!=digest:return None
         if fam=='PATHI':
@@ -13136,6 +13354,23 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
                 rec['direct_holds']=sorted(set(rec.get('direct_holds',[]))|{receipt['r46_trigger_hold']})
                 rec['direct_test_eligible']=False
         options[key[0],key[1]].append((rank,rec))
+    if _r52_enabled():
+        try:
+            scenario52,groups52,coverage52=_r52_live_scenarios(reg,direct_systems,events,lookup_shadow if 'lookup_shadow' in locals() else shadow,at,native46,direct_by_key,q.get('r51_context',{}))
+            direct_status.update(r52_scenarios=scenario52,r52_combinations=groups52,r52_by_brain=coverage52,r52_status='COMPLETE')
+            # Keep existing opinions and final qualification untouched. A
+            # paired, real, but unqualified scenario fills only empty markets.
+            empty=defaultdict(list)
+            for sr in scenario52:
+                k=(sr['game'],sr['market'])
+                if k in options:continue
+                rec=_r52_fallback(sr)
+                if rec:
+                    rank=(-1,int(sr['brain'] not in V55_FORECAST_ONLY_BRAINS),int(sr['history'].get('basis')=='EXACT_DEFINITION_HISTORY'),0,0)
+                    empty[k].append((rank,rec))
+            options.update(empty)
+        except Exception as exc:
+            direct_status.update(r52_status='HOLD_SCENARIO_COLLECTION',r52_error=type(exc).__name__+':'+str(exc)[:240])
     out=defaultdict(list)
     for (gid,m),opts in sorted(options.items()):
         # Real system opinions outrank standalone model forecasts even if the
@@ -13226,7 +13461,7 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
                 if system.get('statistical_pass') and system.get('source_diagnostics',{}).get('r50')}
             direct_status['r50_sources']=(q.get('r32_direct_systems') or {}).get('r50_sources',{})
         if _r48_enabled():direct_status['r48_pin']=_R48_DIGEST
-        direct_status['revision']='R51' if _r51_enabled() else 'R50' if _r50_enabled() else 'R49' if _r49_enabled() else 'R48' if _r48_enabled() else 'R47' if _r47_enabled() else 'R46'
+        direct_status['revision']='R52' if _r52_enabled() else 'R51' if _r51_enabled() else 'R50' if _r50_enabled() else 'R49' if _r49_enabled() else 'R48' if _r48_enabled() else 'R47' if _r47_enabled() else 'R46'
         if direct_status.get('status')=='PASS_DIRECT_DECISION_TEST':
             families,scenarios=_v55_r46_report(reg,direct_systems,events,fresh,out)
             additional=_r46_supplement(reg,events,lookup_shadow,at)
@@ -13332,7 +13567,7 @@ def _v55_r32_audit_decisions(inputs,quotes,events,history,records,*,now,gcs=None
 
 
 def _v55_r41_compact_decision(audit):
-    out={k:v for k,v in audit.items() if k not in ('r50_replay','r47_missing','r47_research','r46_unpaired','r46_scenarios','r43_priority_systems','r43_settlement_identities','r41_opinions','r41_historical_receipts','test_decisions','r42_identity_recovery_worklist','r42_source_recovery_counts')}
+    out={k:v for k,v in audit.items() if k not in ('r52_scenarios','r52_combinations','r50_replay','r47_missing','r47_research','r46_unpaired','r46_scenarios','r43_priority_systems','r43_settlement_identities','r41_opinions','r41_historical_receipts','test_decisions','r42_identity_recovery_worklist','r42_source_recovery_counts')}
     if 'r41_historical_receipts' in audit:out['r41_historical_receipt_count']=len(audit['r41_historical_receipts'])
     if 'r41_identity_receipt' in out:out['r41_identity_receipt']={k:v for k,v in out['r41_identity_receipt'].items() if k not in ('by_system','definition_inventory')}
     if isinstance(out.get('r39_final_quote_recheck'),dict):
@@ -13401,6 +13636,21 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
             gid=c['game_id']; old=opinions.get(gid,[])
             if any(o.get('market')=='totals' and o.get('decision') in ('TEST BET','TEST STRONG BET','PASS — CONFLICT') for o in old):continue
             opinions[gid]=[o for o in old if o.get('market')!='totals']+[c]
+    scenario_by_game=defaultdict(list)
+    if _r52_enabled():
+        projection=[]
+        for sr in direct_audit.get('r52_scenarios',[]):
+            h=sr.get('history',{})
+            item={k:sr.get(k) for k in ('game','market','side','brain','system','book','line','odds','kickoff','quote','oldest_quote','paired','definition_verified','decision','authority','quote_count','range_games','range_verified','range_pass','range_ev','range_posterior','history_holds','price_holds')}
+            item.update({k:h.get(k) for k in ('basis','games','wins','losses','pushes','posterior','paper_games','paper_roi','verified_grades')})
+            projection.append(item)
+        size=len(json.dumps(projection,separators=(',',':'),default=str).encode())
+        # Existing 8 MB publication guard remains; omit supplemental panel
+        # rather than prevent an otherwise working publication.
+        include=size<=750000
+        if include:
+            for sr in projection:scenario_by_game[sr['game']].append(sr)
+        compact['r281_direct_decision']['r52_projection']={'status':'COMPLETE' if include else 'AUDIT_ONLY_SIZE_LIMIT','rows':len(projection),'published_rows':len(projection) if include else 0,'bytes':size}
     display_rows=[]
     for r in rows:
         if r.get('V55_Bet_Decision') in ('BET','STRONG BET'):raise RuntimeError('R21_RESEARCH_ROW_HAS_BET_ACTION')
@@ -13410,11 +13660,17 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
         display['V55_R21_Historical_Candidates_JSON']=json.dumps(bygame.get(s(r.get('Game_ID') or r.get('game_id')),[]),sort_keys=True,separators=(',',':'),allow_nan=False,default=str)
         display['V55_R26L_Opinions_JSON']=json.dumps(opinions.get(s(r.get('Game_ID') or r.get('game_id')),[]),sort_keys=True,separators=(',',':'),allow_nan=False,default=str)
         display['V55_R22_Forecasts_JSON']=json.dumps(forecasts.get(s(r.get('Game_ID') or r.get('game_id')),[]),sort_keys=True,separators=(',',':'),allow_nan=False,default=str)
+        if _r52_enabled():
+            display['V55_R52_Scenarios_JSON']=json.dumps(scenario_by_game.get(s(r.get('Game_ID') or r.get('game_id')),[]),separators=(',',':'),allow_nan=False,default=str)
         display_rows.append(display)
     frame=pd.DataFrame(display_rows)
     # Use the board publisher's actual serialization to measure the projected
     # payload before publishing. Keep the original 8 MB and atomicity guards.
     display_bytes=len(frame.copy().replace([float('inf'),-float('inf')],None).to_json(orient='records',date_format='iso',date_unit='ms').encode('utf-8'))
+    if _r52_enabled() and 'V55_R52_Scenarios_JSON' in frame and display_bytes>7500000:
+        frame=frame.drop(columns=['V55_R52_Scenarios_JSON'])
+        compact['r281_direct_decision']['r52_projection'].update(status='AUDIT_ONLY_TOTAL_PAYLOAD_LIMIT',published_rows=0)
+        display_bytes=len(frame.copy().replace([float('inf'),-float('inf')],None).to_json(orient='records',date_format='iso',date_unit='ms').encode('utf-8'))
     compact['r26l_opinion_rows']=sum(map(len,opinions.values()))
     print('[NCAAF-V55-R26L-DECISION-BOARD] '+json.dumps({'opinion_rows':compact['r26l_opinion_rows'],'bet_authority':0},sort_keys=True))
     compact['r26j2_display_projection']={'schema':'R26J2_COMPACT_DISPLAY_V1','payload_bytes':display_bytes,'historical_candidate_rows':sum(map(len,bygame.values())),'forecast_rows':sum(map(len,forecasts.values())),'full_evidence_in_audit_and_receipts':True,'candidate_truncation':False}
@@ -19103,9 +19359,9 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
                 r32_direct_audit['r41_initial_exact_captures_by_family']={f:exact_counts.get(f,0) for f in sorted(BRAINS)}
             log_direct={k:v for k,v in r32_direct_audit.items() if k!='test_decisions'}
             if _v55_r40_enabled():
-                log_direct['revision']='R51' if _r51_enabled() else 'R50' if _r50_enabled() else 'R49' if _r49_enabled() else 'R48' if _r48_enabled() else 'R47' if _r47_enabled() else 'R46' if _v55_r46_enabled() else 'R44' if _v55_r44_enabled() else 'R43' if _v55_r43_enabled() else 'R42' if _v55_r42_enabled() else 'R41' if _v55_r41_enabled() else 'R40';log_direct['r39_final_quote_recheck']={k:v for k,v in log_direct.get('r39_final_quote_recheck',{}).items() if k!='r40_raw_price_rows'}
+                log_direct['revision']='R52' if _r52_enabled() else 'R51' if _r51_enabled() else 'R50' if _r50_enabled() else 'R49' if _r49_enabled() else 'R48' if _r48_enabled() else 'R47' if _r47_enabled() else 'R46' if _v55_r46_enabled() else 'R44' if _v55_r44_enabled() else 'R43' if _v55_r43_enabled() else 'R42' if _v55_r42_enabled() else 'R41' if _v55_r41_enabled() else 'R40';log_direct['r39_final_quote_recheck']={k:v for k,v in log_direct.get('r39_final_quote_recheck',{}).items() if k!='r40_raw_price_rows'}
             if _v55_r41_enabled():log_direct=_v55_r41_compact_decision(log_direct)
-            print(('[NCAAF-V55-R51-AUDIT-DECISION] ' if _r51_enabled() else '[NCAAF-V55-R50-AUDIT-DECISION] ' if _r50_enabled() else '[NCAAF-V55-R49-AUDIT-DECISION] ' if _r49_enabled() else '[NCAAF-V55-R48-AUDIT-DECISION] ' if _r48_enabled() else '[NCAAF-V55-R47-AUDIT-DECISION] ' if _r47_enabled() else '[NCAAF-V55-R46-AUDIT-DECISION] ' if _v55_r46_enabled() else '[NCAAF-V55-R44-AUDIT-DECISION] ' if _v55_r44_enabled() else '[NCAAF-V55-R43-AUDIT-DECISION] ' if _v55_r43_enabled() else '[NCAAF-V55-R42-AUDIT-DECISION] ' if _v55_r42_enabled() else '[NCAAF-V55-R41-AUDIT-DECISION] ' if _v55_r41_enabled() else '[NCAAF-V55-R40-AUDIT-DECISION] ' if _v55_r40_enabled() else '[NCAAF-V55-R33-AUDIT-DECISION] ' if _v55_r33_enabled() else '[NCAAF-V55-R32-AUDIT-DECISION] ')+json.dumps(log_direct,sort_keys=True,default=str),flush=True)
+            print(('[NCAAF-V55-R52-AUDIT-DECISION] ' if _r52_enabled() else '[NCAAF-V55-R51-AUDIT-DECISION] ' if _r51_enabled() else '[NCAAF-V55-R50-AUDIT-DECISION] ' if _r50_enabled() else '[NCAAF-V55-R49-AUDIT-DECISION] ' if _r49_enabled() else '[NCAAF-V55-R48-AUDIT-DECISION] ' if _r48_enabled() else '[NCAAF-V55-R47-AUDIT-DECISION] ' if _r47_enabled() else '[NCAAF-V55-R46-AUDIT-DECISION] ' if _v55_r46_enabled() else '[NCAAF-V55-R44-AUDIT-DECISION] ' if _v55_r44_enabled() else '[NCAAF-V55-R43-AUDIT-DECISION] ' if _v55_r43_enabled() else '[NCAAF-V55-R42-AUDIT-DECISION] ' if _v55_r42_enabled() else '[NCAAF-V55-R41-AUDIT-DECISION] ' if _v55_r41_enabled() else '[NCAAF-V55-R40-AUDIT-DECISION] ' if _v55_r40_enabled() else '[NCAAF-V55-R33-AUDIT-DECISION] ' if _v55_r33_enabled() else '[NCAAF-V55-R32-AUDIT-DECISION] ')+json.dumps(log_direct,sort_keys=True,default=str),flush=True)
         except Exception as exc:
             r32_direct_audit={'status':'HOLD_R32_AUDIT_DECISION','error':type(exc).__name__+':'+str(exc)[:300],'bet_authority':0}
             print('[NCAAF-V55-R32-AUDIT-DECISION] '+json.dumps(r32_direct_audit,sort_keys=True),flush=True)
