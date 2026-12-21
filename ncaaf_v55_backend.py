@@ -8538,6 +8538,107 @@ def _r46_link(key,definition,base,gid,at):
 
 _R50_OPEN_PIN='5c526215f43959189d803230b199c6b4489c87c3d6dfc3ad0041ef4082ecc06b'
 _R50_OPEN_DATA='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'
+def _r51_enabled():
+    return _r50_enabled() and os.getenv('NCAAF_V55_R51_ENABLED')=='1'
+
+_R51_FAMILIES={'BIG_AL','PATHI','PREDICTION_TRACKER','MARKET_RICH'}
+_R51_BASE='96b24a146671e005974a313c850dab022542fc923a25fc5663a920c2cb05a3d8'
+
+def _r51_merge(old,new,key,disputes):
+    merged={**new,**old}
+    for name in old.keys()&new.keys():
+        if not math.isclose(old[name],new[name],rel_tol=1e-8,abs_tol=1e-9):
+            disputes[key].add(name)
+    for name in disputes.get(key,()):merged.pop(name,None)
+    return merged
+
+def _r51_experts(histories,verified,bundle,registry):
+    # An occurrence is descriptive until its original predicate has been verified.
+    out={}
+    for key,reg in registry['systems'].items():
+        origin=tuple(key.split('|'))
+        if origin[0] not in ('PATHI','BIG_AL') or origin[2]!='spreads':continue
+        h=histories.get(origin)
+        rec=_r49_record(origin,h,bundle,verified,reg,registry)
+        if not rec:continue
+        rows,_=_r49_refs(rec,'spreads',{})
+        if len(rows)!=len(h):continue
+        out[key]={'sample':reg['historical_sample_sha256'],'rows':_v55_r4_occurrence_rows(rows)}
+    return out
+
+def _r51_refresh(gcs,bucket,at):
+    """Only read post-snapshot objects for newly completed games. Exclude partial scans."""
+    import time
+    from google.cloud import bigquery
+    cutoff=clock(_r47_source()[2])
+    log=dict(status='NO_NEW_FINALS',objects=0,bytes=0,start=cutoff.isoformat(),authority=0)
+    if at<=cutoff:return {},log
+    finals=_v55_r43_finals(_v55_read_miner_score_history(bigquery.Client(project='sharplogger'),{2026},at),at)
+    finals={g:v for g,v in finals.items() if cutoff<v[0] and g not in _r46_archive()['games']}
+    if not finals:return {},log
+    latest=max(v[0] for v in finals.values())
+    root='research/ncaaf/v55/live/prospective_events/'
+    start=time.monotonic();ids=set()
+    def stream():
+        for blob in gcs.list_blobs(bucket,prefix=root+'2026',start_offset=root+cutoff.strftime('%Y%m%d/'),end_offset=root+(latest+timedelta(days=1)).strftime('%Y%m%d/')):
+            if not blob.name.endswith('.jsonl') or not cutoff<blob.time_created<latest:continue
+            if time.monotonic()-start>90 or log['bytes']+int(blob.size)>64*1024*1024:raise ValueError('R51_INCOMPLETE_SCAN')
+            data=blob.download_as_bytes(if_generation_match=int(blob.generation),timeout=20)
+            log['objects']+=1;log['bytes']+=len(data)
+            for line in data.splitlines():
+                if not line.strip():continue
+                e=json.loads(line)
+                if e.get('source_family') not in _R51_FAMILIES or s(e.get('game_id')) not in finals:continue
+                obs=clock(e.get('signal_observed_at_utc'))
+                if not obs or obs<=cutoff:continue
+                ident=_v55_r43_capture_identity(e,obs)
+                if not ident:continue
+                ids.add(ident)
+                yield 'gs://'+bucket+'/'+blob.name,blob.time_created,e
+    try:rows,holds=_v55_r43_settle(stream(),finals,ids)
+    except Exception as exc:return {},dict(log,status='HOLD_INCOMPLETE_REFRESH',reason=str(exc)[:120])
+    out={'|'.join(i):[[g,r['side'],r['line'],r['odds'],r['grade'],r['final_observed_at_utc']] for g,r in games.items()] for i,games in rows.items()}
+    return out,dict(log,status='COMPLETE_POST_SNAPSHOT_WINDOW',holds=holds,added=sum(map(len,out.values())))
+
+def _r51_join(e,ident,context):
+    if ident[0] not in _R51_FAMILIES:return _r47_paper(e,ident)
+    _,ledger,snapshot=_r47_source()
+    stamp=clock(e.get('quote_observed_at_utc'));gid=s(e.get('game_id'))
+    if not stamp or not gid or stamp<clock(snapshot) or profit(e.get('odds')) is None:return None
+    key='|'.join(ident);base='|'.join(ident[:3]);side=e.get('side');line=num(e.get('line'))
+    if ident[2] not in ('totals','spreads') or line is None:return None
+    band=_r48_band(ident[2],line)
+    if not band:return None
+    seen=set();rows=[]
+    for row in list(ledger.get(key,[]))+list(context.get('new',{}).get(key,[])):
+        g,sd,l,od,grade,t=row[:6]
+        if g==gid or not clock(t) or clock(t)>=stamp:continue
+        if g in seen or grade not in ('WIN','LOSS','PUSH') or profit(od) is None or num(l) is None:return None
+        seen.add(g);rows.append((sd,l,grade,od))
+    def metrics(records,priced):
+        c=Counter(r[2] for r in records)
+        net=sum(profit(od) if grade=='WIN' else -1 if grade=='LOSS' else 0 for _,_,grade,od in records) if priced else None
+        return dict(games=len(records),wins=c['WIN'],losses=c['LOSS'],pushes=c['PUSH'],roi=net/len(records) if records and priced else None)
+    def nearby(data):return [r for r in data if r[0]==side and band[0]<=r[1]<=band[1]]
+    ref=context.get('experts',{}).get(base,{})
+    analog=[(sd,l,o,None) for y,g,sd,l,o in ref.get('rows',[]) if g!=gid and 2013<=y<=2025 and y<stamp.year]
+    return dict(definition=ident[3],snapshot=snapshot,all_rule=metrics(rows,True),
+        same_side_line=metrics([r for r in rows if r[:2]==(side,line)],True),
+        same_side_range=metrics(nearby(rows),True),archive_only=metrics(nearby(analog),False),
+        archive_games=len(analog),archive_sample=ref.get('sample'),authority=0,
+        hold='ONE_SEASON_RESEARCH_ONLY' if rows else 'MISSING_EXACT_DEFINITION_HISTORY')
+
+def _r51_display(linked):
+    out=[]
+    for x in linked:
+        if x['system'].split('|')[0] not in _R51_FAMILIES:continue
+        h=x['r47_history'];n=h['same_side_range'];a=h['all_rule']
+        out.append(dict(game=x['game'],system=x['system'],as_of=x['quote'],side=x['side'],line=x['line'],book=x['book'],odds=x['odds'],
+            games=a['games'],wins=a['wins'],losses=a['losses'],pushes=a['pushes'],paper_roi=a['roi'],
+            matched_games=n['games'],matched_roi=n['roi'],archive_only=h['archive_only']['games'],hold=h['hold'],authority=0))
+    return out
+
+
 def _r50_enabled():
     return _r49_enabled() and os.getenv('NCAAF_V55_R50_ENABLED')=='1'
 
@@ -8577,7 +8678,7 @@ def _r50_replay(priors,totals):
             result[m,atom]=(eligible,hits,set(cols))
     return result
 
-def _r50_check(facts,origin,h,rule,replays):
+def _r50_check(facts,origin,h,rule,replays,source=None):
     diag=facts['prior_findings']
     if not diag.get('r49_definition_verified'):return
     m=origin[2];atoms=rule['atoms']
@@ -8600,11 +8701,18 @@ def _r50_check(facts,origin,h,rule,replays):
     diag['r50']=proof
     if not exact:return
     # Mutable warehouse priors are a comparison, never a vintage attestation.
-    if fields!={'Opening_Spread'} or known!=set(_r50_spreads()):return
-    diag['r49_trigger_status']='R50_ORIGINAL_PAIRED_SPREAD'
+    if fields=={'Opening_Spread'} and known==set(_r50_spreads()):
+        receipt='R50_PAIRED_OPENER:'+_R50_OPEN_PIN
+        diag['r49_trigger_status']='R50_ORIGINAL_PAIRED_SPREAD'
+    elif (_r51_enabled() and fields<={'Opening_Total','Opening_Spread'} and 'Opening_Total' in fields
+            and (source or {}).get('r51_baseline_match') is True and source.get('opening_totals')==3873
+            and not source.get('training',{}).get('conflicting_games_by_line',{}).get('opening_total')):
+        receipt='R51_ORIGINAL_OPENERS:'+_R51_BASE
+        diag['r49_trigger_status']='R51_ORIGINAL_TOTAL_REPLAY'
+    else:return
     for fact in ('rule_equivalence','pregame_feature_lineage'):
         facts[fact]=True
-        facts['sources'][fact]='R50_PAIRED_OPENER:'+_R50_OPEN_PIN
+        facts['sources'][fact]=receipt
     diag['source_fact_gaps']=[g for g in diag['source_fact_gaps'] if g not in
         ('EXACT_HISTORICAL_EXECUTION_ROWS_INCOMPLETE','PREGAME_FEATURE_VALUES_AND_VINTAGE_NOT_ESTABLISHED')]
 
@@ -8640,7 +8748,7 @@ def _r50_warehouse(gcs,bucket):
         def get_table(self,name):return client.get_table(name)
         def query(self,sql):
             return client.query(sql,job_config=bigquery.QueryJobConfig(maximum_bytes_billed=250000000,use_query_cache=True))
-    reader=Reader();log={};totals={};priors={};conflict=set()
+    reader=Reader();log={};totals={};priors={};conflict=set();disputes=defaultdict(set)
     try:
         lines,log['training']=_v55_historical_training_lines(reader,games,native,teams)
         totals=lines.get('opening_total',{})
@@ -8659,10 +8767,15 @@ def _r50_warehouse(gcs,bucket):
             for k,values in rows.items():
                 old=priors.get(k,{})
                 if any(not math.isclose(old[c],values[c],rel_tol=1e-8,abs_tol=1e-9) for c in old.keys()&values.keys()):conflict.add(k)
-                priors[k]={**values,**old}
+                priors[k]=_r51_merge(old,values,k,disputes) if _r51_enabled() else {**values,**old}
             log[table]={'matched':len(rows),'conflicting_keys':len(blocked),'missing_columns':sorted(wanted-fields)}
         except Exception as e:log[table]={'hold':str(e)[:200]}
-    for k in conflict:priors.pop(k,None)
+    if _r51_enabled():
+        baseline=sha([sorted((k,v) for k,v in priors.items() if k not in conflict),sorted(totals.items())])
+        log.update(r51_baseline_match=baseline==_R51_BASE,r51_conflicts_by_field=dict(Counter(c for fields in disputes.values() for c in fields)))
+        priors={k:v for k,v in priors.items() if v and (k not in conflict or k in disputes)}
+    else:
+        for k in conflict:priors.pop(k,None)
     log.update(prior_games=len(priors),conflict_games=len(conflict),opening_totals=len(totals),
         values_sha256=sha([sorted(priors.items()),sorted(totals.items())]))
     return priors,totals,log
@@ -8843,6 +8956,7 @@ def _r48_trim(saved):
     doc=q.get('r32_direct_systems') or {}
     if not doc.get('systems'):return saved
     systems={k:{n:t for n,t in v.items() if n not in ('r48_sample','r47_gaps')} for k,v in doc['systems'].items()}
+    if _r51_enabled():q={k:v for k,v in q.items() if k!='r51_context'}
     return {**saved,'r4_qualification':{**q,'r32_direct_systems':{**doc,'systems':systems}}}
 
 def _r48_band(mkt,line):
@@ -9150,6 +9264,8 @@ def _r46_supplement(doc,events,shadow,at):
         ref=s(e.get('signal_capture_ref'));gid=s(e.get('game_id'))
         if not ref or not gid or ref in seen:continue
         link=_r46_link(key,h,base,gid,qt)
+        if not link and _r51_enabled() and f in _R51_FAMILIES and not base.get('definition_sha256'):
+            link={'link':'NO_PINNED_HISTORY'}
         if not link:continue
         if f=='SYSTEM_MINER':
             spec=archive['systems'][key]
@@ -12382,7 +12498,7 @@ def _v55_r32_compile_systems(histories, verified, bundle, documents, receipts, r
             record49=_r49_record(origin,h,bundle or {},verified,r,registry)
             _r49_rule(key,record49,r,h,miner_rules or {},replays49,facts,key in blocked)
             if _r50_enabled() and origin[0]=='SYSTEM_MINER' and key not in blocked and not _v55_r26f_defect_hold(origin,miner_rules or {},recipe_audit):
-                _r50_check(facts,origin,h,(miner_rules or {}).get(origin[1],{}),r50_tables)
+                _r50_check(facts,origin,h,(miner_rules or {}).get(origin[1],{}),r50_tables,r50_log)
         # Existing detailed source fields are optional alternate evidence, not a required envelope.
         # A complete native result does not need a legacy record. Explicit contrary
         # findings in a same-sample record are still a conflict, not a paperwork hold.
@@ -13110,7 +13226,7 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
                 if system.get('statistical_pass') and system.get('source_diagnostics',{}).get('r50')}
             direct_status['r50_sources']=(q.get('r32_direct_systems') or {}).get('r50_sources',{})
         if _r48_enabled():direct_status['r48_pin']=_R48_DIGEST
-        direct_status['revision']='R50' if _r50_enabled() else 'R49' if _r49_enabled() else 'R48' if _r48_enabled() else 'R47' if _r47_enabled() else 'R46'
+        direct_status['revision']='R51' if _r51_enabled() else 'R50' if _r50_enabled() else 'R49' if _r49_enabled() else 'R48' if _r48_enabled() else 'R47' if _r47_enabled() else 'R46'
         if direct_status.get('status')=='PASS_DIRECT_DECISION_TEST':
             families,scenarios=_v55_r46_report(reg,direct_systems,events,fresh,out)
             additional=_r46_supplement(reg,events,lookup_shadow,at)
@@ -13130,7 +13246,9 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
                     f=row['system'].split('|')[0]
                     ident=_v55_r43_capture_identity(event,clock(event['signal_observed_at_utc']))
                     quote=(_v55_r4_quote_key(event),clock(event.get('kickoff_utc')))
-                    paper=_r47_paper(event,ident) if ident and ref not in ambiguous else None
+                    paper=None
+                    if ident and ref not in ambiguous:
+                        paper=_r51_join(event,ident,q.get('r51_context',{})) if _r51_enabled() else _r47_paper(event,ident)
                     if not paper or quote not in paired:
                         held.append(row);continue
                     identity=(ident,quote)
@@ -13138,6 +13256,15 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
                     unique.add(identity)
                     linked.append(dict(row,paired=True,r47_history=paper,hold=paper['hold']))
                     families[f]['paired_research']=families[f].get('paired_research',0)+1
+                if _r51_enabled():
+                    ctx=q.get('r51_context',{})
+                    direct_status['r51_current']=_r51_display(linked)
+                    direct_status['r51_history']={'refresh':ctx.get('refresh',{}),'expert_hold':ctx.get('expert_hold'),
+                        'archives':{k:len(v['rows']) for k,v in ctx.get('experts',{}).items()}}
+                    for fam in sorted(_R51_FAMILIES):
+                        group=[r for r in direct_status['r51_current'] if r['system'].startswith(fam+'|')]
+                        families[fam]['paired_with_prior_games']=sum(bool(r['games']) for r in group)
+                        families[fam]['distinct_games_with_history']=len({r['game'] for r in group if r['games']})
                 additional=held
                 gaps=[]
                 seen47=set()
@@ -13169,7 +13296,7 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
             direct_status.update(r46_by_brain=families,r46_scenarios=scenarios,r46_unpaired=additional,r46_pin=_R46_PIN)
             direct_status['r46_model_returns']={k:_v55_r46_model_return(r) for k,r in reg['systems'].items()
                 if k.split('|')[0] in V55_FORECAST_ONLY_BRAINS and r.get('recipe_sha256') and r.get('market') in ('spreads','totals')}
-            print(('[NCAAF-V55-R50-SCENARIOS] ' if _r50_enabled() else '[NCAAF-V55-R49-SCENARIOS] ' if _r49_enabled() else '[NCAAF-V55-R48-SCENARIOS] ' if _r48_enabled() else '[NCAAF-V55-R47-SCENARIOS] ' if _r47_enabled() else '[NCAAF-V55-R46-SCENARIOS] ')+json.dumps(families,sort_keys=True),flush=True)
+            print(('[NCAAF-V55-R51-SCENARIOS] ' if _r51_enabled() else '[NCAAF-V55-R50-SCENARIOS] ' if _r50_enabled() else '[NCAAF-V55-R49-SCENARIOS] ' if _r49_enabled() else '[NCAAF-V55-R48-SCENARIOS] ' if _r48_enabled() else '[NCAAF-V55-R47-SCENARIOS] ' if _r47_enabled() else '[NCAAF-V55-R46-SCENARIOS] ')+json.dumps(families,sort_keys=True),flush=True)
     if direct_audit is not None:direct_audit.update(direct_status)
     return dict(out)
 
@@ -18024,6 +18151,7 @@ def _v55_r33_history_cache(gcs,bucket,registry,histories,verified,bundle,documen
     if _r47_enabled():scope.update(schema='V55_R47_DIRECT_CACHE_V2',reference_digest=_R47_PIN)
     if _r48_enabled():scope.update(schema='V55_R48_RANGE_V1',scores=_R48_DIGEST)
     if _r50_enabled():scope.update(paired_opener_digest=_R50_OPEN_PIN)
+    if _r51_enabled():scope.update(r51_original=_R51_BASE)
     if _r49_enabled():scope.update(schema='V55_R49_PREGAME_V1',basis=_R49_BASIS,policy_history=_R49_HISTORY)
     if _v55_r46_enabled():scope['r46_recipe_sha256']=sha(recipe46 or {})
     # Canonicalize tuple/list types before comparing serialized cache scope.
@@ -18044,7 +18172,7 @@ def _v55_r33_history_cache(gcs,bucket,registry,histories,verified,bundle,documen
     cache={'status':'R33_COMPILED_NOT_CACHED'}
     if _r50_enabled():
         checks=q.get('r50_sources') or {}
-        if (not checks.get('prior_games') or not checks.get('opening_totals') or 'evaluation_hold' in checks or
+        if ((_r51_enabled() and not checks.get('r51_baseline_match')) or not checks.get('prior_games') or not checks.get('opening_totals') or 'evaluation_hold' in checks or
                 any('hold' in x for x in checks.values() if isinstance(x,dict))):
             return q,{'status':'R50_PARTIAL_SOURCE_NOT_CACHED'}
     try:
@@ -18076,6 +18204,13 @@ def _v55_r33_history_only(gcs,bucket,doc,histories,library,digest,current_digest
     stable_recovery['identity_counts']=dict(Counter(x['identity_status'] for x in stable_recovery['records']))
     q,cache=_v55_r33_history_cache(gcs,bucket,registry,histories,verified,bundle,documents,receipts,refs,refaudit,stable_recovery,{r['rule_id']:r for r in library},source,recipe46=recipe46)
     qualification={'backend_revision':'R33_DIRECT_SOURCE_ROWS','status':'R33_DIRECT_HISTORY_EVALUATED','historical_systems':len(histories),'historical_proof_ready':q['valid_systems'],'qualified_current_edges':0,'hold_counts':q['statistical_pass_holds'],'r32_direct_systems':q,'r33_history_cache':cache,'r7_reference_qualification':r7_audit,'r23_original_reference_source':refaudit,'r20_original_evidence_review':source,'r5_recovered_history_links':recovery,'legacy_qualification_skipped':True,'bet_authority':0}
+    if _r51_enabled():
+        context={'experts':{},'new':{}}
+        try:context['experts']=_r51_experts(histories,verified,bundle or {},registry)
+        except Exception as exc:context['expert_hold']=str(exc)[:120]
+        try:context['new'],context['refresh']=_r51_refresh(gcs,bucket,datetime.now(timezone.utc))
+        except Exception as exc:context['refresh']=dict(status='HOLD_REFRESH',reason=str(exc)[:120])
+        qualification['r51_context']=context
     if _v55_r44_enabled():
         try:
             registry44=_v55_r44_registry(q,histories,verified,bundle,{r['rule_id']:r for r in library},current_digest,additions)
@@ -18968,9 +19103,9 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
                 r32_direct_audit['r41_initial_exact_captures_by_family']={f:exact_counts.get(f,0) for f in sorted(BRAINS)}
             log_direct={k:v for k,v in r32_direct_audit.items() if k!='test_decisions'}
             if _v55_r40_enabled():
-                log_direct['revision']='R50' if _r50_enabled() else 'R49' if _r49_enabled() else 'R48' if _r48_enabled() else 'R47' if _r47_enabled() else 'R46' if _v55_r46_enabled() else 'R44' if _v55_r44_enabled() else 'R43' if _v55_r43_enabled() else 'R42' if _v55_r42_enabled() else 'R41' if _v55_r41_enabled() else 'R40';log_direct['r39_final_quote_recheck']={k:v for k,v in log_direct.get('r39_final_quote_recheck',{}).items() if k!='r40_raw_price_rows'}
+                log_direct['revision']='R51' if _r51_enabled() else 'R50' if _r50_enabled() else 'R49' if _r49_enabled() else 'R48' if _r48_enabled() else 'R47' if _r47_enabled() else 'R46' if _v55_r46_enabled() else 'R44' if _v55_r44_enabled() else 'R43' if _v55_r43_enabled() else 'R42' if _v55_r42_enabled() else 'R41' if _v55_r41_enabled() else 'R40';log_direct['r39_final_quote_recheck']={k:v for k,v in log_direct.get('r39_final_quote_recheck',{}).items() if k!='r40_raw_price_rows'}
             if _v55_r41_enabled():log_direct=_v55_r41_compact_decision(log_direct)
-            print(('[NCAAF-V55-R50-AUDIT-DECISION] ' if _r50_enabled() else '[NCAAF-V55-R49-AUDIT-DECISION] ' if _r49_enabled() else '[NCAAF-V55-R48-AUDIT-DECISION] ' if _r48_enabled() else '[NCAAF-V55-R47-AUDIT-DECISION] ' if _r47_enabled() else '[NCAAF-V55-R46-AUDIT-DECISION] ' if _v55_r46_enabled() else '[NCAAF-V55-R44-AUDIT-DECISION] ' if _v55_r44_enabled() else '[NCAAF-V55-R43-AUDIT-DECISION] ' if _v55_r43_enabled() else '[NCAAF-V55-R42-AUDIT-DECISION] ' if _v55_r42_enabled() else '[NCAAF-V55-R41-AUDIT-DECISION] ' if _v55_r41_enabled() else '[NCAAF-V55-R40-AUDIT-DECISION] ' if _v55_r40_enabled() else '[NCAAF-V55-R33-AUDIT-DECISION] ' if _v55_r33_enabled() else '[NCAAF-V55-R32-AUDIT-DECISION] ')+json.dumps(log_direct,sort_keys=True,default=str),flush=True)
+            print(('[NCAAF-V55-R51-AUDIT-DECISION] ' if _r51_enabled() else '[NCAAF-V55-R50-AUDIT-DECISION] ' if _r50_enabled() else '[NCAAF-V55-R49-AUDIT-DECISION] ' if _r49_enabled() else '[NCAAF-V55-R48-AUDIT-DECISION] ' if _r48_enabled() else '[NCAAF-V55-R47-AUDIT-DECISION] ' if _r47_enabled() else '[NCAAF-V55-R46-AUDIT-DECISION] ' if _v55_r46_enabled() else '[NCAAF-V55-R44-AUDIT-DECISION] ' if _v55_r44_enabled() else '[NCAAF-V55-R43-AUDIT-DECISION] ' if _v55_r43_enabled() else '[NCAAF-V55-R42-AUDIT-DECISION] ' if _v55_r42_enabled() else '[NCAAF-V55-R41-AUDIT-DECISION] ' if _v55_r41_enabled() else '[NCAAF-V55-R40-AUDIT-DECISION] ' if _v55_r40_enabled() else '[NCAAF-V55-R33-AUDIT-DECISION] ' if _v55_r33_enabled() else '[NCAAF-V55-R32-AUDIT-DECISION] ')+json.dumps(log_direct,sort_keys=True,default=str),flush=True)
         except Exception as exc:
             r32_direct_audit={'status':'HOLD_R32_AUDIT_DECISION','error':type(exc).__name__+':'+str(exc)[:300],'bet_authority':0}
             print('[NCAAF-V55-R32-AUDIT-DECISION] '+json.dumps(r32_direct_audit,sort_keys=True),flush=True)
