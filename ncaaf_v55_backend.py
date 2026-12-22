@@ -5824,7 +5824,7 @@ def _v55_power_live_inputs(bq,gcs,bucket,at,fixtures,features,first_refs):
 
 
 def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, bucket,
-                                 bq_client=None, horizon_days=7, now=None):
+                                 bq_client=None, horizon_days=7, now=None, receipt_repair_targets=None):
     """Evaluate the published full-history library with its pinned atom provider."""
     import pandas as pd
 
@@ -5839,6 +5839,9 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
         quoted,kick=clock(q.get('quote_observed_at_utc')),clock(q.get('kickoff_utc'))
         if quoted and kick and quoted<=at<kick:
             books[(q['game_id'],q['market'],q['book'])][q['side']]=q
+    record_inputs=_r54_recording_enabled()
+    repair_targets=receipt_repair_targets or {} if _r54_enabled() else {}
+    selected_repair=0
     # Use one complete pair per game/market. Keep the original HOME/OVER
     # perspective used by the historical evaluator across every market.
     pairs={}
@@ -5847,8 +5850,12 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
             continue
         stamp=min(clock(q['quote_observed_at_utc']) for q in sides.values())
         key=(gid,mkt)
-        if key not in pairs or (stamp,book)>pairs[key][0]:
-            pairs[key]=((stamp,book),sides)
+        # Normal evaluation keeps the previous freshness order. An explicit
+        # repair pass prioritizes a still-fresh exact quote that lost its receipt.
+        rank=(_r54_pair_rank(sides,repair_targets,at),stamp,book)
+        if key not in pairs or rank>pairs[key][0]:
+            pairs[key]=(rank,sides)
+    selected_repair=sum(rank[0] for rank,_ in pairs.values())
 
     prior,_=read_recent_v55_prospective_captures(storage_client,bucket,now=at,
                                                 include_reference_quotes=True)
@@ -5859,6 +5866,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
     audit={'status':'EVALUATED_PUBLISHED_MINER_LIBRARY','library_uri':uri,
            'library_sha256':digest,'rule_count':len(rules),'market_counts':counts,
            'by_market':{},'pair_holds':dict(holds),'bet_authority':0}
+    if _r54_enabled():audit['r54_input_recording']={'enabled':record_inputs,'repair_requested_sides':len(repair_targets),'repair_selected_rule_quotes':selected_repair}
     # Non-authoritative coverage telemetry. This is NOT an additional rule
     # engine: every status comes from the pinned frozen atom provider below.
     # Keep NOT_EVALUATED distinct from a legitimate evaluated FALSE.
@@ -6332,7 +6340,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
             row.update(power_fields.get(gid,{}))
             r46_overrides={}
             r46_openings={}
-            if _v55_r46_enabled():
+            if _v55_r46_enabled() or record_inputs:
                 for field,market_id,feed in [('Opening_Total','totals',opening_totals),('Opening_Spread','spreads',opening_spreads)]:
                     for stamp,bk,kick,value in feed.get(gid,()):
                         if kick==kickoff and stamp<=at:
@@ -6657,7 +6665,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                 prepared.append({**quote_fields,'source_family':'SYSTEM_MINER','system_id':rule['rule_id'],
                     'evidence_family_key':dep,'independence_group':dep,
                     'frozen_definition_sha256':sha((digest,rule['rule_id'])),
-                    **({'r46_inputs':(_r50_inputs if _r50_enabled() else _r46_inputs)(rule,row,screen_record['atom_values'],source_time,at,r46_overrides,base['book'],r46_openings)} if _v55_r46_enabled() else {}),
+                    **(_r54_receipt_payload(rule,row,screen_record['atom_values'],source_time,at,r46_overrides,base['book'],r46_openings) if record_inputs else ({'r46_inputs':(_r50_inputs if _r50_enabled() else _r46_inputs)(rule,row,screen_record['atom_values'],source_time,at,r46_overrides,base['book'],r46_openings)} if _v55_r46_enabled() else {})),
                     'rule_registry_sha256':digest,'r26l_trigger_atoms':list(rule['atoms']),'signal_observed_at_utc':at.isoformat(),
                     'direction_verified':True,'original_event_created_prospectively':True,
                     'prospective_evaluation_after_quote':True,'producer':V55_LIBRARY_MINER_PRODUCER,
@@ -6693,11 +6701,12 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                        if gid in power_fields and any(a.startswith('SPEC_POWER_SOS_CONTEXT_') for a in rule['atoms']) else {}),
                     **({'cfbd_complete_source_bundle_uri':audit.get('complete_cfbd_source_bundle',{}).get('uri')} if complete_sources else {}),
                     'qualification_level':'HISTORICAL_SCREEN_ONLY','capture_id':cid,'bet_authority':0})
-                if _r50_enabled():
+                if _r50_enabled() or record_inputs:
                     ev=prepared[-1]
                     # Never silently store an apparent complete receipt when the
                     # prospective producer has not recorded the firing inputs.
-                    ev['r50_missing_inputs']=_r50_missing(ev)
+                    try:ev['r50_missing_inputs']=_r50_missing(ev,capture_receipt=record_inputs)
+                    except (ImportError,TypeError,KeyError,ValueError,AttributeError) as exc:ev['r50_missing_inputs']=['RECEIPT_CHECK_'+type(exc).__name__]
                     if ev['r50_missing_inputs']:
                         stats['r50_incomplete']=stats.get('r50_incomplete',0)+1
                     else:stats['r50_recorded']=stats.get('r50_recorded',0)+1
@@ -6713,6 +6722,12 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
         stats['rules_by_id']={rid:{**counts,'missing_atoms':dict(rule_missing[rid])}
                               for rid,counts in rule_stats.items()}
     captured,capture_audit=persist_v55_prospective_events(prepared,storage_client,bucket,now=at)
+    if _r54_enabled():
+        audit['r54_input_recording'].update(new_captures=len(captured),
+            receipts_present=sum(_r50_receipt(e)!='NO_ORIGINAL_INPUT_RECEIPT' for e in captured),
+            receipt_missing_fields=sum(bool(e.get('r50_missing_inputs')) for e in captured),
+            recording_errors=sum(bool(e.get('r54_input_recording_error')) for e in captured),
+            repaired_captures=sum(bool(e.get('r47_parent')) for e in captured))
     audit.setdefault('rivalry_history',{'status':'NOT_EVALUATED'})['games_with_prior_meetings']=len(rivalry_games)
     audit['recovered_cfbd_matchup_games_by_field']={field:len(gids) for field,gids in recovered_fields.items()}
     audit['alternate_opening_role_game_markets']=len(alternate_opening_games)
@@ -8558,6 +8573,53 @@ def _r53_enabled():
     return _r52_enabled() and os.getenv('NCAAF_V55_R53_ENABLED')=='1'
 
 
+def _r54_enabled():
+    return _r53_enabled() and os.getenv('NCAAF_V55_R54_ENABLED')=='1'
+
+
+def _r54_recording_enabled():
+    # Recording original live evidence is not betting authority or a research-job flag.
+    return os.getenv('NCAAF_V55_R54_RECORD_INPUTS','1')=='1'
+
+
+def _r54_pair_rank(sides, targets, at):
+    # Count distinct affected frozen definitions, never duplicated events or
+    # hypothetical historical returns. The caller has already verified the pair.
+    if not targets:return 0
+    for q in sides.values():
+        qt=clock(q.get('quote_observed_at_utc'));kick=clock(q.get('kickoff_utc'))
+        if not qt or not kick or not qt<=at<kick or at-qt>timedelta(minutes=_v55_direct_quote_minutes()):return 0
+    return sum(len(targets.get((_v55_r4_quote_key(q),clock(q.get('kickoff_utc'))),())) for q in sides.values())
+
+
+def _r54_receipt_payload(rule,row,states,source_time,observed,overrides,book,openings):
+    try:
+        return {'r46_inputs':_r50_inputs(rule,row,states,source_time,observed,overrides,book,openings,capture_receipt=True)}
+    except (ImportError,KeyError,TypeError,ValueError,AttributeError) as exc:
+        # Preserve the actual research firing, but never claim unavailable proof.
+        return {'r54_input_recording_error':type(exc).__name__+':'+str(exc)[:160]}
+
+
+def _r54_proof_worklist(scenarios,systems):
+    groups={}
+    archive=_r46_archive()['systems']
+    for x in scenarios:
+        rng=x.get('r48_range') or {}
+        if rng.get('range_pass') is not True:continue
+        key=x['system'];v=systems.get(key,{});d=v.get('source_diagnostics') or {};a=archive.get(key,{})
+        g=groups.setdefault(key,{'system':key,'rows':0,'games':set(),'original_receipts':0,
+            'historical_holds':set(),'price_holds':set(),'source_facts':v.get('direct_source_facts',{}).get('sources',{}),
+            'historical_membership_complete':bool(d.get('original_membership_complete')),
+            'original_selection_universe_complete':bool(d.get('original_selection_universe_complete')),
+            'original_adjustment_verified':bool(d.get('original_selection_adjustment_verified')),
+            'original_feature_vintage_verified':bool(d.get('original_feature_vintage_verified')),
+            'paper_games':a.get('games'),'paper_roi':a.get('paper_roi'),'paper_adjusted_p':a.get('adjusted_p'),'authority':0})
+        g['rows']+=1;g['games'].add(x['game'])
+        g['original_receipts']+=int(rng.get('capture_input')=='R50_CAPTURE')
+        g['historical_holds'].update(x.get('history',[]));g['price_holds'].update(x.get('price',[]))
+    return [{**v,'games':sorted(v['games']),'historical_holds':sorted(v['historical_holds']),'price_holds':sorted(v['price_holds'])} for _,v in sorted(groups.items())]
+
+
 def _r53_registry_view(reg):
     """Non-mutating runtime join after original registry hash verification.
     Only the exact historical sample and frozen Miner mechanism are connected.
@@ -9054,7 +9116,7 @@ def _r50_warehouse(gcs,bucket):
         values_sha256=sha([sorted(priors.items()),sorted(totals.items())]))
     return priors,totals,log
 
-def _r50_inputs(rule,row,states,source_time,observed,overrides,book,openings):
+def _r50_inputs(rule,row,states,source_time,observed,overrides,book,openings,*,capture_receipt=False):
     # Persist the same first non-null input used by _extended_atoms, including
     # the exact per-atom alternate book. No reconstruction from a later screen.
     fixed={};sources={}
@@ -9067,7 +9129,7 @@ def _r50_inputs(rule,row,states,source_time,observed,overrides,book,openings):
             field=next((c for c in choices if num(view.get(c)) is not None),None)
             if field is None:continue
             fixed[a][dest]=num(view[field]);sources[a,dest]=field
-    doc=_r46_inputs(rule,row,states,source_time,observed,fixed,book,openings)
+    doc=_r46_inputs(rule,row,states,source_time,observed,fixed,book,openings,capture_receipt=capture_receipt)
     for a,item in doc['conditions'].items():
         item['source_fields']={c:sources.get((a,c),c) for c in item['inputs']}
     doc['schema']='R50_CAPTURE_V1'
@@ -9078,7 +9140,7 @@ def _r50_receipt(e):
     if not isinstance(doc,dict) or not doc.get('conditions'):return 'NO_ORIGINAL_INPUT_RECEIPT'
     return 'R50_CAPTURE' if doc.get('schema')=='R50_CAPTURE_V1' else 'EARLIER_INPUT_RECEIPT'
 
-def _r50_missing(e):
+def _r50_missing(e,*,capture_receipt=False):
     from ncaaf_v55_research import _V55_R26_ATOM_FIELDS
     doc=e.get('r46_inputs');conds=doc.get('conditions') if isinstance(doc,dict) else None
     if not isinstance(conds,dict):return ['NO_CONDITIONS']
@@ -9089,7 +9151,7 @@ def _r50_missing(e):
         if not isinstance(item,dict):missing.append(a+':ABSENT');continue
         inputs=item.get('inputs')
         if not isinstance(inputs,dict):missing.append(a+':NO_VALUES');continue
-        fields=_r47_fields(a,inputs,_V55_R26_ATOM_FIELDS.get(a,()))
+        fields=_r47_fields(a,inputs,_V55_R26_ATOM_FIELDS.get(a,()),capture_receipt=capture_receipt)
         if not fields:missing.append(a+':UNMAPPED')
         for c in fields:
             if num(inputs.get(c)) is None:missing.append(a+':'+c)
@@ -9422,8 +9484,8 @@ _R47_FIELDS={
     'EXPERT_PATHI_FB_CROSSED_KEY_AWAY_FROM_TEAM':('Pathi_FB_Crossed_Key_Away_From_Team',),
     'EXPERT_PATHI_FB_USUALLY_FAVORITE_NOW_DOG_ROAD_SIDE':('Pathi_FB_Usually_Favorite_Now_Dog__ROAD_SIDE',),
 }
-def _r47_fields(name,row,default):
-    if not _r47_enabled():return default
+def _r47_fields(name,row,default,*,capture_receipt=False):
+    if not (_r47_enabled() or capture_receipt):return default
     if name=='OPP_RECENT3_DEF_YPP_WORSE_050':
         count='Opp_Deep_Game_Count_Prior' if num(row.get('Opp_Deep_Game_Count_Prior')) is not None else 'Opp_Game_Number_Prior'
         return (count,'Opp_CTX_Season_Def_YPP_Allowed','Opp_CTX_Recent3_Def_YPP_Allowed')
@@ -9491,12 +9553,12 @@ def _r47_paper(e,ident):
                 hold='ONE_SEASON_RESEARCH_ONLY',authority=0)
 
 
-def _r46_inputs(rule,row,states,source_time,observed,overrides,book,openings):
+def _r46_inputs(rule,row,states,source_time,observed,overrides,book,openings,*,capture_receipt=False):
     # Store only fields used by the predicate. Never include postgame labels.
     from ncaaf_v55_research import _V55_R26_ATOM_FIELDS
     result={}
     for name in rule['atoms']:
-        columns=_r47_fields(name,row,_V55_R26_ATOM_FIELDS.get(name,()))
+        columns=_r47_fields(name,row,_V55_R26_ATOM_FIELDS.get(name,()),capture_receipt=capture_receipt)
         values={col:num(overrides.get(name,{}).get(col,row.get(col))) for col in columns}
         bk=overrides.get(name,{}).get('_book',book)
         refs={c:dict(book=bk,observed=openings.get((c,bk,v))) for c,v in values.items() if c in ('Opening_Spread','Opening_Total')}
@@ -12345,19 +12407,22 @@ def _v55_r40_reexecute(boards,features,events,fresh,raw,matched,*,bq,gcs,models,
             old=previous.get((_v55_r4_quote_key(r,proposal=True),clock(r.get('kickoff_utc'))),{})
             records.append({**old,**r,'models':{**old.get('models',{}),**r.get('models',{})}})
         return _v55_r30_pair_records({'records':_v55_r39_restrict_original_records(records,eligible)},eligible,now)['records']
-    retry47=set()
+    retry47=set();repair54=defaultdict(set)
+    fresh_keys={(_v55_r4_quote_key(q),clock(q.get('kickoff_utc'))) for q in fresh} if _r54_enabled() else original
     if _r47_enabled():
         for e in _r47_current(events,at):
             if not isinstance(e,dict) or e.get('producer')!=V55_LIBRARY_MINER_PRODUCER:continue
             k=(_v55_r4_quote_key(e),clock(e.get('kickoff_utc')))
-            if k not in original or e.get('r47_parent'):continue
+            if k not in fresh_keys or e.get('r47_parent'):continue
             key='SYSTEM_MINER|'+s(e.get('system_id'))+'|'+s(e.get('market'))
             if key not in _r46_archive()['systems']:continue
             try:hold=_r46_miner_hold(e,key)
             except (ValueError,KeyError,TypeError):continue
             if hold in ('MINER_INPUTS_INCOMPLETE','MINER_CONDITIONS_MISSING_OR_CHANGED','MINER_FEATURE_VINTAGE','MINER_OPENING_VINTAGE'):
                 retry47.add(k[0][0])
+                if _r54_enabled():repair54[k].add(key)
         report['r47_retry_games']=len(retry47)
+        if _r54_enabled():report['r54_repair_scope']={'exact_quote_sides':len(repair54),'rule_quote_targets':sum(map(len,repair54.values())),'games':len(retry47)}
     if not changed and not retry47:return fresh_records(at),[],report
     # In the worker path the verified feature snapshots are supplied by the
     # current invocation; the job passes the very same audited inputs.
@@ -12388,13 +12453,13 @@ def _v55_r40_reexecute(boards,features,events,fresh,raw,matched,*,bq,gcs,models,
     def run(name,fn):
         try:
             rows,audit=fn();new.extend(rows)
-            report['producers'][name]={'status':audit.get('status'),'returned_events':len(rows),'details':{k:audit[k] for k in ('by_market','by_brain','directional_holds','error','reason','paired_quote_audit',* (('execution_rules','research_rules','saved_expert_catalog','cfbd_bigal_inputs','pathi_recorded_openers','expert_feature_hold','r26h_qb_archive_priors','qualification_lookup') if _v55_r41_enabled() else ())) if k in audit}}
+            report['producers'][name]={'status':audit.get('status'),'returned_events':len(rows),'details':{k:audit[k] for k in ('by_market','by_brain','directional_holds','error','reason','paired_quote_audit','r54_input_recording',* (('execution_rules','research_rules','saved_expert_catalog','cfbd_bigal_inputs','pathi_recorded_openers','expert_feature_hold','r26h_qb_archive_priors','qualification_lookup') if _v55_r41_enabled() else ())) if k in audit}}
         except Exception as exc:report['producers'][name]={'status':'HOLD_NATIVE_PRODUCER_EXCEPTION','error':type(exc).__name__+':'+str(exc)[:300]}
     if retry47-changed_games:
         retry_board=pd.DataFrame([normalized[g] for g in sorted(retry47-changed_games) if g in normalized])
         retry_quotes=[q for q in fresh if q['game_id'] in retry47-changed_games]
         if not retry_board.empty and retry_quotes:
-            run('R47_MINER_INPUT_REPLAY',lambda:produce_v55_library_signals(retry_board,list(features),retry_quotes,storage_client=gcs,bucket=bucket,bq_client=bq,horizon_days=14,now=datetime.now(timezone.utc)))
+            run('R47_MINER_INPUT_REPLAY',lambda:produce_v55_library_signals(retry_board,list(features),retry_quotes,storage_client=gcs,bucket=bucket,bq_client=bq,horizon_days=14,now=datetime.now(timezone.utc),**({'receipt_repair_targets':repair54} if _r54_enabled() else {})))
         if not changed:
             final=datetime.now(timezone.utc)
             accepted,holds=_v55_r40_verify_new_events(new,fresh,gcs,final)
@@ -12416,7 +12481,7 @@ def _v55_r40_reexecute(boards,features,events,fresh,raw,matched,*,bq,gcs,models,
     # Include the other current markets for cross-market features; final readback
     # selects only exact eligible pairs. No re-discovery or historical replay.
     miner_quotes=[q for q in fresh if q['game_id'] in changed_games]
-    run('SYSTEM_MINER',lambda:produce_v55_library_signals(board,list(features),miner_quotes,storage_client=gcs,bucket=bucket,bq_client=bq,horizon_days=14,now=datetime.now(timezone.utc)))
+    run('SYSTEM_MINER',lambda:produce_v55_library_signals(board,list(features),miner_quotes,storage_client=gcs,bucket=bucket,bq_client=bq,horizon_days=14,now=datetime.now(timezone.utc),**({'receipt_repair_targets':repair54} if _r54_enabled() else {})))
     if models and manifest:
         def market_rich():
             stamp=datetime.now(timezone.utc); holds=Counter(); generated=[]; context=v55_live_market_rich_quote_features(fresh,now=stamp)
@@ -12662,6 +12727,23 @@ def _v55_r33_source_facts(key,h,r,link,index):
     return out
 
 
+def _r54_reuse_native_proof(key,h,r,link,index,facts):
+    # The archived R26H review explicitly declares incomplete original selection
+    # and feature vintage. Only a complete, exact, scope-checked original proof
+    # can satisfy those existing requirements, not a report name or a count.
+    if not _r54_enabled():return
+    _,_,_,selection=index
+    if not any(d.get('scope',{}).get('miner_library_sha256')==r.get('library_sha256')
+               and (((d.get('original_selection_summary') or {}).get('complete_original_discovery_universe_certified') is True
+                     and (d.get('methodology') or {}).get('multiple_testing_certified') is True)
+                    or (d.get('methodology') or {}).get('historical_vintage_certified') is True)
+               for _,d in selection):return
+    native=_v55_r32_native_facts(key,h,r,link,index)
+    for f in ('selection_control','pregame_feature_lineage'):
+        if native.get(f) is True and native.get('sources',{}).get(f):
+            facts[f]=True;facts['sources'][f]=native['sources'][f]
+
+
 def _v55_r33_price_coverage(history,regrow,price_rows):
     """Enumerate every exact side/line stratum, including incomplete ones.
     No outcome-based filtering and no invented historical odds.
@@ -12804,6 +12886,7 @@ def _v55_r32_compile_systems(histories, verified, bundle, documents, receipts, r
             by_family[origin[0]]['systems']+=1
             summary['HISTORICAL_SAMPLE_NOT_AVAILABLE']+=1;continue
         facts=(_v55_r33_source_facts if _v55_r33_enabled() else _v55_r32_native_facts)(key,h,r,links.get(key,{}),index)
+        if key not in blocked:_r54_reuse_native_proof(key,h,r,links.get(key,{}),index,facts)
         if _v55_r43_enabled() and key not in blocked:
             _v55_r43_facts(key,facts,r43_audits.get(key,{}),field_sources.get(key),receipts)
         if _r49_enabled():
@@ -13558,7 +13641,7 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
                 if system.get('statistical_pass') and system.get('source_diagnostics',{}).get('r50')}
             direct_status['r50_sources']=(q.get('r32_direct_systems') or {}).get('r50_sources',{})
         if _r48_enabled():direct_status['r48_pin']=_R48_DIGEST
-        direct_status['revision']='R53' if _r53_enabled() else 'R52' if _r52_enabled() else 'R51' if _r51_enabled() else 'R50' if _r50_enabled() else 'R49' if _r49_enabled() else 'R48' if _r48_enabled() else 'R47' if _r47_enabled() else 'R46'
+        direct_status['revision']='R54' if _r54_enabled() else 'R53' if _r53_enabled() else 'R52' if _r52_enabled() else 'R51' if _r51_enabled() else 'R50' if _r50_enabled() else 'R49' if _r49_enabled() else 'R48' if _r48_enabled() else 'R47' if _r47_enabled() else 'R46'
         if direct_status.get('status')=='PASS_DIRECT_DECISION_TEST':
             families,scenarios=_v55_r46_report(reg,direct_systems,events,fresh,out)
             additional=_r46_supplement(reg,events,lookup_shadow,at)
@@ -13626,6 +13709,7 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
                 bucket[r['link']]=bucket.get(r['link'],0)+1
                 bucket['expert_replay_rows']=bucket.get('expert_replay_rows',0)+sum(r['expert_retrospective_wlp'] or [])
             direct_status.update(r46_by_brain=families,r46_scenarios=scenarios,r46_unpaired=additional,r46_pin=_R46_PIN)
+            if _r54_enabled():direct_status['r54_proof_worklist']=_r54_proof_worklist(scenarios,direct_systems)
             direct_status['r46_model_returns']={k:_v55_r46_model_return(r) for k,r in reg['systems'].items()
                 if k.split('|')[0] in V55_FORECAST_ONLY_BRAINS and r.get('recipe_sha256') and r.get('market') in ('spreads','totals')}
             print(('[NCAAF-V55-R51-SCENARIOS] ' if _r51_enabled() else '[NCAAF-V55-R50-SCENARIOS] ' if _r50_enabled() else '[NCAAF-V55-R49-SCENARIOS] ' if _r49_enabled() else '[NCAAF-V55-R48-SCENARIOS] ' if _r48_enabled() else '[NCAAF-V55-R47-SCENARIOS] ' if _r47_enabled() else '[NCAAF-V55-R46-SCENARIOS] ')+json.dumps(families,sort_keys=True),flush=True)
@@ -18508,6 +18592,7 @@ def _v55_r33_history_cache(gcs,bucket,registry,histories,verified,bundle,documen
     if _r50_enabled():scope.update(paired_opener_digest=_R50_OPEN_PIN)
     if _r51_enabled():scope.update(r51_original=_R51_BASE)
     if _r53_enabled():scope.update(r53_definition_archive=_R46_PIN,r53_schema='R53_FROZEN_SAMPLE_BINDING_V1')
+    if _r54_enabled():scope.update(r54_proof_route='STRICT_EXISTING_NATIVE_PROOF_V1')
     if _r49_enabled():scope.update(schema='V55_R49_PREGAME_V1',basis=_R49_BASIS,policy_history=_R49_HISTORY)
     if _v55_r46_enabled():scope['r46_recipe_sha256']=sha(recipe46 or {})
     # Canonicalize tuple/list types before comparing serialized cache scope.
@@ -19459,9 +19544,9 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
                 r32_direct_audit['r41_initial_exact_captures_by_family']={f:exact_counts.get(f,0) for f in sorted(BRAINS)}
             log_direct={k:v for k,v in r32_direct_audit.items() if k!='test_decisions'}
             if _v55_r40_enabled():
-                log_direct['revision']='R53' if _r53_enabled() else 'R52' if _r52_enabled() else 'R51' if _r51_enabled() else 'R50' if _r50_enabled() else 'R49' if _r49_enabled() else 'R48' if _r48_enabled() else 'R47' if _r47_enabled() else 'R46' if _v55_r46_enabled() else 'R44' if _v55_r44_enabled() else 'R43' if _v55_r43_enabled() else 'R42' if _v55_r42_enabled() else 'R41' if _v55_r41_enabled() else 'R40';log_direct['r39_final_quote_recheck']={k:v for k,v in log_direct.get('r39_final_quote_recheck',{}).items() if k!='r40_raw_price_rows'}
+                log_direct['revision']='R54' if _r54_enabled() else 'R53' if _r53_enabled() else 'R52' if _r52_enabled() else 'R51' if _r51_enabled() else 'R50' if _r50_enabled() else 'R49' if _r49_enabled() else 'R48' if _r48_enabled() else 'R47' if _r47_enabled() else 'R46' if _v55_r46_enabled() else 'R44' if _v55_r44_enabled() else 'R43' if _v55_r43_enabled() else 'R42' if _v55_r42_enabled() else 'R41' if _v55_r41_enabled() else 'R40';log_direct['r39_final_quote_recheck']={k:v for k,v in log_direct.get('r39_final_quote_recheck',{}).items() if k!='r40_raw_price_rows'}
             if _v55_r41_enabled():log_direct=_v55_r41_compact_decision(log_direct)
-            print(('[NCAAF-V55-R53-AUDIT-DECISION] ' if _r53_enabled() else '[NCAAF-V55-R52-AUDIT-DECISION] ' if _r52_enabled() else '[NCAAF-V55-R51-AUDIT-DECISION] ' if _r51_enabled() else '[NCAAF-V55-R50-AUDIT-DECISION] ' if _r50_enabled() else '[NCAAF-V55-R49-AUDIT-DECISION] ' if _r49_enabled() else '[NCAAF-V55-R48-AUDIT-DECISION] ' if _r48_enabled() else '[NCAAF-V55-R47-AUDIT-DECISION] ' if _r47_enabled() else '[NCAAF-V55-R46-AUDIT-DECISION] ' if _v55_r46_enabled() else '[NCAAF-V55-R44-AUDIT-DECISION] ' if _v55_r44_enabled() else '[NCAAF-V55-R43-AUDIT-DECISION] ' if _v55_r43_enabled() else '[NCAAF-V55-R42-AUDIT-DECISION] ' if _v55_r42_enabled() else '[NCAAF-V55-R41-AUDIT-DECISION] ' if _v55_r41_enabled() else '[NCAAF-V55-R40-AUDIT-DECISION] ' if _v55_r40_enabled() else '[NCAAF-V55-R33-AUDIT-DECISION] ' if _v55_r33_enabled() else '[NCAAF-V55-R32-AUDIT-DECISION] ')+json.dumps(log_direct,sort_keys=True,default=str),flush=True)
+            print(('[NCAAF-V55-R54-AUDIT-DECISION] ' if _r54_enabled() else '[NCAAF-V55-R53-AUDIT-DECISION] ' if _r53_enabled() else '[NCAAF-V55-R52-AUDIT-DECISION] ' if _r52_enabled() else '[NCAAF-V55-R51-AUDIT-DECISION] ' if _r51_enabled() else '[NCAAF-V55-R50-AUDIT-DECISION] ' if _r50_enabled() else '[NCAAF-V55-R49-AUDIT-DECISION] ' if _r49_enabled() else '[NCAAF-V55-R48-AUDIT-DECISION] ' if _r48_enabled() else '[NCAAF-V55-R47-AUDIT-DECISION] ' if _r47_enabled() else '[NCAAF-V55-R46-AUDIT-DECISION] ' if _v55_r46_enabled() else '[NCAAF-V55-R44-AUDIT-DECISION] ' if _v55_r44_enabled() else '[NCAAF-V55-R43-AUDIT-DECISION] ' if _v55_r43_enabled() else '[NCAAF-V55-R42-AUDIT-DECISION] ' if _v55_r42_enabled() else '[NCAAF-V55-R41-AUDIT-DECISION] ' if _v55_r41_enabled() else '[NCAAF-V55-R40-AUDIT-DECISION] ' if _v55_r40_enabled() else '[NCAAF-V55-R33-AUDIT-DECISION] ' if _v55_r33_enabled() else '[NCAAF-V55-R32-AUDIT-DECISION] ')+json.dumps(log_direct,sort_keys=True,default=str),flush=True)
         except Exception as exc:
             r32_direct_audit={'status':'HOLD_R32_AUDIT_DECISION','error':type(exc).__name__+':'+str(exc)[:300],'bet_authority':0}
             print('[NCAAF-V55-R32-AUDIT-DECISION] '+json.dumps(r32_direct_audit,sort_keys=True),flush=True)
