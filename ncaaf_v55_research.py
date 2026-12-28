@@ -1759,7 +1759,14 @@ def publish_v55_frozen_qualification(report, *, storage_client=None,
         client.bucket(bucket).blob(key).upload_from_string(body,content_type='application/json')
     else:
         _v55_r7_write_immutable(client,bucket,key,body,'application/json')
-    return {'status':report['status'],'uri':uri,'sha256':hashlib.sha256(body).hexdigest(),
+    canonical_write={'status':'DISABLED'}
+    if key==V55_QUALIFICATION_BLOB and os.getenv('NCAAF_V55_R64_RESEARCH_WRITE')=='1':
+        try:
+            import ncaaf_v55_r64 as r64
+            canonical_write=r64.update_current(client,bucket,lambda d:r64.attach_qualification(d,report,hashlib.sha256(body).hexdigest()))
+        except Exception as exc:
+            canonical_write={'status':'CANONICAL_WRITE_HOLD','error':type(exc).__name__+':'+str(exc)[:200]}
+    return {'r64_canonical_write':canonical_write,'status':report['status'],'uri':uri,'sha256':hashlib.sha256(body).hexdigest(),
             'candidate_systems':report['candidate_system_count'],
             'qualified_systems':len(report['systems']),
             'historical_screen_pass_systems_count':len(report.get('historical_screen_pass_systems') or []),
