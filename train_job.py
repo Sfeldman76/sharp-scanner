@@ -452,6 +452,7 @@ def _v55_live_audit_run(*, out, manifest_uri, bucket,
             'scoring':{},'status':'INCOMPLETE'}
     errors=[]
     r70_live=backend._r70_enabled()
+    miner_context={} if backend._r71_enabled() else None
     started_at=__import__('time').perf_counter()
     def stage(name, func):
         started=__import__('time').perf_counter()
@@ -659,7 +660,7 @@ def _v55_live_audit_run(*, out, manifest_uri, bucket,
         if capture_producer:
             library_run=stage('published_miner_library',lambda:backend.produce_v55_library_signals(
                 board,inputs,pair_ok,storage_client=gcs,bucket=bucket,
-                bq_client=bq,horizon_days=horizon_days,now=datetime.now(timezone.utc)))
+                bq_client=bq,horizon_days=horizon_days,now=datetime.now(timezone.utc),miner_context=miner_context))
             if library_run is not None:
                 library_signals,library_audit=library_run
                 result['stages']['published_miner_library'].update(library_audit)
@@ -710,7 +711,7 @@ def _v55_live_audit_run(*, out, manifest_uri, bucket,
     if inputs and qrows and specs and manifest is not None:
         shadow=stage('existing_backend_score_snapshot',lambda:backend.score_snapshot(
             specs,manifest,inputs,qrows,signals,now=scoring_time,
-            **({'initial_miner_pairs':result['stages'].get('published_miner_library',{}).get('r70_selected_miner_pairs',{})} if r70_live else {})))
+            **({'initial_miner_pairs':result['stages'].get('published_miner_library',{}).get('r70_selected_miner_pairs',{}),'miner_context':miner_context} if r70_live else {})))
         if shadow is not None:
             result['scoring']={k:v for k,v in shadow.items() if k!='records'}
             rows=shadow.get('records',[])
@@ -832,11 +833,19 @@ def _v55_ensure_current_cfbd(*, sport, market, log_func, bucket):
     dataset = os.getenv("NCAAF_V55_SOURCE_DATASET", "sharp_data")
     bq = bigquery.Client(project=project)
     gcs = storage.Client(project=project)
-    result = loader.ensure_current_season_refresh(
-        season=season, project=project, dataset=dataset, bq_client=bq,
-        storage_client=gcs, bucket=bucket, max_age_hours=max_age,
-        force=os.getenv("NCAAF_CFBD_FORCE_REFRESH", "0").strip().lower() in ("1", "true", "yes", "on"),
-    )
+    for attempt in range(3 if r70_live and os.getenv("NCAAF_V55_R71_ENABLED")=="1" else 1):
+        try:
+            result = loader.ensure_current_season_refresh(
+                season=season, project=project, dataset=dataset, bq_client=bq,
+                storage_client=gcs, bucket=bucket, max_age_hours=max_age,
+                force=os.getenv("NCAAF_CFBD_FORCE_REFRESH", "0").strip().lower() in ("1", "true", "yes", "on"),
+            )
+            break
+        except RuntimeError as exc:
+            if str(exc)!="CFBD_REFRESH_ALREADY_RUNNING__RETRY_AFTER_CURRENT_LEASE" or not r70_live or os.getenv("NCAAF_V55_R71_ENABLED")!="1" or attempt==2:
+                raise
+            log_func("[NCAAF-V55-R71-CFBD] Existing refresh lease; waiting 30 seconds for verified freshness. No lease mutation.")
+            __import__('time').sleep(30)
     log_func("[NCAAF-CFBD-FRESHNESS] " + json.dumps(result, sort_keys=True, default=str))
     if result.get("status") not in ("PASS_ALREADY_FRESH", "PASS_REFRESHED"):
         raise RuntimeError("NCAAF_CFBD_REFRESH_NOT_VERIFIED:" + str(result.get("status")))
