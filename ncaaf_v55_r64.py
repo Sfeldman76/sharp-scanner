@@ -252,6 +252,18 @@ def _pathi_fields(evaluator):
             return ast.literal_eval(n.value)
     raise ValueError('R64_PATHI_PROVIDER_FIELDS_MISSING')
 
+def _r72_pathi_fields(evaluator,memo):
+    if memo is None or memo.get('provider') is not evaluator:return _pathi_fields(evaluator)
+    if 'pathi_fields' not in memo:memo['pathi_fields']=_pathi_fields(evaluator)
+    return memo['pathi_fields']
+
+
+def _r72_provider_sha(evaluator,memo):
+    if memo is None or memo.get('provider') is not evaluator:return provider_sha(evaluator)
+    if 'provider_sha256' not in memo:memo['provider_sha256']=provider_sha(evaluator)
+    return memo['provider_sha256']
+
+
 def _present(row,aliases,text=False):
     for f in aliases:
         v=row.get(f)
@@ -264,30 +276,32 @@ def _present(row,aliases,text=False):
             except (TypeError,ValueError):pass
     return None
 
-def r66_possible(row,atoms,evaluator):
+def r66_possible(row,atoms,evaluator,*,pathi_fields=None):
     # No complete true conjunction is possible if either required source
     # field group is missing. Conservative precheck, only for new candidates.
     for a in atoms:
         if a in ('EXPERT_PATHI_ANY','EXPERT_PATHI_MULTI_2PLUS'):
             # Reuse the same explicit threshold and input fields as states().
-            vals=[float(row[f]) for f in _pathi_fields(evaluator) if _present(row,(f,)) and float(row[f]) in (0,1)]
+            fields=pathi_fields if pathi_fields is not None else _pathi_fields(evaluator)
+            vals=[float(row[f]) for f in fields if _present(row,(f,)) and float(row[f]) in (0,1)]
             threshold=1 if a=='EXPERT_PATHI_ANY' else 2
-            if sum(vals)<threshold and len(vals)!=len(_pathi_fields(evaluator)):return False
+            if sum(vals)<threshold and len(vals)!=len(fields):return False
             continue
         groups=FIELDS.get(a) or TEXT_FIELDS.get(a) or r66_field_groups(a)
         if not groups or any(_present(row,g,a in TEXT_FIELDS) is None for g in groups):return False
     return True
 
-def states(row,market,atoms,evaluator):
+def states(row,market,atoms,evaluator,*,memo=None,memo_stats=None):
     """Replay only actual row evidence with provider; unknown is never false."""
     import pandas as pd
     from ncaaf_v55_r66 import enabled as r66_enabled
     evidence={};reviewed=set();pathi_atoms={'EXPERT_PATHI_ANY','EXPERT_PATHI_MULTI_2PLUS'}
     for a in atoms:
         if a in pathi_atoms:
-            vals={f:float(row[f]) for f in _pathi_fields(evaluator) if _present(row,(f,)) and float(row[f]) in (0,1)}
+            fields=_r72_pathi_fields(evaluator,memo)
+            vals={f:float(row[f]) for f in fields if _present(row,(f,)) and float(row[f]) in (0,1)}
             threshold=1 if a=='EXPERT_PATHI_ANY' else 2
-            if sum(vals.values())>=threshold or len(vals)==len(_pathi_fields(evaluator)):reviewed.add(a);evidence.update(vals)
+            if sum(vals.values())>=threshold or len(vals)==len(fields):reviewed.add(a);evidence.update(vals)
             continue
         groups=FIELDS.get(a) or TEXT_FIELDS.get(a) or (r66_field_groups(a) if r66_enabled() else None)
         if not groups:continue
@@ -296,18 +310,34 @@ def states(row,market,atoms,evaluator):
             if a in ('HOME','ROAD') and selected[0][1] not in (0,1):continue
             reviewed.add(a);evidence.update(selected)
     if not evidence:return {},{}
+    key=None
+    if memo is not None and memo.get('provider') is evaluator:
+        # The original evaluator receives this exact one-row DataFrame.
+        # Include observed column order, type, and full float representation.
+        # No union of columns, approximate buckets, or missing->false conversion.
+        key=(market,tuple((k,'float',v.hex()) if isinstance(v,float) else (k,'str',v) for k,v in evidence.items()))
+        evaluated=memo['evaluated'].get(key)
+        if evaluated is not None:
+            if memo_stats is not None:memo_stats['exact_hits']+=1
+            return {a:evaluated[a] for a in reviewed if a in evaluated},evidence
+    import time
+    started=time.perf_counter()
     evaluated={a['name']:bool(a['mask'][0]) for a in evaluator(pd.DataFrame([evidence]),for_live=True,market=market,enforce_support_floor=False)}
+    if memo_stats is not None:
+        memo_stats['provider_calls']+=1
+        memo_stats['provider_seconds']+=time.perf_counter()-started
+    if key is not None and len(memo['evaluated'])<4096:memo['evaluated'][key]=evaluated
     return {a:evaluated[a] for a in reviewed if a in evaluated},evidence
 
-def evaluate_pair(rule,home,away,evaluator):
+def evaluate_pair(rule,home,away,evaluator,*,memo=None,memo_stats=None):
     import ncaaf_v55_research as research
     from ncaaf_v55_research import v55_r26i_vote,v55_r26i_rule_state
-    h,he=states(home,rule['market'],rule['atoms'],evaluator);a,ae=states(away,rule['market'],rule['atoms'],evaluator)
+    h,he=states(home,rule['market'],rule['atoms'],evaluator,memo=memo,memo_stats=memo_stats);a,ae=states(away,rule['market'],rule['atoms'],evaluator,memo=memo,memo_stats=memo_stats)
     hs,as_=v55_r26i_rule_state(h,rule),v55_r26i_rule_state(a,rule)
     status,side=v55_r26i_vote(rule['market'],rule['direction'],hs,as_)
     return dict(status=status,side=side,home_state=hs,away_state=as_,home_inputs=he,away_inputs=ae,home_atoms=h,away_atoms=a)
 
-def native_events(reg,home,away,market,sides,source_time,at,evaluator,*,pt_ref=None,coverage=None):
+def native_events(reg,home,away,market,sides,source_time,at,evaluator,*,pt_ref=None,coverage=None,memo=None,memo_stats=None):
     """Original selection is recorded, never converted to a priced bet here."""
     import ncaaf_v55_backend as b
     events=[];counts=Counter()
@@ -326,6 +356,17 @@ def native_events(reg,home,away,market,sides,source_time,at,evaluator,*,pt_ref=N
             away[field.removesuffix('__ROAD_SIDE')]=value
     from ncaaf_v55_r66 import native_catalog_enabled
     expanded=native_catalog_enabled(reg)
+    # Identical atom presence checks are pure for this fixed pair.
+    possible_cache={}
+    def possible(row,atoms):
+        if memo is None:return r66_possible(row,atoms,evaluator)
+        for atom in atoms:
+            key=(id(row),atom)
+            if key not in possible_cache:
+                fields=_r72_pathi_fields(evaluator,memo) if atom in ('EXPERT_PATHI_ANY','EXPERT_PATHI_MULTI_2PLUS') else None
+                possible_cache[key]=r66_possible(row,[atom],evaluator,pathi_fields=fields)
+            if not possible_cache[key]:return False
+        return True
     for sid,rule in reg.get('r64_native_records',{}).items():
         if rule['market']!=market or (not expanded and rule['research_disposition']!='ORIGINAL_RESEARCH_PLAY'):continue
         def mark(state):
@@ -350,14 +391,14 @@ def native_events(reg,home,away,market,sides,source_time,at,evaluator,*,pt_ref=N
                 mark('PORTAL_SHADOW_HOLD');continue
             if any(a.startswith('ATS_') for a in atoms) and any(r.get('CFBD_Prior_ATS_Archive_Reference_Used') for r in (home,away)):
                 mark('PRIOR_ATS_SOURCE_HOLD');continue
-            if expanded and rule['research_disposition']!='ORIGINAL_RESEARCH_PLAY' and not (r66_possible(home,atoms,evaluator) or r66_possible(away,atoms,evaluator)):
+            if expanded and rule['research_disposition']!='ORIGINAL_RESEARCH_PLAY' and not (possible(home,atoms) or possible(away,atoms)):
                 mark('MISSING_REQUIRED_INPUT_PRECHECK')
                 if coverage is not None:
                     for atom in atoms:
-                        if not r66_possible(home,[atom],evaluator):coverage[sid]['missing_home:'+atom]+=1
-                        if not r66_possible(away,[atom],evaluator):coverage[sid]['missing_away:'+atom]+=1
+                        if not possible(home,[atom]):coverage[sid]['missing_home:'+atom]+=1
+                        if not possible(away,[atom]):coverage[sid]['missing_away:'+atom]+=1
                 continue
-            result=evaluate_pair(rule,home,away,evaluator);mark(result['status'])
+            result=evaluate_pair(rule,home,away,evaluator,**({'memo':memo,'memo_stats':memo_stats} if memo is not None else {}));mark(result['status'])
             if coverage is not None:
                 for atom in atoms:
                     if atom not in result['home_atoms']:coverage[sid]['provider_unknown_home:'+atom]+=1
@@ -367,7 +408,7 @@ def native_events(reg,home,away,market,sides,source_time,at,evaluator,*,pt_ref=N
             if not q:mark('NO_PAIRED_QUOTE');continue
             qt=b.clock(q['quote_observed_at_utc']);kick=b.clock(q['kickoff_utc'])
             if not qt or not kick or not qt<=at<kick or at-qt>b.timedelta(minutes=b._v55_direct_quote_minutes()):mark('QUOTE_TIME_HOLD');continue
-            receipt={**result,'provider_sha256':provider_sha(evaluator),'source_sha256':rule['source_sha256'],
+            receipt={**result,'provider_sha256':_r72_provider_sha(evaluator,memo),'source_sha256':rule['source_sha256'],
                      'feature_asof_utc':source_time.isoformat(),'evaluated_at_utc':at.isoformat(),'pt_ref':pt_ref}
             fields={k:q[k] for k in ('game_id','market','side','book','line','odds','quote_observed_at_utc','kickoff_utc')}
             cid=b.sha([PRODUCER,sid,rule['definition_sha256'],fields,receipt])

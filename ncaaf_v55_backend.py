@@ -5834,6 +5834,34 @@ def _r71_enabled():
     return os.getenv('NCAAF_V55_R71_ENABLED')=='1' and _r70_enabled()
 
 
+def _r72_enabled():
+    return os.getenv('NCAAF_V55_R72_ENABLED')=='1' and _r71_enabled()
+
+
+def _r72_context_fixtures(fixtures,features,pairs,at):
+    # Prepare every attested future fixture, even without a current quote.
+    # Never omit a requested game: a malformed requested identity uses the
+    # unchanged R71 fail-closed/rebuild path.
+    selected={gid:fixtures[gid] for gid,_ in pairs}
+    for gid,fixture in fixtures.items():
+        if gid not in selected and _r71_context_key(fixtures,features,{(gid,'context'):None},at):
+            selected[gid]=fixture
+    return selected
+
+
+def _r72_native_shared_conference(home,away,hp,ap):
+    """Only a source-attested symmetric flag; labels alone are insufficient."""
+    vals={num(r.get('CFBD_Same_Conference')) for r in (hp,ap,home,away)}
+    vals.discard(None)
+    labels=[s(home.get(k)).strip() for k in ('Conference','Opponent_Conference')]
+    if len(vals)==1 and all(labels) and labels[0].lower() not in ('unknown','nan','none') and labels[1].lower() not in ('unknown','nan','none'):
+        val=next(iter(vals))
+        if val in (0,1) and val==int(labels[0].casefold()==labels[1].casefold()):
+            for r in (home,away):r['CFBD_Same_Conference']=val
+            return True
+    return False
+
+
 def _r71_context_key(fixtures,features,pairs,at):
     """Bind every requested game to identical verified forward inputs.
     No market line/odds enters the reusable team-history context.
@@ -6058,14 +6086,38 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
     recorded_first_opening_references={}
     r71_started=__import__('time').perf_counter()
     r71_on=_r71_enabled() and isinstance(miner_context,dict)
+    r72_on=_r72_enabled() and r71_on
+    context_fixtures=_r72_context_fixtures(fixtures,features,pairs,at) if r72_on else {gid:fixtures[gid] for gid,_ in pairs}
     r71_key=_r71_context_key(fixtures,features,pairs,at) if r71_on else None
+    build_key=_r71_context_key(context_fixtures,features,{(g,'context'):None for g in context_fixtures},at) if r72_on else r71_key
+    r72_eval_stats=Counter()
+    r72_memo=None
     r71_namespace=(bucket,digest,os.getenv('NCAAF_V55_R68_DATABASE_SHA256'),getattr(bq_client,'project',None))
+    if r72_on:
+        # Same verified provider object, library/database and warehouse namespace;
+        # no cache across independently launched jobs. Exact evidence only.
+        memo=miner_context.get('r72_native_memo')
+        if not isinstance(memo,dict) or memo.get('namespace')!=r71_namespace or memo.get('provider') is not evaluate_atoms:
+            memo={'namespace':r71_namespace,'provider':evaluate_atoms,'evaluated':{}}
+            miner_context['r72_native_memo']=memo
+        r72_memo=memo
     r71_source_seconds={}
     def timed(fn,*args,**kwargs):
         started=__import__('time').perf_counter()
         try:return fn(*args,**kwargs)
         finally:r71_source_seconds[getattr(fn,'__name__',type(fn).__name__)]=round(__import__('time').perf_counter()-started,3)
     hit=_r71_get_context(miner_context,r71_key,at,r71_namespace) if r71_on else None
+    r72_cache_diagnostic={}
+    if r72_on:
+        previous=miner_context.get('snapshot') or {}
+        previous_key=previous.get('key') or {}
+        r72_cache_diagnostic={'prior_prepared_games':len(previous_key),'requested_games':len(r71_key or {}),
+            'new_game_ids':sorted(set(r71_key or {})-set(previous_key)),
+            'changed_game_ids':sorted(g for g,v in (r71_key or {}).items() if g in previous_key and previous_key[g]!=v),
+            'namespace_match':previous.get('namespace')==r71_namespace,
+            'invalid_requested_identity':r71_key is None,
+            'previous_context_age_seconds':(at-previous['at']).total_seconds() if previous.get('at') else None,
+            'previous_games_started':sum(v[4]<=at for v in previous_key.values())}
     if hit:
         values,shared_audit,context_at=hit
         audit.update(shared_audit)
@@ -6108,8 +6160,8 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
         audit['ypp_inputs']={'status':'NOT_EVALUATED','games_with_fields':0}
         audit['box_score_version_capture']={'status':'NOT_EVALUATED'}
         audit['cfbd_schedule_classifications']={'status':'NOT_EVALUATED'}
-        if bq_client is not None and pairs:
-            relevant={gid:fixtures[gid] for gid,_ in pairs}
+        if bq_client is not None and context_fixtures:
+            relevant=context_fixtures
             seasons={int(season) for r in relevant.values() if (season:=num(r.get('Season'))) is not None
                      and season==int(season)}
             if seasons:
@@ -6217,15 +6269,15 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                         audit['ypp_inputs']={'status':'HOLD_CFBD_BOX_SCORE_INPUTS',
                             'error':type(exc).__name__+':'+str(exc)[:240],'games_with_fields':0}
         r26h_qb={}
-        if bq_client is not None and pairs:
+        if bq_client is not None and context_fixtures:
             try:
-                relevant={gid:fixtures[gid] for gid,_ in pairs}
+                relevant=context_fixtures
                 seasons={int(y) for f in relevant.values() if (y:=num(f.get('Season'))) is not None and y==int(y)}
                 r26h_qb,audit['r26h_qb_archive_priors']=timed(_v55_r26h_read_qb_archive,bq_client,relevant,features,seasons,at,**({'complete':complete_sources} if _v55_r43_enabled() else {}))
             except Exception as exc:audit['r26h_qb_archive_priors']={'status':'HOLD_R26H_QB_ARCHIVE','error':type(exc).__name__+':'+str(exc)[:240],'bet_authority':0}
-        if bq_client is not None and pairs:
+        if bq_client is not None and context_fixtures:
             try:
-                relevant={gid:fixtures[gid] for gid,_ in pairs}
+                relevant=context_fixtures
                 seasons={int(y) for f in relevant.values()
                          if (y:=num(f.get('Season'))) is not None and y==int(y)}
                 prior_market_fields,audit['prior_market_history']=timed(_v55_miner_prior_market_context,
@@ -6233,28 +6285,30 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
             except Exception as exc:
                 audit['prior_market_history']={'status':'HOLD_HISTORICAL_SOURCE',
                     'error':type(exc).__name__+':'+str(exc)[:240]}
-        if pairs and any(any(term in atom for term in ('RIVALRY','H2H','REVENGE','LAST_MATCHUP'))
+        if context_fixtures and any(any(term in atom for term in ('RIVALRY','H2H','REVENGE','LAST_MATCHUP'))
                          for r in rules for atom in r['atoms']):
             try:
                 prior_meetings=timed(_v55_miner_prior_meetings,storage_client,bucket,teams)
                 audit['rivalry_history']={'status':'READ','pairs_in_source':len(prior_meetings)}
                 if bq_client is not None:
                     try:
-                        prior_meetings,audit['r26e_raw_meeting_recovery']=timed(_v55_r26e_expand_prior_meetings,bq_client,prior_meetings,{gid:fixtures[gid] for gid,_ in pairs},at)
+                        prior_meetings,audit['r26e_raw_meeting_recovery']=timed(_v55_r26e_expand_prior_meetings,bq_client,prior_meetings,context_fixtures,at)
                     except Exception as exc:audit['r26e_raw_meeting_recovery']={'status':'HOLD_CFBD_RAW_MEETINGS','error':type(exc).__name__+':'+str(exc)[:180]}
             except Exception as exc:
                 audit['rivalry_history']={'status':'HOLD_CFBD_MEETING_HISTORY',
                                           'error':type(exc).__name__+':'+str(exc)[:240]}
         context_at=at
-        if r71_on and r71_key:
+        if r71_on and build_key:
             values={'prior_market_fields':prior_market_fields,'score_fields':score_fields,'ypp_fields':ypp_fields,'ypp_provenance':ypp_provenance,'schedule_context':schedule_context,'travel_fields':travel_fields,'returning_fields':returning_fields,'static_prior_fields':static_prior_fields,'raw_elo_fields':raw_elo_fields,'coherent_portal':coherent_portal,'complete_sources':bool(complete_sources),'teams':teams,'held_teams':held_teams,'prior_meetings':prior_meetings,'r26h_qb':r26h_qb}
-            _r71_save_context(miner_context,r71_key,at,r71_namespace,values,
+            _r71_save_context(miner_context,build_key,at,r71_namespace,values,
                               {k:v for k,v in audit.items() if k not in before_keys})
     if r71_on:
         audit['r71_team_context']={'status':'REUSED' if hit else 'BUILT' if r71_key else 'BUILT_UNCACHEABLE_FIXTURE',
             'seconds':round(__import__('time').perf_counter()-r71_started,3),
-            'source_at_utc':context_at.isoformat(),'games':len(r71_key or {}),'source_seconds':r71_source_seconds}
+            'source_at_utc':context_at.isoformat(),'games':len(r71_key or {}),'prepared_games':len((miner_context.get('snapshot') or {}).get('key') or {}) if hit else len(build_key or {}),'source_seconds':r71_source_seconds}
+        if r72_on:audit['r71_team_context']['r72_reuse_diagnostics']=r72_cache_diagnostic
         print('[NCAAF-V55-R71-CONTEXT] '+json.dumps(audit['r71_team_context'],sort_keys=True),flush=True)
+    r72_after_context=__import__("time").perf_counter()
     rivalry_games=set()
     recovered_fields=defaultdict(set)
     alternate_opening_games=set()
@@ -6267,6 +6321,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
         except Exception as exc:
             audit['opening_quotes']={'status':'OPENING_QUOTE_SOURCE_ERROR',
                                      'error':type(exc).__name__+':'+str(exc)[:200]}
+    r72_after_openers=__import__("time").perf_counter()
     opening_totals=_v55_miner_alternate_opening_totals(books,openers)
     alternate_total_games=set()
     alternate_cross_market_games=set()
@@ -6305,6 +6360,8 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
     except ImportError as exc:
         pathi_generator=None
         audit['pathi_input_hold']=type(exc).__name__+':'+str(exc)[:240]
+    r72_rule_start=__import__("time").perf_counter()
+    r72_pt_by_game={}
     for mkt in counts:
         market_rules=[r for r in rules if r['market']==mkt]
         market_atoms={name for rule in market_rules for name in rule['atoms']}
@@ -6511,6 +6568,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                 if expert_refs:
                     row.update(dict.fromkeys(expert_refs,1))
                     supported_expert_games.add(gid)
+                if r72_on:r72_pt_by_game[gid]={'matched_forecast':gid in pt_rows,'verified_opener':num(row.get('Opening_Spread')) is not None,'frozen_fields':0}
                 if gid in pt_rows:
                     opening=num(row.get('Opening_Spread'))
                     if opening is not None:
@@ -6519,6 +6577,8 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                     pt_component_coverage.update(name for name in pt_weights if num(forecast.get(name)) is not None)
                     fields=_v55_miner_pt_fields(forecast,opening,pt_weights)
                     pt_full_five+=int('_V212_PT_COMPONENT_STD' in fields)
+                    if r72_on:
+                        r72_pt_by_game[gid].update(frozen_fields=len(fields),source_ref=ref,finite_components=sum(num(forecast.get(name)) is not None for name in pt_weights))
                     if fields:
                         row.update(fields)
                         pt_games.add(gid)
@@ -6805,7 +6865,14 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                                 native_counts['R71_VERIFIED_CONFERENCE_PAIR']+=1
                             native_counts.update({'R71_SOURCE_'+k:v for k,v in
                                 _r71_native_pair_history(*native_rows,fixture,canonical_id,kickoff,at,prior_meetings,ypp_fields.get(gid,{})).items()})
-                        events64,counts64=r64.native_events(native_reg,*native_rows,mkt,sides,source_time,at,evaluate_atoms,pt_ref=pt_ref,coverage=native_coverage)
+                        if r72_on:
+                            if _r72_native_shared_conference(*native_rows,hp,ap):native_counts['R72_ATTESTED_SYMMETRIC_CONFERENCE']+=1
+                            for rr,key in zip(native_rows,(home_key,away_key)):
+                                val=num(returning_fields.get((season,key)))
+                                if val is not None and num(rr.get('CFBD_Returning_Pct_Receive_PPA')) is None:
+                                    rr['CFBD_Returning_Pct_Receive_PPA']=val
+                                    native_counts['R72_VERIFIED_RETURNING_RECEIVE_PPA']+=1
+                        events64,counts64=r64.native_events(native_reg,*native_rows,mkt,sides,source_time,at,evaluate_atoms,pt_ref=pt_ref,coverage=native_coverage,**({'memo':r72_memo,'memo_stats':r72_eval_stats} if r72_on else {}))
                         native_counts.update(counts64)
                         prepared.extend(e for e in events64 if e['capture_id'] not in prior_ids)
                     else:native_counts['SIDE_INPUT_HOLD']+=1
@@ -6924,7 +6991,18 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
         stats['missing_atoms']=dict(missing)
         stats['rules_by_id']={rid:{**counts,'missing_atoms':dict(rule_missing[rid])}
                               for rid,counts in rule_stats.items()}
+    r72_persist_start=__import__('time').perf_counter()
     captured,capture_audit=persist_v55_prospective_events(prepared,storage_client,bucket,now=at)
+    if r72_on:
+        audit['r72_performance']={'opening_read_seconds':round(r72_after_openers-r72_after_context,3),
+            'market_setup_seconds':round(r72_rule_start-r72_after_openers,3),
+            'rule_loop_seconds':round(r72_persist_start-r72_rule_start,3),
+            'capture_persist_seconds':round(__import__('time').perf_counter()-r72_persist_start,3),
+            'native_memo':dict(r72_eval_stats),'cached_exact_evidence':len(r72_memo['evaluated'])}
+        for row in r72_pt_by_game.values():
+            row['status']='NO_MATCHED_FORECAST' if not row['matched_forecast'] else 'NO_VERIFIED_OPENER' if not row['verified_opener'] else 'NO_FROZEN_FIELDS' if not row['frozen_fields'] else 'FROZEN_FIELDS_PRESENT'
+        audit['r72_pt_by_game']=r72_pt_by_game
+        print('[NCAAF-V55-R72-PERFORMANCE] '+json.dumps(audit['r72_performance'],sort_keys=True),flush=True)
     if _r54_enabled():
         audit['r54_input_recording'].update(new_captures=len(captured),
             receipts_present=sum(_r50_receipt(e)!='NO_ORIGINAL_INPUT_RECEIPT' for e in captured),
@@ -12891,7 +12969,7 @@ def _v55_r40_reexecute(boards,features,events,fresh,raw,matched,*,bq,gcs,models,
         started=__import__('time').perf_counter()
         try:
             rows,audit=fn();new.extend(rows)
-            report['producers'][name]={'status':audit.get('status'),'returned_events':len(rows),'details':{k:audit[k] for k in ('by_market','by_brain','directional_holds','error','reason','paired_quote_audit','r54_input_recording','r69_native_system_coverage','r64_native_counts','r71_team_context',* (('execution_rules','research_rules','saved_expert_catalog','cfbd_bigal_inputs','pathi_recorded_openers','expert_feature_hold','r26h_qb_archive_priors','qualification_lookup') if _v55_r41_enabled() else ())) if k in audit}}
+            report['producers'][name]={'status':audit.get('status'),'returned_events':len(rows),'details':{k:audit[k] for k in ('by_market','by_brain','directional_holds','error','reason','paired_quote_audit','r54_input_recording','r69_native_system_coverage','r64_native_counts','r71_team_context','r72_performance','r72_pt_by_game','miner_pt_live_inputs',* (('execution_rules','research_rules','saved_expert_catalog','cfbd_bigal_inputs','pathi_recorded_openers','expert_feature_hold','r26h_qb_archive_priors','qualification_lookup') if _v55_r41_enabled() else ())) if k in audit}}
         except Exception as exc:report['producers'][name]={'status':'HOLD_NATIVE_PRODUCER_EXCEPTION','error':type(exc).__name__+':'+str(exc)[:300]}
         finally:report['producers'][name]['seconds']=round(__import__('time').perf_counter()-started,3)
     if retry47-changed_games:
