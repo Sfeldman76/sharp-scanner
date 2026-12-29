@@ -10,7 +10,7 @@ def utcnow():return datetime.now(timezone.utc)
 
 def worker_env(route='ncaaf_v55_live_audit',marker=None):
     if route not in ('ncaaf_v55_live_audit','ncaaf_cfbd_refresh'):raise ValueError('R74_INVALID_ROUTE')
-    values={**ENV,'MARKET':route,'NCAAF_V55_R68_AUDIT_RUN_ID':marker or uuid.uuid4().hex}
+    values={**ENV,'NCAAF_V55_R75_ENABLED':'1','MARKET':route,'NCAAF_V55_R68_AUDIT_RUN_ID':marker or uuid.uuid4().hex}
     if route=='ncaaf_cfbd_refresh':
         values.update(NCAAF_V55_R74_CFBD_READ_ONLY='0',NCAAF_CFBD_AUTO_REFRESH='1',
                       NCAAF_CFBD_FORCE_REFRESH='0',NCAAF_CFBD_MAX_AGE_HOURS=ENV['NCAAF_V55_R74_MAINTENANCE_DUE_HOURS'])

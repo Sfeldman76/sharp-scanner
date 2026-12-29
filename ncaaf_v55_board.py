@@ -319,13 +319,14 @@ def publish_dataframe(weekly, audit, *, bq_client=None, publication_type="WEEKLY
             "authorized_bets":int(audit.get("v55_authorized_bet_rows",0) or 0)}
     if audit.get("r74_backend_revision")=="R74":
         result.update(r74_backend_revision="R74",r74_decision_at_utc=audit["r74_decision_at_utc"])
+        if audit.get("r75_backend_revision")=="R75":result["r75_backend_revision"]="R75"
     logging.info("[NCAAF-V55-BOARD-PUBLISH] %s",json.dumps(result,sort_keys=True))
     return result
 
 
 # Retired weekly/market-refresh paths removed. The current backend alone publishes.
 
-def read_published_latest(*, bq_client=None, max_market_age_minutes=180):
+def read_published_latest(*, bq_client=None, max_market_age_minutes=180,refresh_quotes=True):
     """Read newest COMPLETE V5.5 publication from BigQuery; never infer bets."""
     from google.cloud import bigquery
     import pandas as pd
@@ -463,6 +464,9 @@ def read_published_latest(*, bq_client=None, max_market_age_minutes=180):
           "v55_bet_authority":1 if active_count else 0,
           "v55_authorized_bet_rows":active_count,
           "v55_strong_bet_rows":strong_count}
+    if refresh_quotes and meta.get("r75_backend_revision")=="R75":
+        from ncaaf_v55_r75 import read_confirmations
+        meta["r75_quote_confirmations"]=read_confirmations(frame,meta,client,_utcnow())
     return frame,meta
 
 
@@ -3848,10 +3852,13 @@ def r26l_decision_rows(frame, meta, *, now=None):
         for o in opinions if isinstance(opinions,list) else []:
             if not isinstance(o,dict):continue
             m=o.get('market');side=o.get('side');q=time(o.get('quote_utc'));old=time(o.get('oldest_quote_utc'))
+            from ncaaf_v55_r75 import effective_old
+            display_old,continuity=effective_old(r.get('Game_ID') or r.get('game_id'),o,meta,at,old)
+            if display_old is None:continue
             if (m not in ('spreads','totals','h2h') or m==auth_market or m in seen or o.get('bet_authority')!=0 or o.get('decision') not in ('UNCERTIFIED','PASS — CONFLICT','PASS — STAY AWAY','TEST BET','TEST STRONG BET','FORECAST ONLY','SCOPED TEST BET','PASS','NO MATCH') or
-                side not in (('OVER','UNDER') if m=='totals' else ('HOME','AWAY')) or time(o.get('kickoff_utc'))!=kick or not (q and old and old<=q<=at<kick and at-old<=V55_EXECUTION_QUOTE_MAX_AGE) or
+                side not in (('OVER','UNDER') if m=='totals' else ('HOME','AWAY')) or time(o.get('kickoff_utc'))!=kick or not (q and old and old<=q<=at<kick and at-display_old<=V55_EXECUTION_QUOTE_MAX_AGE) or
                 not _valid_american(o.get('odds')) or (m!='h2h' and _price(o.get('line')) is None) or not o.get('system') or not o.get('signal_capture_ref') or not o.get('definition_sha256')):continue
-            if meta.get('r281_direct_decision',{}).get('revision') in ('R41','R42','R43','R44','R46','R47','R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68') and at-old>__import__('datetime').timedelta(minutes=60):continue
+            if meta.get('r281_direct_decision',{}).get('revision') in ('R41','R42','R43','R44','R46','R47','R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68') and at-display_old>__import__('datetime').timedelta(minutes=60):continue
             if o.get('historical_lane')=='R41_POOLED_DESCRIPTIVE_ONLY':
                 if o.get('decision')!='UNCERTIFIED' or o.get('direct_test_eligible') or any(o.get(k) is not None for k in ('reference_return','reference_lower_return','reference_win_probability','model_probability','model_ev')):continue
             r46=meta.get('r281_direct_decision',{}).get('revision') in ('R46','R47','R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68')
@@ -3885,7 +3892,7 @@ def r26l_decision_rows(frame, meta, *, now=None):
                     o={**o,'supporting_brains':[x for x in (o.get('supporting_brains') or []) if str(x).upper() not in ('CORE','STAT')], 'opposing_brains':[x for x in (o.get('opposing_brains') or []) if str(x).upper() not in ('CORE','STAT')]}
             if o.get('decision')=='SCOPED TEST BET':
                 scoped=meta.get('r38_final') or {}; historical=scoped.get('historical') or {}; system=historical.get('system') or {}; ev=_price(o.get('reference_return')); lower=_price(o.get('reference_lower_return')); posterior=_price(o.get('posterior')); captured=time(o.get('decision_at_utc')); opener=_price((o.get('opening_reference') or {}).get('median_open_total')); ln=_price(o.get('line'))
-                if not (scoped.get('status')=='PASS_R38_SCOPED_INTEGRATION' and scoped.get('revision')=='R38' and historical.get('scoped_historical_eligible') is True and historical.get('production_qualified') is False and historical.get('global_selection_control_established') is False and scoped.get('bet_authority')==0 and o.get('bet_authority')==0 and o.get('brain')=='SYSTEM_MINER' and m=='totals' and side=='UNDER' and o.get('system')==system.get('system_id') and o.get('definition_sha256')==system.get('definition_sha256') and o.get('sample_sha256')==system.get('historical_sample_sha256') and o.get('historical_lane')=='R38_SCOPED_OPEN_TOTAL_REFERENCE' and o.get('direct_system_valid') is False and o.get('direct_test_eligible') is False and o.get('original_event_created_prospectively') is True and captured and q<=captured<=at<kick and at-old<=__import__('datetime').timedelta(minutes=60) and opener is not None and opener>=58 and ln is not None and ln>=opener and ev is not None and ev>=.02 and lower is not None and lower>0 and posterior is not None and posterior>=.8 and str(o.get('signal_capture_ref','')).startswith(str(scoped.get('capture_uri') or '!')+'#') and 'GLOBAL_RULE_FAMILY_AND_DATA_SCOPE_SELECTION_NOT_CONTROLLED' in (o.get('direct_holds') or [])):continue
+                if not (scoped.get('status')=='PASS_R38_SCOPED_INTEGRATION' and scoped.get('revision')=='R38' and historical.get('scoped_historical_eligible') is True and historical.get('production_qualified') is False and historical.get('global_selection_control_established') is False and scoped.get('bet_authority')==0 and o.get('bet_authority')==0 and o.get('brain')=='SYSTEM_MINER' and m=='totals' and side=='UNDER' and o.get('system')==system.get('system_id') and o.get('definition_sha256')==system.get('definition_sha256') and o.get('sample_sha256')==system.get('historical_sample_sha256') and o.get('historical_lane')=='R38_SCOPED_OPEN_TOTAL_REFERENCE' and o.get('direct_system_valid') is False and o.get('direct_test_eligible') is False and o.get('original_event_created_prospectively') is True and captured and q<=captured<=at<kick and at-display_old<=__import__('datetime').timedelta(minutes=60) and opener is not None and opener>=58 and ln is not None and ln>=opener and ev is not None and ev>=.02 and lower is not None and lower>0 and posterior is not None and posterior>=.8 and str(o.get('signal_capture_ref','')).startswith(str(scoped.get('capture_uri') or '!')+'#') and 'GLOBAL_RULE_FAMILY_AND_DATA_SCOPE_SELECTION_NOT_CONTROLLED' in (o.get('direct_holds') or [])):continue
                 if scoped.get('r39_revision')=='R39':
                     ref=o.get('opening_reference') or {}; bounds=ref.get('observed_median_sensitivity') or []
                     if len(bounds)!=2 or None in (_price(bounds[0]),_price(bounds[1])) or not 58<=_price(bounds[0])<=opener<=_price(bounds[1])<=ln or ref.get('policy')!='R39_EARLIEST_EXPLICIT_PROVIDER_MEDIAN':continue
@@ -3894,19 +3901,33 @@ def r26l_decision_rows(frame, meta, *, now=None):
                     support=o.get('r31_independent_support') or {}
                     if not (meta.get('r281_direct_decision',{}).get('revision') in ('R31','R32','R33','R41','R42','R43','R44','R46','R47','R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68') and support.get('verified_disjoint_groups_and_games') is True and support.get('brain') not in ('CORE','STAT',o.get('brain'),None) and support.get('sample_sha256')!=o.get('sample_sha256') and len(str(support.get('sample_sha256') or ''))==64 and support.get('system') and support.get('signal_capture_ref')):continue
                 ev=_price(o.get('reference_return'));lower=_price(o.get('reference_lower_return'));posterior=_price(o.get('posterior'))
-                if not (meta.get('r281_direct_decision',{}).get('status')=='PASS_DIRECT_DECISION_TEST' and o.get('direct_system_valid') is True and o.get('direct_test_eligible') is True and not o.get('direct_holds') and not o.get('opposing_brains') and at-old<=__import__('datetime').timedelta(minutes=60 if meta.get('r281_direct_decision',{}).get('revision') in ('R33','R41','R42','R43','R44','R46','R47','R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68') else 30 if meta.get('r281_direct_decision',{}).get('revision') in ('R29','R30','R31','R32') else 15) and ev is not None and ev>=0.02 and lower is not None and lower>0 and posterior is not None and posterior>=0.8 and o.get('historical_lane') in (('R48_RANGE','R58_JOINT_RANGE') if range48 else ('R18_PINNED_DIRECT_REFERENCE',)) and len(str(o.get('sample_sha256') or ''))==64):continue
+                if not (meta.get('r281_direct_decision',{}).get('status')=='PASS_DIRECT_DECISION_TEST' and o.get('direct_system_valid') is True and o.get('direct_test_eligible') is True and not o.get('direct_holds') and not o.get('opposing_brains') and at-display_old<=__import__('datetime').timedelta(minutes=60 if meta.get('r281_direct_decision',{}).get('revision') in ('R33','R41','R42','R43','R44','R46','R47','R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68') else 30 if meta.get('r281_direct_decision',{}).get('revision') in ('R29','R30','R31','R32') else 15) and ev is not None and ev>=0.02 and lower is not None and lower>0 and posterior is not None and posterior>=0.8 and o.get('historical_lane') in (('R48_RANGE','R58_JOINT_RANGE') if range48 else ('R18_PINNED_DIRECT_REFERENCE',)) and len(str(o.get('sample_sha256') or ''))==64):continue
             seen.add(m);w=_price(o.get('wins'));l=_price(o.get('losses'));p=_price(o.get('pushes'))
+            hist=o.get('r75_saved_history') or {}
+            reference=hist.get('reference') or {};paper=hist.get('paper') or {}
+            shown=reference or paper
+            has_scope=None not in (w,l,p)
+            if not has_scope and shown:
+                w,l,p=(_price(shown.get(k)) for k in ('wins','losses','pushes'))
+            history_basis=('Saved price-specific scope' if has_scope else shown.get('basis') or 'No saved W-L-P reference')
+            if has_scope and o.get('historical_lane')=='R52_SCENARIO_ONLY':history_basis=str(o.get('basis') or 'Saved reference')
             winpct=w/(w+l) if w is not None and l is not None and w+l else None
+            hist_n=o.get('sample_games') if has_scope else shown.get('games')
+            hist_posterior=o.get('posterior') if has_scope else shown.get('posterior')
+            def wlp(x):return '-'.join(str(x[k]) for k in ('wins','losses','pushes')) if all(x.get(k) is not None for k in ('wins','losses','pushes')) else '—'
+            quote_status='Reconfirmed unchanged; last full decision retained' if continuity and display_old!=old else 'Original decision quote'
+
             detail={**base,**o,'Pick':selection(r,m,side,o.get('line')),'_r73_game_id':str(r.get('Game_ID') or r.get('game_id') or '')};details.append(detail)
             result.append({**base,'Market':m,'Best opinion':detail['Pick'],'Odds':o.get('odds'),'Book':o.get('book'),'Brain':o.get('brain'),'System':o.get('system'),'Why':o.get('why'),
-                'Historical W-L-P':f'{int(w)}-{int(l)}-{int(p)}' if None not in (w,l,p) else '—','Win %':percent(winpct),'N':o.get('sample_games'),
-                'Bayesian confidence':percent(o.get('posterior')),'Model probability':percent(o.get('model_probability')),'Research EV':percent(o.get('reference_return') if o.get('reference_return') is not None else o.get('model_ev')),
+                'Historical W-L-P':f'{int(w)}-{int(l)}-{int(p)}' if None not in (w,l,p) else '—','Win %':percent(winpct),'N':hist_n,'Historical N':hist_n,'Historical basis':history_basis,'Full-history W-L-P':wlp(reference),'Paper W-L-P':wlp(paper),'Quote verification':quote_status,
+                'Bayesian confidence':percent(hist_posterior),'Model probability':percent(o.get('model_probability')),'Research EV':percent(o.get('reference_return') if o.get('reference_return') is not None else o.get('model_ev')),
                 'Certified EV':'—','Support':', '.join(o.get('supporting_brains') or []),'Opposition':', '.join(o.get('opposing_brains') or []),
                 'Comparison range':f"{band['low']:g} to {band['high']:g}" if band.get('low') is not None else '—',
                 'Exact N':band.get('exact_games'),'Range N':band.get('games'),'Verified N':band.get('verified'),
                 'Rule N':band.get('full_rule_games'),'Changed grades':band.get('changed'),
-                'Recorded paper ROI':percent((o.get('r46_record') or {}).get('paper_roi')),
-                'Paper games':(o.get('r46_record') or {}).get('games'),
+                'Recorded paper ROI':percent(paper.get('actual_price_roi') if paper else (o.get('r46_record') or {}).get('paper_roi')),
+                'Paper games':(o.get('r46_record') or {}).get('games') or paper.get('games'),
+                'Recorded historical ROI':percent(shown.get('actual_price_roi')),'Historical ROI at assumed -110':percent(reference.get('assumed_minus110_roi')),
                 'Paper through UTC':(o.get('r46_record') or {}).get('through'),
                 'Independent support':', '.join(o.get('r46_support') or []) or '—',
                 'Forecast ROI at assumed -110':percent((o.get('r46_model_return') or {}).get('hypothetical_roi_per_decision')),
@@ -4006,13 +4027,14 @@ def render_r26l_published_board(st,frame,meta):
         st.subheader('Current research BET recommendations')
         receipt=r73_recommendation_readback(frame,meta,details=details)
         bets=[r for r in decision if r.get('Recommendation')=='BET']
-        st.caption(('R74 board' if meta.get('r74_backend_revision')=='R74' else 'R73 board')+' · Snapshot '+str(meta.get('snapshot_id','unknown'))+' · '+str(len(bets))+' current recommendations · Betting authority OFF. Research returns are estimates, not guaranteed or certified wins.')
+        st.caption(('R75 board' if meta.get('r75_backend_revision')=='R75' else 'R74 board' if meta.get('r74_backend_revision')=='R74' else 'R73 board')+' · Snapshot '+str(meta.get('snapshot_id','unknown'))+' · '+str(len(bets))+' current recommendations · Betting authority OFF. Research returns are estimates, not guaranteed or certified wins.')
         if bets:
             cols=['Recommendation','Game time (ET)','Game','Best opinion','Odds','Book','Brain','Research EV','Historical W-L-P','Certification']
+            if meta.get('r75_backend_revision')=='R75':cols+=['Quote verification']
             st.dataframe(pd.DataFrame(bets)[cols],use_container_width=True,hide_index=True)
         else:st.info('No current research BET rows meet the existing display checks.')
         if receipt['status']=='HOLD_RECOMMENDATION_DISPLAY_MISMATCH':
-            st.warning(f"Published {receipt['expected_count']} research BET rows; currently visible {receipt['visible_count']}. A quote may have expired, a game may have started, or a display check rejected the row. Stale picks are never restored.")
+            st.warning(f"Published {receipt['expected_count']} research BET rows; currently visible {receipt['visible_count']}. A quote may have expired, a game may have started, or a display check rejected the row. Expired or changed quotes are not treated as current; unchanged quotes require fresh observations.")
         elif receipt['status']=='LEGACY_SNAPSHOT_NO_R73_EXPECTATION':
             st.caption('Previous backend snapshot: a successful R73 refresh is needed for exact recommendation readback.')
     if meta.get('publication_status')=='PASS' and meta.get('r281_direct_decision',{}).get('revision') in ('R46','R47','R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68'):
@@ -4055,6 +4077,8 @@ def render_r26l_published_board(st,frame,meta):
                     show.insert(show.index('Research EV'),'Matched win probability')
                     show.extend(['Recorded paper ROI','Paper games','Paper through UTC','Independent support','Forecast ROI at assumed -110'])
                 if meta.get('r281_direct_decision',{}).get('revision')=='R68':show.insert(0,'Recommendation')
+                if meta.get('r75_backend_revision')=='R75':
+                    show[show.index('Win %')+1:show.index('Win %')+1]=['Historical N','Historical basis','Full-history W-L-P','Paper W-L-P','Recorded historical ROI','Historical ROI at assumed -110','Quote verification']
                 for c in show:
                     if c not in df:df[c]=None
                 st.dataframe(df[show],use_container_width=True,hide_index=True,column_config={'Why':st.column_config.TextColumn('Why',width='large'),'System':st.column_config.TextColumn('System',width='medium'),'Certification':st.column_config.TextColumn('Certification',width='large')})

@@ -5845,6 +5845,9 @@ def _r73_enabled():
 def _r74_enabled():
     return os.getenv('NCAAF_V55_R74_ENABLED')=='1' and _r73_enabled()
 
+def _r75_enabled():
+    return os.getenv('NCAAF_V55_R75_ENABLED')=='1' and _r74_enabled()
+
 
 def _r73_miner_fixture_labels(board_rows,features,at,cache):
     """Preserve initial ordered school labels within this execution only.
@@ -12701,10 +12704,10 @@ def _v55_r40_history_report(rules,digest):
         if st['pass']!=r['historical_statistical_pass'] or st['posterior_prob']!=r['stats']['posterior_prob']:raise ValueError('R40_HISTORY_SCREEN_MISMATCH')
     return report
 
-def _v55_r40_fixture_index(boards,at):
+def _v55_r40_fixture_index(boards,at,*,canonical=False):
     """Accept canonical board and verified forward-feature schemas, fail on contradictions."""
     from ncaaf_v55_board import _norm_team
-    _norm_team=_v55_r42_team_key if _v55_r42_enabled() else _norm_team
+    _norm_team=_v55_r42_team_key if canonical or _v55_r42_enabled() else _norm_team
     grouped=defaultdict(set); byid=defaultdict(set); holds=Counter(); formats=Counter(); valid=[]; bad_ids=set()
     for r in boards:
         ids={_v55_live_id(r.get(k)) for k in ('Game_ID','game_id','CFBD_Game_ID','cfbd_game_id') if s(r.get(k)) not in ('','nan','None','NaT')}
@@ -12806,12 +12809,12 @@ def _v55_r39_selection_inventory(rules, hist):
     return {'frozen_rules':len(rules),'by_market':dict(counts),'by_market_atom_count':{f'{m}|{n}':c for (m,n),c in sorted(atom_counts.items())},'max_comparable_families_at_5pct':maxfamilies,'global_selection_control_established':False,'hold':'FULL_DISCOVERY_FAMILY_AND_DATA_SCOPE_UNIVERSE_NOT_ESTABLISHED','note':'Frozen survivors are not the original trial universe. Family count is conditional sensitivity only.'}
 
 
-def _v55_r39_latest_pairs(boards, rows, *, asof):
+def _v55_r39_latest_pairs(boards, rows, *, asof,canonical=False):
     """Latest same-book pair across all markets; no old-pair fallback."""
     from ncaaf_v55_board import _norm_team, V7_RECREATIONAL_BOOK_ALIASES
-    _norm_team=_v55_r42_team_key if _v55_r42_enabled() else _norm_team
+    _norm_team=_v55_r42_team_key if canonical or _v55_r42_enabled() else _norm_team
     named={_v55_r39_provider_id(x) for x in V7_RECREATIONAL_BOOK_ALIASES | {'pinnacle','bookmaker','betonlineag','betonline','bovada','lowvig','circa','circasports','williamhill_us','unibet_us','superbook','wynnbet','mybookieag'}}
-    fixtures=_v55_r38_fixture_index(boards,asof); grouped=defaultdict(list); holds=Counter(); row_holds=Counter()
+    fixtures=(_v55_r40_fixture_index(boards,asof,canonical=True)[0] if canonical else _v55_r38_fixture_index(boards,asof)); grouped=defaultdict(list); holds=Counter(); row_holds=Counter()
     ordered_teams=defaultdict(set); fixture_times=set(); mismatch=Counter(); examples=[]
     if _v55_r41_enabled():
         for h,a,k in fixtures:ordered_teams[h,a].add(k);fixture_times.add(k)
@@ -14011,6 +14014,9 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None):
             if r66.enabled() and result.get('r66_history'):
                 r['r66_history']=result['r66_history'];r['r66_scope']=result.get('r66_scope') or {}
                 r['why']+=' | '+r66.short_reason(result)
+            if _r75_enabled():
+                from ncaaf_v55_r75 import saved_history
+                r['r75_saved_history']=saved_history(r,source)
             # Display representative only, but keep ALL quotes for conflict
             # and candidate evaluation. Never rank by an unapproved ROI.
             rank=(result['decision']=='TEST BET',result['decision']=='PASS — STAY AWAY',result['decision']=='PASS',bool(ref),qt,book)
@@ -14032,6 +14038,12 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None):
             op.update(decision=r['decision'] if r['decision'] not in ('TEST BET','PASS — STAY AWAY') else 'PASS',basis=r['history']['basis'],supporting_brains=[],opposing_brains=[],support_independence_certified=False)
             out[g].append(op)
     _r56_merge_opinions(out,all_results,{})
+    if _r75_enabled():
+        from ncaaf_v55_r75 import bind_opinions
+        bind_opinions(out,scenarios,pairs)
+        if direct_audit is not None:
+            display=[o for ops in out.values() for o in ops]
+            direct_audit['r75_summary']={'matched_rows':len(display),'saved_wlp_rows':sum(bool((o.get('r75_saved_history') or {}).get('reference') or (o.get('r75_saved_history') or {}).get('paper') or all(o.get(k) is not None for k in ('wins','losses','pushes'))) for o in display),'bet_pair_receipts':sum(bool(o.get('r75_original_pair')) for o in display),'bet_rows':sum(o.get('decision') in ('TEST BET','TEST STRONG BET') for o in display)}
     if r66.unified_enabled():
         for ops in out.values():
             for op in ops:
@@ -14616,6 +14628,7 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
         compact['r74_backend_revision']='R74'
         compact['r74_decision_at_utc']=direct_audit['r74_decision_at_utc']
         compact['r74_publication_route']='CANONICAL_LIVE_JOB'
+        if _r75_enabled():compact['r75_backend_revision']='R75'
     if _v55_r38_enabled() and not _r63_enabled():
         blocked=[gid for gid,ops in opinions.items() if any(o.get('market')=='totals' and o.get('decision') in ('TEST BET','TEST STRONG BET','PASS — CONFLICT') for o in ops)]
         report=shadow.get('r38_final') or _v55_r38_run_final(bq=client,blocked_game_ids=blocked)
@@ -14634,6 +14647,11 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
             h=sr.get('history',{})
             item={k:sr.get(k) for k in ('game','market','side','brain','system','book','line','odds','kickoff','quote','oldest_quote','paired','definition_verified','decision','authority','quote_count','range_games','range_verified','range_pass','range_ev','range_posterior','history_holds','price_holds')}
             item.update({k:h.get(k) for k in ('basis','games','wins','losses','pushes','posterior','paper_games','paper_roi','verified_grades','paper_basis','archive_full_sample_bound')})
+            if _r75_enabled() and sr.get('r75_saved_history'):
+                saved=sr['r75_saved_history'];h75=saved.get('reference') or saved.get('paper') or {}
+                if h75:
+                    item.update({k:h75.get(k) for k in ('basis','games','wins','losses','pushes','posterior')})
+                    item['paper_basis']=(saved.get('paper') or {}).get('basis')
             if _r55_enabled() and h.get('r55_expert_reference'):item['r55_expert_reference']=h['r55_expert_reference']
             if sr.get('r65_history'):
                 eh=sr['r65_history'];es=sr.get('r65_scope') or {}
@@ -14701,7 +14719,7 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
     if _v55_r41_enabled():
         from ncaaf_v55_board import read_published_latest
         try:
-            restored,meta=read_published_latest(bq_client=client)
+            restored,meta=read_published_latest(bq_client=client,refresh_quotes=False)
             ok=(meta.get('snapshot_id')==published.get('snapshot_id') and meta.get('publication_status')=='PASS' and meta.get('v55_bet_authority')==0 and len(restored)==len(frame))
             published['r41_publication_readback']={'status':'PASS' if ok else 'HOLD_LATEST_SNAPSHOT_MISMATCH','snapshot_id':meta.get('snapshot_id'),'rows':len(restored)}
             if _r73_enabled():
