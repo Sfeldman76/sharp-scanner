@@ -3868,7 +3868,7 @@ def r26l_decision_rows(frame, meta, *, now=None):
                 if not (meta.get('r281_direct_decision',{}).get('status')=='PASS_DIRECT_DECISION_TEST' and o.get('direct_system_valid') is True and o.get('direct_test_eligible') is True and not o.get('direct_holds') and not o.get('opposing_brains') and at-old<=__import__('datetime').timedelta(minutes=60 if meta.get('r281_direct_decision',{}).get('revision') in ('R33','R41','R42','R43','R44','R46','R47','R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68') else 30 if meta.get('r281_direct_decision',{}).get('revision') in ('R29','R30','R31','R32') else 15) and ev is not None and ev>=0.02 and lower is not None and lower>0 and posterior is not None and posterior>=0.8 and o.get('historical_lane') in (('R48_RANGE','R58_JOINT_RANGE') if range48 else ('R18_PINNED_DIRECT_REFERENCE',)) and len(str(o.get('sample_sha256') or ''))==64):continue
             seen.add(m);w=_price(o.get('wins'));l=_price(o.get('losses'));p=_price(o.get('pushes'))
             winpct=w/(w+l) if w is not None and l is not None and w+l else None
-            detail={**base,**o,'Pick':selection(r,m,side,o.get('line'))};details.append(detail)
+            detail={**base,**o,'Pick':selection(r,m,side,o.get('line')),'_r73_game_id':str(r.get('Game_ID') or r.get('game_id') or '')};details.append(detail)
             result.append({**base,'Market':m,'Best opinion':detail['Pick'],'Odds':o.get('odds'),'Book':o.get('book'),'Brain':o.get('brain'),'System':o.get('system'),'Why':o.get('why'),
                 'Historical W-L-P':f'{int(w)}-{int(l)}-{int(p)}' if None not in (w,l,p) else '—','Win %':percent(winpct),'N':o.get('sample_games'),
                 'Bayesian confidence':percent(o.get('posterior')),'Model probability':percent(o.get('model_probability')),'Research EV':percent(o.get('reference_return') if o.get('reference_return') is not None else o.get('model_ev')),
@@ -3940,6 +3940,24 @@ def r52_scenario_board(frame,meta,*,now=None):
     return result
 
 
+def r73_recommendation_key(game,o):
+    """Exact backend-selected match; include market side/price and rule identity."""
+    return [str(game or ''),o.get('market'),o.get('side'),o.get('book'),_price(o.get('line')),_price(o.get('odds')),o.get('brain'),o.get('system')]
+
+
+def r73_recommendation_readback(frame,meta,*,now=None,details=None):
+    from collections import Counter
+    if details is None:_,details=r26l_decision_rows(frame,meta,now=now)
+    expected=meta.get('r73_expected_recommendations')
+    visible=[r73_recommendation_key(d.get('_r73_game_id'),d) for d in details if d.get('decision') in ('TEST BET','TEST STRONG BET')]
+    expected_counts=Counter(tuple(x) for x in expected or [])
+    actual_counts=Counter(tuple(x) for x in visible)
+    status=('LEGACY_SNAPSHOT_NO_R73_EXPECTATION' if expected is None else 'PASS' if meta.get('publication_status')=='PASS' and expected_counts==actual_counts else 'HOLD_RECOMMENDATION_DISPLAY_MISMATCH')
+    return {'status':status,'snapshot_id':meta.get('snapshot_id'),'expected_count':len(expected or []),'visible_count':len(visible),
+            'missing':[list(x) for x in (expected_counts-actual_counts).elements()],
+            'unexpected':[list(x) for x in (actual_counts-expected_counts).elements()]}
+
+
 def render_r26l_published_board(st,frame,meta):
     import pandas as pd
     decision,details=r26l_decision_rows(frame,meta)
@@ -3955,6 +3973,19 @@ def render_r26l_published_board(st,frame,meta):
     elif meta.get('r281_direct_decision',{}).get('revision')=='R68' and meta.get('r281_direct_decision',{}).get('status')=='PASS_DIRECT_DECISION_TEST':st.info('R68 saved research matched to current prices — '+str(sum(r.get('Recommendation')=='BET' for r in decision))+' current research recommendations. Selection validation is shown per row; betting authority OFF.')
     elif meta.get('r281_direct_decision',{}).get('status')=='PASS_DIRECT_DECISION_TEST':st.info((meta['r281_direct_decision'].get('revision') if meta['r281_direct_decision'].get('revision') in ('R29','R30','R31','R32','R33','R41','R42','R43','R44','R46','R47','R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68') else 'R28.1')+' direct qualification test — '+str(meta['r281_direct_decision'].get('valid_systems',0))+' valid systems; TEST BET / TEST STRONG BET are simulations only. Betting authority OFF.')
     elif meta.get('r21_board_mode')=='RESEARCH_BOARD_AUTHORITY_OFF':st.info('Betting authority OFF — uncertified research only.')
+    if fast:
+        st.subheader('Current research BET recommendations')
+        receipt=r73_recommendation_readback(frame,meta,details=details)
+        bets=[r for r in decision if r.get('Recommendation')=='BET']
+        st.caption('R73 board · Snapshot '+str(meta.get('snapshot_id','unknown'))+' · '+str(len(bets))+' current recommendations · Betting authority OFF. Research returns are estimates, not guaranteed or certified wins.')
+        if bets:
+            cols=['Recommendation','Game time (ET)','Game','Best opinion','Odds','Book','Brain','Research EV','Historical W-L-P','Certification']
+            st.dataframe(pd.DataFrame(bets)[cols],use_container_width=True,hide_index=True)
+        else:st.info('No current research BET rows meet the existing display checks.')
+        if receipt['status']=='HOLD_RECOMMENDATION_DISPLAY_MISMATCH':
+            st.warning(f"Published {receipt['expected_count']} research BET rows; currently visible {receipt['visible_count']}. A quote may have expired, a game may have started, or a display check rejected the row. Stale picks are never restored.")
+        elif receipt['status']=='LEGACY_SNAPSHOT_NO_R73_EXPECTATION':
+            st.caption('Previous backend snapshot: a successful R73 refresh is needed for exact recommendation readback.')
     if meta.get('publication_status')=='PASS' and meta.get('r281_direct_decision',{}).get('revision') in ('R46','R47','R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68'):
         with st.expander('Historical evidence by brain'):
             st.caption('CORE and STAT remain forecast only. The -110 sensitivity uses decisive outcomes only and does not establish a return at recorded prices.')
@@ -3994,7 +4025,7 @@ def render_r26l_published_board(st,frame,meta):
                         show.extend(['Comparison range','Rule N','Exact N','Range N','Verified N','Changed grades'])
                     show.insert(show.index('Research EV'),'Matched win probability')
                     show.extend(['Recorded paper ROI','Paper games','Paper through UTC','Independent support','Forecast ROI at assumed -110'])
-                if meta.get('r281_direct_decision',{}).get('revision')=='R68':show.insert(show.index('Decision'),'Recommendation')
+                if meta.get('r281_direct_decision',{}).get('revision')=='R68':show.insert(0,'Recommendation')
                 for c in show:
                     if c not in df:df[c]=None
                 st.dataframe(df[show],use_container_width=True,hide_index=True,column_config={'Why':st.column_config.TextColumn('Why',width='large'),'System':st.column_config.TextColumn('System',width='medium'),'Certification':st.column_config.TextColumn('Certification',width='large')})

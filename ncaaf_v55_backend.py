@@ -5838,6 +5838,44 @@ def _r72_enabled():
     return os.getenv('NCAAF_V55_R72_ENABLED')=='1' and _r71_enabled()
 
 
+def _r73_enabled():
+    return os.getenv('NCAAF_V55_R73_ENABLED')=='1' and _r72_enabled()
+
+
+def _r73_miner_fixture_labels(board_rows,features,at,cache):
+    """Preserve initial ordered school labels within this execution only.
+
+    Match exact canonical ID, season, kickoff, source hash and existing school
+    equivalence. Never change a kickoff, quote, side or a genuine fixture change.
+    """
+    if not isinstance(cache,dict):return board_rows,{}
+    labels=cache.setdefault('r73_fixture_labels',{})
+    counts=Counter();out=[]
+    for f in board_rows:
+        gid=s(f.get('Game_ID') or f.get('game_id'))
+        src=features.get(gid,{})
+        key=(_r71_context_key({gid:f},features,{(gid,'context'):None},at) or {}).get(gid)
+        names=('Home_Team','Away_Team','Home_Team_Norm','Away_Team_Norm','Home','Away','Matchup')
+        def sides(row):
+            return tuple(_v55_r42_team_key(row.get(side+'_Team') or row.get(side+'_Team_Norm') or row.get(side)) for side in ('Home','Away'))
+        if (not key or not src or key[0]!=gid or clock(src.get('kickoff_utc'))!=key[4]
+            or num(src.get('Season'))!=key[1] or sides(src)!=sides(f) or not all(sides(f)) or sides(f)[0]==sides(f)[1]):
+            counts['UNATTESTED_FIXTURE_UNCHANGED']+=1;out.append(f);continue
+        signature=(key[0],key[1],key[4],key[5],sides(f))
+        old=labels.get(gid)
+        if old and old[0]==signature:
+            updated={**f}
+            for n in names:
+                if n in old[1]:updated[n]=old[1][n]
+                else:updated.pop(n,None)
+            out.append(updated)
+            counts['SAME_FIXTURE_LABELS_REUSED' if any(f.get(n)!=updated.get(n) for n in names) else 'EXACT_LABELS_ALREADY_SAME']+=1
+        else:
+            labels[gid]=(signature,{n:f[n] for n in names if n in f})
+            out.append(f);counts['NEW_OR_CHANGED_FIXTURE']+=1
+    return out,dict(counts)
+
+
 def _r72_context_fixtures(fixtures,features,pairs,at):
     # Prepare every attested future fixture, even without a current quote.
     # Never omit a requested game: a malformed requested identity uses the
@@ -6006,8 +6044,11 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
             native_reg={};native_counts['DATABASE_LOAD_'+type(exc).__name__]+=1
 
     board_rows=board.to_dict('records') if hasattr(board,'to_dict') else board
-    fixtures={s(r.get('Game_ID')):r for r in board_rows}
     features={s(r.get('game_id')):r for r in feature_rows}
+    r73_labels={}
+    if _r73_enabled():
+        board_rows,r73_labels=_r73_miner_fixture_labels(board_rows,features,at,miner_context)
+    fixtures={s(r.get('Game_ID')):r for r in board_rows}
     paired,holds=v55_validate_shadow_quote_pairs(quotes)
     books=defaultdict(dict)
     for q in paired:
@@ -6041,6 +6082,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
     audit={'status':'EVALUATED_PUBLISHED_MINER_LIBRARY','library_uri':uri,
            'library_sha256':digest,'rule_count':len(rules),'market_counts':counts,
            'by_market':{},'pair_holds':dict(holds),'bet_authority':0}
+    if _r73_enabled():audit['r73_fixture_labels']=r73_labels
     if _r54_enabled():audit['r54_input_recording']={'enabled':record_inputs,'repair_requested_sides':len(repair_targets),'repair_selected_rule_quotes':selected_repair}
     # Non-authoritative coverage telemetry. This is NOT an additional rule
     # engine: every status comes from the pinned frozen atom provider below.
@@ -7772,6 +7814,23 @@ def _v55_r20_reference_capture_valid(ev):
     return False
 
 
+def _r73_capture_reads(files,bucket):
+    """Small bounded I/O batches; preserve order and generation checks."""
+    def read(item):
+        i,blob=item
+        try:
+            rows,hit=_v55_r30_capture_rows(blob,bucket,admit=i<32)
+            return blob,rows,hit,None
+        except Exception as exc:return blob,[],False,type(exc).__name__
+    if not _r73_enabled():
+        for item in enumerate(files):yield read(item)
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for start in range(0,len(files),6):
+            yield from pool.map(read,enumerate(files[start:start+6],start))
+
+
 def read_recent_v55_prospective_captures(storage_client, bucket, *, now=None,
                                          hours=24, max_objects=300,
                                          include_reference_quotes=False):
@@ -7793,11 +7852,11 @@ def read_recent_v55_prospective_captures(storage_client, bucket, *, now=None,
                  key=lambda b:b.name,reverse=True)[:max_objects]
     accepted=[];seen=set();holds=Counter();by_family=Counter();cache_hits=0
     copy_cached=_v55_r30_enabled()
-    for object_index,blob in enumerate(files):
+    for blob,decoded,hit,error in _r73_capture_reads(files,bucket):
         uri='gs://'+bucket+'/'+blob.name
-        try:decoded,hit=_v55_r30_capture_rows(blob,bucket,admit=object_index<32);cache_hits+=int(hit)
-        except Exception as exc:
-            holds['CAPTURE_DOWNLOAD_'+type(exc).__name__]+=1;continue
+        if error:
+            holds['CAPTURE_DOWNLOAD_'+error]+=1;continue
+        cache_hits+=int(hit)
         for ev,invalid in decoded:
             if invalid:holds['INVALID_CAPTURE_JSON']+=1;continue
             if not isinstance(ev,dict):holds['INVALID_CAPTURE_ROW']+=1;continue
@@ -12969,7 +13028,7 @@ def _v55_r40_reexecute(boards,features,events,fresh,raw,matched,*,bq,gcs,models,
         started=__import__('time').perf_counter()
         try:
             rows,audit=fn();new.extend(rows)
-            report['producers'][name]={'status':audit.get('status'),'returned_events':len(rows),'details':{k:audit[k] for k in ('by_market','by_brain','directional_holds','error','reason','paired_quote_audit','r54_input_recording','r69_native_system_coverage','r64_native_counts','r71_team_context','r72_performance','r72_pt_by_game','miner_pt_live_inputs',* (('execution_rules','research_rules','saved_expert_catalog','cfbd_bigal_inputs','pathi_recorded_openers','expert_feature_hold','r26h_qb_archive_priors','qualification_lookup') if _v55_r41_enabled() else ())) if k in audit}}
+            report['producers'][name]={'status':audit.get('status'),'returned_events':len(rows),'details':{k:audit[k] for k in ('by_market','by_brain','directional_holds','error','reason','paired_quote_audit','r54_input_recording','r69_native_system_coverage','r64_native_counts','r71_team_context','r72_performance','r72_pt_by_game','r73_fixture_labels','miner_pt_live_inputs',* (('execution_rules','research_rules','saved_expert_catalog','cfbd_bigal_inputs','pathi_recorded_openers','expert_feature_hold','r26h_qb_archive_priors','qualification_lookup') if _v55_r41_enabled() else ())) if k in audit}}
         except Exception as exc:report['producers'][name]={'status':'HOLD_NATIVE_PRODUCER_EXCEPTION','error':type(exc).__name__+':'+str(exc)[:300]}
         finally:report['producers'][name]['seconds']=round(__import__('time').perf_counter()-started,3)
     if retry47-changed_games:
@@ -12993,7 +13052,10 @@ def _v55_r40_reexecute(boards,features,events,fresh,raw,matched,*,bq,gcs,models,
             run('PATHI_BIG_AL',lambda:produce_v55_verified_expert_signals(expert_board,spreads,storage_client=gcs,bucket=bucket,now=datetime.now(timezone.utc),bq_client=bq,horizon_days=14))
         else:report['producers']['PATHI_BIG_AL']={'status':'NO_CHANGED_SPREAD_PAIRS'}
     except Exception as exc:report['producers']['PATHI_BIG_AL']={'status':'HOLD_NATIVE_SPREAD_ANCHOR','error':type(exc).__name__+':'+str(exc)[:300]}
-    run('PREDICTION_TRACKER',lambda:_v55_r18_pt_producer(board.to_dict('records'),subset,gcs,bucket,at=datetime.now(timezone.utc)))
+    pt_board=board.to_dict('records')
+    if _r73_enabled():
+        pt_board,report['r73_pt_fixture_labels']=_r73_miner_fixture_labels(pt_board,{s(r.get('game_id')):r for r in features},at,miner_context)
+    run('PREDICTION_TRACKER',lambda:_v55_r18_pt_producer(pt_board,subset,gcs,bucket,at=datetime.now(timezone.utc)))
     # The existing library chooses one freshest complete pair per game/market.
     # Include the other current markets for cross-market features; final readback
     # selects only exact eligible pairs. No re-discovery or historical replay.
@@ -14538,6 +14600,10 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
     if _v55_r40_enabled() and isinstance(direct_audit.get('r39_final_quote_recheck'),dict):
         direct_audit['r39_final_quote_recheck']={k:v for k,v in direct_audit['r39_final_quote_recheck'].items() if k!='r40_raw_price_rows'}
     compact['r281_direct_decision']=_v55_r41_compact_decision(direct_audit) if _v55_r41_enabled() else direct_audit
+    if _r73_enabled() and direct_audit.get('revision')=='R68':
+        from ncaaf_v55_board import r73_recommendation_key
+        compact['r73_expected_recommendations']=[r73_recommendation_key(r.get('game'),r) for r in direct_audit.get('r68_recommendation_rows',[]) if r.get('recommendation')=='BET']
+        compact['r73_backend_revision']='R73'
     if _v55_r38_enabled() and not _r63_enabled():
         blocked=[gid for gid,ops in opinions.items() if any(o.get('market')=='totals' and o.get('decision') in ('TEST BET','TEST STRONG BET','PASS — CONFLICT') for o in ops)]
         report=shadow.get('r38_final') or _v55_r38_run_final(bq=client,blocked_game_ids=blocked)
@@ -14626,6 +14692,13 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
             restored,meta=read_published_latest(bq_client=client)
             ok=(meta.get('snapshot_id')==published.get('snapshot_id') and meta.get('publication_status')=='PASS' and meta.get('v55_bet_authority')==0 and len(restored)==len(frame))
             published['r41_publication_readback']={'status':'PASS' if ok else 'HOLD_LATEST_SNAPSHOT_MISMATCH','snapshot_id':meta.get('snapshot_id'),'rows':len(restored)}
+            if _r73_enabled():
+                from ncaaf_v55_board import r73_recommendation_readback
+                receipt=r73_recommendation_readback(restored,meta,now=datetime.now(timezone.utc))
+                if not ok or meta.get('r73_expected_recommendations')!=compact.get('r73_expected_recommendations'):
+                    receipt['status']='HOLD_SNAPSHOT_OR_EXPECTATION_MISMATCH'
+                published['r73_recommendation_readback']=receipt
+                print('[NCAAF-V55-R73-BOARD-READBACK] '+json.dumps(receipt,sort_keys=True),flush=True)
         except Exception as exc:published['r41_publication_readback']={'status':'HOLD_READBACK','error':type(exc).__name__+':'+str(exc)[:200]}
     return published
 
