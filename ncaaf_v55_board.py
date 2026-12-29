@@ -3943,7 +3943,10 @@ def r52_scenario_board(frame,meta,*,now=None):
 def render_r26l_published_board(st,frame,meta):
     import pandas as pd
     decision,details=r26l_decision_rows(frame,meta)
-    slate,candidates=r21_dashboard_rows(frame,meta)
+    fast=(meta.get('r281_direct_decision') or {}).get('revision')=='R68'
+    slate,candidates=([],[]) if fast else r21_dashboard_rows(frame,meta)
+    if fast:
+        at=_utcnow();slate=[r for r in frame.to_dict('records') if (k:=_timestamp(r.get('Game_Start_UTC'))) is not None and k>at]
     q=meta.get('r21_qualification') or {}
     st.subheader('NCAAF V5.5 — Decision Board')
     st.caption('Best available research opinion per priced game and market. Research estimates are not certified betting recommendations. Publication: '+str(meta.get('published_at_utc','unknown')))
@@ -3973,55 +3976,67 @@ def render_r26l_published_board(st,frame,meta):
     last_label='Research recommendations' if is_r68 else 'Historical systems passed'
     last_value=sum(r.get('Recommendation')=='BET' for r in decision) if is_r68 else q.get('statistically_qualified_reference_systems','—')
     for col,label,value in zip(cols,('Upcoming games','Priced games','Ranked research opinions','Authorized bets',last_label),(len(slate),q.get('scored_games','—'),len(details),sum(r.get('Decision') in ('BET','STRONG BET') for r in decision),last_value)):col.metric(label,value)
-    tabs=st.tabs(['Decision Board','Seven Brains','Historical Research','Diagnostics'])
-    with tabs[0]:
-        if decision:
-            df=pd.DataFrame(decision)
-            show=['Game time (ET)','Game','Market','Best opinion','Brain','System','Why','Odds','Book','Historical W-L-P','Win %','Bayesian confidence','Model probability','Research EV','Decision','Certification']
-            if meta.get('r281_direct_decision',{}).get('revision') in ('R46','R47','R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68'):
-                if meta['r281_direct_decision']['revision'] in ('R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68'):
-                    show.extend(['Comparison range','Rule N','Exact N','Range N','Verified N','Changed grades'])
-                show.insert(show.index('Research EV'),'Matched win probability')
-                show.extend(['Recorded paper ROI','Paper games','Paper through UTC','Independent support','Forecast ROI at assumed -110'])
-            if meta.get('r281_direct_decision',{}).get('revision')=='R68':show.insert(show.index('Decision'),'Recommendation')
-            for c in show:
-                if c not in df:df[c]=None
-            st.dataframe(df[show],use_container_width=True,hide_index=True,column_config={'Why':st.column_config.TextColumn('Why',width='large'),'System':st.column_config.TextColumn('System',width='medium'),'Certification':st.column_config.TextColumn('Certification',width='large')})
-            if meta.get('r281_direct_decision',{}).get('revision') in ('R46','R47','R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68'):
-                st.caption('Recorded paper ROI uses one unit per game at original 2026 odds across the entire rule. It cannot qualify a recommendation. Historical W-L-P refers to the displayed reference sample.')
-                if meta['r281_direct_decision']['revision'] in ('R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68'):
-                    st.caption('Range replay uses historical final scores at the displayed line. Range N counts nearby saved lines. Verified N counts accepted pregame grade references. R49 includes pinned archive lines without exact timestamps. Pooled opinions show whole-rule records. Replay returns are hypothetical.')
-                else:st.caption('The matched probability and research EV use historical results for this side and line at the displayed odds. PASS includes unverified matches. Only independent, qualified support at the same quote can produce TEST STRONG BET.')
-            else:st.caption('Ranking fixes the historical source lane before comparing outcomes, then prioritizes passing research screens by lower repriced return, posterior and sample size. CORE and STAT are forecast inputs only; passing system opinions take priority. Opposing passing system directions remain PASS — CONFLICT. Reference return is hypothetical, not historical realized ROI; model EV uses a different probability basis. Support is descriptive, not certified independence.')
-        else:st.caption('No upcoming fixtures in this verified publication.')
-        if details:
-            with st.expander('Selected opinion evidence and specific certification holds',expanded=False):
-                st.dataframe(pd.DataFrame([{k:d.get(k) for k in ('Game','Pick','brain','system','basis','historical_lane','sample_games','posterior_baseline','reference_win_probability','reference_return','reference_lower_return','model_ev','supporting_brains','opposing_brains','r46_record','r46_joint','quote_utc','signal_capture_ref','definition_sha256','sample_sha256','holds')} for d in details]),use_container_width=True,hide_index=True)
-    with tabs[1]:
-        f=q.get('r26k_unified_grade_by_family') or {}; h=q.get('r26k_system_qualification_by_family') or {}; counts=q.get('exact_current_capture_counts') or {}
-        st.dataframe([{'Brain':b,'Current captures':counts.get(b,0),'Picks traced':f.get(b,{}).get('traced_picks',0),'Research graded':f.get(b,{}).get('any_research_graded_picks',0),'Statistical passes':h.get(b,{}).get('statistical_passes',0),'Linked passes':h.get(b,{}).get('linked_statistical_passes',0),'Proofs ready':h.get(b,{}).get('production_proofs_ready',0)} for b in ('CORE','STAT','SYSTEM_MINER','PATHI','BIG_AL','PREDICTION_TRACKER','MARKET_RICH')],use_container_width=True,hide_index=True)
-        if meta.get('r281_direct_decision',{}).get('revision') in ('R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68'):
-            st.markdown('**All triggered live systems**')
-            sr=r52_scenario_board(frame,meta)
-            st.caption('One row per current game, side, market and rule definition. Unbound archived history is descriptive; only the existing final decision engine can qualify a test bet.')
-            if sr:st.dataframe(pd.DataFrame(sr),use_container_width=True,hide_index=True)
-            else:st.caption('No fresh paired R52 scenarios in this publication. Review the full audit and producer coverage.')
-        with st.expander('All current brain/quote candidates',expanded=False):
-            if candidates:st.dataframe(pd.DataFrame(candidates),use_container_width=True,hide_index=True)
-    with tabs[2]:
-        st.caption('Historical statistical passes do not grant betting authority. Exact sample, definition, selection controls, feature vintage and price scope still matter.')
-        st.write({'Verified historical systems':q.get('verified_reference_systems',0),'Statistically passing':q.get('statistically_qualified_reference_systems',0),'Production proofs ready':q.get('historical_proof_ready',0),'Verified methodology':q.get('verified_methodology_count',0)})
-        if q.get('historical_hold_counts'):st.dataframe([{'Hold':k,'Count':v} for k,v in sorted(q['historical_hold_counts'].items(),key=lambda x:-x[1])],use_container_width=True,hide_index=True)
-        with st.expander('Full historical system evidence',expanded=False):
-            _,history=r22_research_detail_rows(frame,meta)
-            if history:
-                hd=pd.DataFrame(history);st.dataframe(hd,use_container_width=True,hide_index=True)
-                st.download_button('Download historical evidence',hd.to_csv(index=False),file_name='ncaaf_r26l_history.csv',mime='text/csv',key='r26l_history')
-    with tabs[3]:
-        with st.expander('All model forecasts and individual sportsbook quotes',expanded=False):
-            forecasts,_=r22_research_detail_rows(frame,meta)
-            if forecasts:
-                fd=pd.DataFrame(forecasts);st.dataframe(fd,use_container_width=True,hide_index=True)
-                st.download_button('Download forecasts',fd.to_csv(index=False),file_name='ncaaf_r26l_forecasts.csv',mime='text/csv',key='r26l_forecasts')
-        with st.expander('Full publication and qualification diagnostics',expanded=False):st.json(q,expanded=False)
+    views=['Decision Board','Seven Brains','Historical Research','Diagnostics']
+    if fast:
+        from contextlib import nullcontext
+        active=views.index(st.radio('View',views,horizontal=True,key='r70_board_view',label_visibility='collapsed'))
+        tabs=[nullcontext() for _ in views]
+    else:
+        active=None
+        tabs=st.tabs(views)
+    if active is None or active==0:
+        with tabs[0]:
+            if decision:
+                df=pd.DataFrame(decision)
+                show=['Game time (ET)','Game','Market','Best opinion','Brain','System','Why','Odds','Book','Historical W-L-P','Win %','Bayesian confidence','Model probability','Research EV','Decision','Certification']
+                if meta.get('r281_direct_decision',{}).get('revision') in ('R46','R47','R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68'):
+                    if meta['r281_direct_decision']['revision'] in ('R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68'):
+                        show.extend(['Comparison range','Rule N','Exact N','Range N','Verified N','Changed grades'])
+                    show.insert(show.index('Research EV'),'Matched win probability')
+                    show.extend(['Recorded paper ROI','Paper games','Paper through UTC','Independent support','Forecast ROI at assumed -110'])
+                if meta.get('r281_direct_decision',{}).get('revision')=='R68':show.insert(show.index('Decision'),'Recommendation')
+                for c in show:
+                    if c not in df:df[c]=None
+                st.dataframe(df[show],use_container_width=True,hide_index=True,column_config={'Why':st.column_config.TextColumn('Why',width='large'),'System':st.column_config.TextColumn('System',width='medium'),'Certification':st.column_config.TextColumn('Certification',width='large')})
+                if meta.get('r281_direct_decision',{}).get('revision') in ('R46','R47','R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68'):
+                    st.caption('Recorded paper ROI uses one unit per game at original 2026 odds across the entire rule. It cannot qualify a recommendation. Historical W-L-P refers to the displayed reference sample.')
+                    if meta['r281_direct_decision']['revision'] in ('R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68'):
+                        st.caption('Range replay uses historical final scores at the displayed line. Range N counts nearby saved lines. Verified N counts accepted pregame grade references. R49 includes pinned archive lines without exact timestamps. Pooled opinions show whole-rule records. Replay returns are hypothetical.')
+                    else:st.caption('The matched probability and research EV use historical results for this side and line at the displayed odds. PASS includes unverified matches. Only independent, qualified support at the same quote can produce TEST STRONG BET.')
+                else:st.caption('Ranking fixes the historical source lane before comparing outcomes, then prioritizes passing research screens by lower repriced return, posterior and sample size. CORE and STAT are forecast inputs only; passing system opinions take priority. Opposing passing system directions remain PASS — CONFLICT. Reference return is hypothetical, not historical realized ROI; model EV uses a different probability basis. Support is descriptive, not certified independence.')
+            else:st.caption('No upcoming fixtures in this verified publication.')
+            if details:
+                with st.expander('Selected opinion evidence and specific certification holds',expanded=False):
+                    st.dataframe(pd.DataFrame([{k:d.get(k) for k in ('Game','Pick','brain','system','basis','historical_lane','sample_games','posterior_baseline','reference_win_probability','reference_return','reference_lower_return','model_ev','supporting_brains','opposing_brains','r46_record','r46_joint','quote_utc','signal_capture_ref','definition_sha256','sample_sha256','holds')} for d in details]),use_container_width=True,hide_index=True)
+    if active is None or active==1:
+        with tabs[1]:
+            f=q.get('r26k_unified_grade_by_family') or {}; h=q.get('r26k_system_qualification_by_family') or {}; counts=q.get('exact_current_capture_counts') or {}
+            st.dataframe([{'Brain':b,'Current captures':counts.get(b,0),'Picks traced':f.get(b,{}).get('traced_picks',0),'Research graded':f.get(b,{}).get('any_research_graded_picks',0),'Statistical passes':h.get(b,{}).get('statistical_passes',0),'Linked passes':h.get(b,{}).get('linked_statistical_passes',0),'Proofs ready':h.get(b,{}).get('production_proofs_ready',0)} for b in ('CORE','STAT','SYSTEM_MINER','PATHI','BIG_AL','PREDICTION_TRACKER','MARKET_RICH')],use_container_width=True,hide_index=True)
+            if meta.get('r281_direct_decision',{}).get('revision') in ('R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68'):
+                st.markdown('**All triggered live systems**')
+                sr=r52_scenario_board(frame,meta)
+                st.caption('One row per current game, side, market and rule definition. Unbound archived history is descriptive; only the existing final decision engine can qualify a test bet.')
+                if sr:st.dataframe(pd.DataFrame(sr),use_container_width=True,hide_index=True)
+                else:st.caption('No fresh paired R52 scenarios in this publication. Review the full audit and producer coverage.')
+            if fast:_,candidates=r21_dashboard_rows(frame,meta)
+            with st.expander('All current brain/quote candidates',expanded=False):
+                if candidates:st.dataframe(pd.DataFrame(candidates),use_container_width=True,hide_index=True)
+    if active is None or active==2:
+        with tabs[2]:
+            st.caption('Historical statistical passes do not grant betting authority. Exact sample, definition, selection controls, feature vintage and price scope still matter.')
+            st.write({'Verified historical systems':q.get('verified_reference_systems',0),'Statistically passing':q.get('statistically_qualified_reference_systems',0),'Production proofs ready':q.get('historical_proof_ready',0),'Verified methodology':q.get('verified_methodology_count',0)})
+            if q.get('historical_hold_counts'):st.dataframe([{'Hold':k,'Count':v} for k,v in sorted(q['historical_hold_counts'].items(),key=lambda x:-x[1])],use_container_width=True,hide_index=True)
+            with st.expander('Full historical system evidence',expanded=False):
+                _,history=r22_research_detail_rows(frame,meta)
+                if history:
+                    hd=pd.DataFrame(history);st.dataframe(hd,use_container_width=True,hide_index=True)
+                    st.download_button('Download historical evidence',hd.to_csv(index=False),file_name='ncaaf_r26l_history.csv',mime='text/csv',key='r26l_history')
+    if active is None or active==3:
+        with tabs[3]:
+            with st.expander('All model forecasts and individual sportsbook quotes',expanded=False):
+                forecasts,_=r22_research_detail_rows(frame,meta)
+                if forecasts:
+                    fd=pd.DataFrame(forecasts);st.dataframe(fd,use_container_width=True,hide_index=True)
+                    st.download_button('Download forecasts',fd.to_csv(index=False),file_name='ncaaf_r26l_forecasts.csv',mime='text/csv',key='r26l_forecasts')
+            with st.expander('Full publication and qualification diagnostics',expanded=False):st.json(q,expanded=False)
 

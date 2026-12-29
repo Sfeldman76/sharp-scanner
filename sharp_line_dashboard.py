@@ -49343,7 +49343,7 @@ def _render_ncaaf_fast_prediction_ui(df_moves_raw, label, *, selected_picks=None
 
 
 # R21: cache only verified backend publications, never synthesize a pick.
-@st.cache_data(ttl=60,show_spinner=False)
+@st.cache_data(ttl=30,show_spinner=False)
 def _r21_read_published_board_cached():
     from ncaaf_v55_board import read_published_latest
     return read_published_latest()
@@ -49360,6 +49360,16 @@ def _render_ncaaf_fast_prediction_ui(*_v55_args, **_v55_kwargs):
         return
     return render_r22_published_board(st,frame,meta)
 # END V55_BACKEND_AT_ACTUAL_NCAAF_ENTRY_V3
+
+def _r70_render_publication():
+    if st.button('Refresh published board',key='r70_refresh_publication'):
+        _r21_read_published_board_cached.clear()
+    _render_ncaaf_fast_prediction_ui(None,'NCAAF')
+
+_r70_fragment=getattr(st,'fragment',None)
+if callable(_r70_fragment) and os.getenv('HEADLESS','0')!='1':
+    _r70_render_publication=_r70_fragment(run_every=30)(_r70_render_publication)
+
 
 def render_scanner_tab(label, sport_key, container, force_reload=False):
 
@@ -49413,18 +49423,14 @@ def render_scanner_tab(label, sport_key, container, force_reload=False):
         # current quotes and retains all frozen evidence/authority gates.
         if _ncaaf_fast_ui:
             if force_reload:
-                _ncaaf_betting_board_first_cached.clear()
-                read_ncaaf_current_quote_heads_cached.clear()
-                _ncaaf_research_v2_report_cached.clear()
-            with st.spinner('Loading NCAAF betting board (60-second cached snapshot)...'):
-                _selected,_board_meta=_ncaaf_betting_board_first_cached(hours=24)
-            if _board_meta.get('status')=='ERROR':
-                st.error('NCAAF board refresh failed: '+str(_board_meta.get('error','UNKNOWN')))
-                return
-            st.caption('NCAAF betting board: latest per-book quotes; frozen CORE and qualified system votes; 60-second shared cache.')
-            _render_ncaaf_fast_prediction_ui(None,label,selected_picks=_selected,cached_live_info=_board_meta)
-            from v55_any_brain_main_panel import render_any_brain_panel
-            render_any_brain_panel()
+                _r21_read_published_board_cached.clear()
+            # V5.5 publication is the actual decision source; no legacy scanner
+            # query before first paint. Keep old diagnostics on demand.
+            with st.spinner('Loading published NCAAF decisions...'):
+                _r70_render_publication()
+            if st.checkbox('Show additional legacy diagnostics',value=False,key='r70_ncaaf_legacy_diagnostics'):
+                from v55_any_brain_main_panel import render_any_brain_panel
+                render_any_brain_panel()
             return
 
         # NFL first paint is the already-published, current-line authority snapshot.

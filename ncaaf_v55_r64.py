@@ -307,7 +307,7 @@ def evaluate_pair(rule,home,away,evaluator):
     status,side=v55_r26i_vote(rule['market'],rule['direction'],hs,as_)
     return dict(status=status,side=side,home_state=hs,away_state=as_,home_inputs=he,away_inputs=ae,home_atoms=h,away_atoms=a)
 
-def native_events(reg,home,away,market,sides,source_time,at,evaluator,*,pt_ref=None):
+def native_events(reg,home,away,market,sides,source_time,at,evaluator,*,pt_ref=None,coverage=None):
     """Original selection is recorded, never converted to a priced bet here."""
     import ncaaf_v55_backend as b
     events=[];counts=Counter()
@@ -328,43 +328,61 @@ def native_events(reg,home,away,market,sides,source_time,at,evaluator,*,pt_ref=N
     expanded=native_catalog_enabled(reg)
     for sid,rule in reg.get('r64_native_records',{}).items():
         if rule['market']!=market or (not expanded and rule['research_disposition']!='ORIGINAL_RESEARCH_PLAY'):continue
-        counts['CATALOG_RULES_CONSIDERED']+=1
-        atoms=rule['atoms']
-        if expanded and any(not r66_contract_known(a) for a in atoms):
-            counts['UNSUPPORTED_ATOM_CONTRACT_HOLD']+=1;continue
-        if any(b._v55_miner_live_excluded_atom(a) for a in atoms):
-            counts['EXCLUDED_ATOM_HOLD']+=1;continue
-        if expanded and any('ATS' in a for a in atoms) and any(r.get('CFBD_Prior_ATS_Archive_Reference_Used') or r.get('CFBD_Prior_Market_Archive_Reference_Used') for r in (home,away)):
-            counts['PRIOR_ATS_SOURCE_HOLD']+=1;continue
-        if expanded and any(a.startswith(('PT_','PTIDX_','META_PT_')) for a in atoms) and not pt_ref:
-            counts['PT_SOURCE_HOLD']+=1;continue
-        if any(a.startswith(('PTIDX_','META_PT_','PT_EXMETA_','PT_ALL_')) for a in atoms) and not pt_ref:
-            counts['PT_SOURCE_HOLD']+=1;continue
-        if 'STAT_EDGE_2_MINUS' in atoms:
-            counts['STAT_HISTORICAL_LIVE_PARITY_HOLD']+=1;continue
-        if any(a.startswith('CFBD_PORTAL_') for a in atoms) and any(r.get('CFBD_Complete_Portal_Response_Shadow') for r in (home,away)):
-            counts['PORTAL_SHADOW_HOLD']+=1;continue
-        if any(a.startswith('ATS_') for a in atoms) and any(r.get('CFBD_Prior_ATS_Archive_Reference_Used') for r in (home,away)):
-            counts['PRIOR_ATS_SOURCE_HOLD']+=1;continue
-        if expanded and rule['research_disposition']!='ORIGINAL_RESEARCH_PLAY' and not (r66_possible(home,atoms,evaluator) or r66_possible(away,atoms,evaluator)):
-            counts['MISSING_REQUIRED_INPUT_PRECHECK']+=1;continue
-        result=evaluate_pair(rule,home,away,evaluator);counts[result['status']]+=1
-        if result['status']!='FIRED':continue
-        q=sides.get(result['side'])
-        if not q:counts['NO_PAIRED_QUOTE']+=1;continue
-        qt=b.clock(q['quote_observed_at_utc']);kick=b.clock(q['kickoff_utc'])
-        if not qt or not kick or not qt<=at<kick or at-qt>b.timedelta(minutes=b._v55_direct_quote_minutes()):continue
-        receipt={**result,'provider_sha256':provider_sha(evaluator),'source_sha256':rule['source_sha256'],
-                 'feature_asof_utc':source_time.isoformat(),'evaluated_at_utc':at.isoformat(),'pt_ref':pt_ref}
-        fields={k:q[k] for k in ('game_id','market','side','book','line','odds','quote_observed_at_utc','kickoff_utc')}
-        cid=b.sha([PRODUCER,sid,rule['definition_sha256'],fields,receipt])
-        dep='SYSTEM_MINER|FROZEN_V5_SHARED_DISCOVERY'
-        events.append({**fields,'producer':PRODUCER,'source_family':'SYSTEM_MINER','system_id':sid,'frozen_definition_sha256':rule['definition_sha256'],
-                       'r64_native_receipt':receipt,'r26l_trigger_atoms':atoms,'capture_id':cid,
-                       'quote_capture_ref':q.get('quote_capture_ref') or 'bq://sharplogger.sharp_data.sharp_moves_master#'+b.sha(fields),
-                       'signal_observed_at_utc':at.isoformat(),'direction_verified':True,'original_event_created_prospectively':True,
-                       'prospective_evaluation_after_quote':True,'qualification_level':'HISTORICAL_SCREEN_ONLY',
-                       'evidence_family_key':dep,'independence_group':dep,'bet_authority':0})
+        def mark(state):
+            counts[state]+=1
+            if coverage is not None:coverage.setdefault(sid,Counter())[state]+=1
+        try:
+            mark('CATALOG_RULES_CONSIDERED')
+            atoms=rule['atoms']
+            if expanded and any(not r66_contract_known(a) for a in atoms):
+                mark('UNSUPPORTED_ATOM_CONTRACT_HOLD');continue
+            if any(b._v55_miner_live_excluded_atom(a) for a in atoms):
+                mark('EXCLUDED_ATOM_HOLD');continue
+            if expanded and any('ATS' in a for a in atoms) and any(r.get('CFBD_Prior_ATS_Archive_Reference_Used') or r.get('CFBD_Prior_Market_Archive_Reference_Used') for r in (home,away)):
+                mark('PRIOR_ATS_SOURCE_HOLD');continue
+            if expanded and any(a.startswith(('PT_','PTIDX_','META_PT_')) for a in atoms) and not pt_ref:
+                mark('PT_SOURCE_HOLD');continue
+            if any(a.startswith(('PTIDX_','META_PT_','PT_EXMETA_','PT_ALL_')) for a in atoms) and not pt_ref:
+                mark('PT_SOURCE_HOLD');continue
+            if 'STAT_EDGE_2_MINUS' in atoms:
+                mark('STAT_HISTORICAL_LIVE_PARITY_HOLD');continue
+            if any(a.startswith('CFBD_PORTAL_') for a in atoms) and any(r.get('CFBD_Complete_Portal_Response_Shadow') for r in (home,away)):
+                mark('PORTAL_SHADOW_HOLD');continue
+            if any(a.startswith('ATS_') for a in atoms) and any(r.get('CFBD_Prior_ATS_Archive_Reference_Used') for r in (home,away)):
+                mark('PRIOR_ATS_SOURCE_HOLD');continue
+            if expanded and rule['research_disposition']!='ORIGINAL_RESEARCH_PLAY' and not (r66_possible(home,atoms,evaluator) or r66_possible(away,atoms,evaluator)):
+                mark('MISSING_REQUIRED_INPUT_PRECHECK')
+                if coverage is not None:
+                    for atom in atoms:
+                        if not r66_possible(home,[atom],evaluator):coverage[sid]['missing_home:'+atom]+=1
+                        if not r66_possible(away,[atom],evaluator):coverage[sid]['missing_away:'+atom]+=1
+                continue
+            result=evaluate_pair(rule,home,away,evaluator);mark(result['status'])
+            if coverage is not None:
+                for atom in atoms:
+                    if atom not in result['home_atoms']:coverage[sid]['provider_unknown_home:'+atom]+=1
+                    if atom not in result['away_atoms']:coverage[sid]['provider_unknown_away:'+atom]+=1
+            if result['status']!='FIRED':continue
+            q=sides.get(result['side'])
+            if not q:mark('NO_PAIRED_QUOTE');continue
+            qt=b.clock(q['quote_observed_at_utc']);kick=b.clock(q['kickoff_utc'])
+            if not qt or not kick or not qt<=at<kick or at-qt>b.timedelta(minutes=b._v55_direct_quote_minutes()):mark('QUOTE_TIME_HOLD');continue
+            receipt={**result,'provider_sha256':provider_sha(evaluator),'source_sha256':rule['source_sha256'],
+                     'feature_asof_utc':source_time.isoformat(),'evaluated_at_utc':at.isoformat(),'pt_ref':pt_ref}
+            fields={k:q[k] for k in ('game_id','market','side','book','line','odds','quote_observed_at_utc','kickoff_utc')}
+            cid=b.sha([PRODUCER,sid,rule['definition_sha256'],fields,receipt])
+            dep='SYSTEM_MINER|FROZEN_V5_SHARED_DISCOVERY'
+            events.append({**fields,'producer':PRODUCER,'source_family':'SYSTEM_MINER','system_id':sid,'frozen_definition_sha256':rule['definition_sha256'],
+                           'r64_native_receipt':receipt,'r26l_trigger_atoms':atoms,'capture_id':cid,
+                           'quote_capture_ref':q.get('quote_capture_ref') or 'bq://sharplogger.sharp_data.sharp_moves_master#'+b.sha(fields),
+                           'signal_observed_at_utc':at.isoformat(),'direction_verified':True,'original_event_created_prospectively':True,
+                           'prospective_evaluation_after_quote':True,'qualification_level':'HISTORICAL_SCREEN_ONLY',
+                           'evidence_family_key':dep,'independence_group':dep,'bet_authority':0})
+            mark('CAPTURE_PREPARED')
+        except Exception as exc:
+            # A broken single recipe must not suppress unrelated Native rules.
+            mark('RULE_EVALUATION_'+type(exc).__name__)
+            continue
     return events,dict(counts)
 
 def validate_capture(e,reg,at,evaluator):

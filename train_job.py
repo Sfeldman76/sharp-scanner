@@ -451,12 +451,19 @@ def _v55_live_audit_run(*, out, manifest_uri, bucket,
             'models':{},'stages':{},'holds':{},'by_market':{},'by_brain':{},
             'scoring':{},'status':'INCOMPLETE'}
     errors=[]
+    r70_live=backend._r70_enabled()
+    started_at=__import__('time').perf_counter()
     def stage(name, func):
+        started=__import__('time').perf_counter()
         try:
             x=func();result['stages'][name]={'status':'PASS'};return x
         except Exception as e:
             errors.append(name+':'+_v55_live_audit_safe_error(e));result['stages'][name]={'status':'HOLD','error':_v55_live_audit_safe_error(e)}
             return None
+        finally:
+            seconds=round(__import__('time').perf_counter()-started,3)
+            result['stages'][name]['seconds']=seconds
+            if r70_live:print('[NCAAF-V55-R70-STAGE] '+json.dumps({'stage':name,'seconds':seconds,'status':result['stages'][name]['status']}),flush=True)
 
     manifest=stage('manifest_fetch',lambda:_v55_live_audit_read_blob_json(gcs,manifest_uri))
     specs={}
@@ -575,10 +582,13 @@ def _v55_live_audit_run(*, out, manifest_uri, bucket,
                               'source':uri or table}
     # Reconcile the same issuer registry + optional independent proof inputs.
     # This does not convert descriptive game grades into live-qualified rules.
-    proof=stage('frozen_rule_evidence_reconciliation',lambda:
-        _v55_live_qualification_evidence_reconcile(gcs,bucket,backend))
-    if proof is not None:
-        result['stages']['frozen_rule_evidence_reconciliation'].update(proof)
+    if r70_live:
+        result['stages']['frozen_rule_evidence_reconciliation']={'status':'DEFERRED_CANONICAL_RESEARCH_LOOKUP','seconds':0}
+    else:
+        proof=stage('frozen_rule_evidence_reconciliation',lambda:
+            _v55_live_qualification_evidence_reconcile(gcs,bucket,backend))
+        if proof is not None:
+            result['stages']['frozen_rule_evidence_reconciliation'].update(proof)
     # Run the EXISTING verified producer before capture retrieval. This is
     # prospective capture mode. Actual live and research-only expert firings
     # write immutable records and are reconciled by the authority evaluator.
@@ -662,25 +672,29 @@ def _v55_live_audit_run(*, out, manifest_uri, bucket,
                     result['stages']['miner_live_screen_contract'].update(contract)
                 signals.extend(library_signals)
                 scoring_time=datetime.now(timezone.utc)
-        historical_grades=stage('current_pick_historical_grades',lambda:
-            backend.grade_v55_live_picks_from_history(gcs,bucket,signals,pair_ok,bq_client=bq))
-        if historical_grades is not None:
-            result['stages']['current_pick_historical_grades'].update(historical_grades)
-        registry_uri=os.getenv('NCAAF_V55_ROI_REGISTRY_URI','').strip() or (
-            'gs://'+bucket+'/research/ncaaf/v55/two_engine_roi/current_registry.json')
-        try:
-            registry=backend.read_registry(registry_uri)
-            registry_read_error=None
-        except Exception as exc:
-            registry=None
-            registry_read_error=type(exc).__name__+':'+str(exc)[:200]
-        handoff=stage('graded_pick_authority_handoff',lambda:
-            backend.evaluate_v55_grade_handoff(board.to_dict('records'),signals,registry,historical_grades,
-                                              extra_quotes=current,allow_authority=False))
-        if handoff is not None:
-            result['stages']['graded_pick_authority_handoff'].update(
-                handoff[1]['graded_pick_authority_handoff'],registry_uri=registry_uri,
-                registry_read_error=registry_read_error)
+        if r70_live:
+            for name in ('current_pick_historical_grades','graded_pick_authority_handoff'):
+                result['stages'][name]={'status':'DEFERRED_CANONICAL_SAVED_RESEARCH','seconds':0}
+        else:
+            historical_grades=stage('current_pick_historical_grades',lambda:
+                backend.grade_v55_live_picks_from_history(gcs,bucket,signals,pair_ok,bq_client=bq))
+            if historical_grades is not None:
+                result['stages']['current_pick_historical_grades'].update(historical_grades)
+            registry_uri=os.getenv('NCAAF_V55_ROI_REGISTRY_URI','').strip() or (
+                'gs://'+bucket+'/research/ncaaf/v55/two_engine_roi/current_registry.json')
+            try:
+                registry=backend.read_registry(registry_uri)
+                registry_read_error=None
+            except Exception as exc:
+                registry=None
+                registry_read_error=type(exc).__name__+':'+str(exc)[:200]
+            handoff=stage('graded_pick_authority_handoff',lambda:
+                backend.evaluate_v55_grade_handoff(board.to_dict('records'),signals,registry,historical_grades,
+                                                  extra_quotes=current,allow_authority=False))
+            if handoff is not None:
+                result['stages']['graded_pick_authority_handoff'].update(
+                    handoff[1]['graded_pick_authority_handoff'],registry_uri=registry_uri,
+                    registry_read_error=registry_read_error)
     event_count=_v55_audit_Counter(backend.family(x.get('source_family') or x.get('Source_Family')) for x in signals)
     capture_refs={str(x.get('signal_capture_ref') or x.get('source_capture_ref')) for x in signals}
     result['live_signal_reconciliation']={
@@ -695,7 +709,8 @@ def _v55_live_audit_run(*, out, manifest_uri, bucket,
         'does_not_require_core_origination':True}
     if inputs and qrows and specs and manifest is not None:
         shadow=stage('existing_backend_score_snapshot',lambda:backend.score_snapshot(
-            specs,manifest,inputs,qrows,signals,now=scoring_time))
+            specs,manifest,inputs,qrows,signals,now=scoring_time,
+            **({'initial_miner_pairs':result['stages'].get('published_miner_library',{}).get('r70_selected_miner_pairs',{})} if r70_live else {})))
         if shadow is not None:
             result['scoring']={k:v for k,v in shadow.items() if k!='records'}
             rows=shadow.get('records',[])
@@ -749,6 +764,10 @@ def _v55_live_audit_run(*, out, manifest_uri, bucket,
         result['status']=('PASS_SCORING_AND_ORIGINAL_EVENT_HANDOFF' if signals else
                           'PASS_SHADOW_SCORING__HOLD_ORIGINAL_EVENT_PRODUCER')
     else:result['status']='HOLD_NO_COMPLETE_LIVE_SCORING_CHAIN'
+    if r70_live:
+        result['r70_stage_seconds']={k:v['seconds'] for k,v in result['stages'].items() if 'seconds' in v}
+        result['r70_live_seconds']=round(__import__('time').perf_counter()-started_at,3)
+        print('[NCAAF-V55-R70-TIMING] '+json.dumps({'seconds':result['r70_live_seconds'],'stages':result['r70_stage_seconds']},sort_keys=True),flush=True)
     Path(out).parent.mkdir(parents=True,exist_ok=True)
     Path(out).write_text(json.dumps(result,indent=2,sort_keys=True,default=str,allow_nan=False)+'\n')
     return result
@@ -805,7 +824,8 @@ def _v55_ensure_current_cfbd(*, sport, market, log_func, bucket):
         raise RuntimeError("NCAAF_CFBD_REFRESH_LOADER_NOT_IN_DEPLOYED_IMAGE") from exc
     from google.cloud import bigquery, storage
     season = int(os.getenv("NCAAF_CFBD_REFRESH_SEASON", str(datetime.now(timezone.utc).year)))
-    max_age = float(os.getenv("NCAAF_CFBD_MAX_AGE_HOURS", "0.5"))
+    r70_live = route == "ncaaf_v55_live_audit" and all(os.getenv("NCAAF_V55_"+x)=="1" for x in ("R70_ENABLED","R68_ENABLED","R63_CANONICAL")) and os.getenv("NCAAF_V55_BET_AUTHORITY_MODE","OFF").upper()=="OFF"
+    max_age = float(os.getenv("NCAAF_V55_R70_CFBD_MAX_AGE_HOURS","3") if r70_live else os.getenv("NCAAF_CFBD_MAX_AGE_HOURS", "0.5"))
     if not 0 < max_age <= 168:
         raise ValueError("NCAAF_CFBD_INVALID_MAX_AGE_HOURS")
     project = os.getenv("GCP_PROJECT", "sharplogger")
@@ -862,7 +882,10 @@ def main():
 
     # On every backend-driven NCAAF job, check CFBD; refresh at a 30-minute age. Applies to
     # NCAAF live audit, Weekly Update and Heavy Research; no historical refit.
-    _v55_ensure_current_cfbd(sport=sport, market=market, log_func=log_func, bucket=bucket)
+    cfbd_started=__import__('time').perf_counter()
+    cfbd_result=_v55_ensure_current_cfbd(sport=sport, market=market, log_func=log_func, bucket=bucket)
+    if str(sport).upper().strip()=='NCAAF' and str(market).lower().strip()=='ncaaf_v55_live_audit' and os.getenv('NCAAF_V55_R70_ENABLED')=='1':
+        print('[NCAAF-V55-R70-STAGE] '+json.dumps({'stage':'cfbd_freshness','seconds':round(__import__('time').perf_counter()-cfbd_started,3),'status':(cfbd_result or {}).get('status')}),flush=True)
 
     # Optional maintenance route; normal backend-driven cycles already check CFBD.
     # No seven-brain audit, training, market scoring or bet publication.

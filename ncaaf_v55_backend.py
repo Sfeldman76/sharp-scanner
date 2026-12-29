@@ -5823,6 +5823,38 @@ def _v55_power_live_inputs(bq,gcs,bucket,at,fixtures,features,first_refs):
     return fields,audit
 
 
+def _r70_enabled():
+    return (os.getenv('NCAAF_V55_R70_ENABLED')=='1' and _r63_enabled()
+            and os.getenv('NCAAF_V55_R68_ENABLED')=='1'
+            and _v55_r32_enabled() and _v55_r40_enabled() and _v55_r41_enabled()
+            and __import__('ncaaf_v55_r66').unified_enabled())
+
+
+def _r70_pair_signature(sides):
+    # Exact quote identity + kickoff; no approximate matching or retimestamping.
+    return sha([[str(v) for v in (*_v55_r4_quote_key(q),clock(q.get('kickoff_utc')))]
+                for _,q in sorted(sides.items())])
+
+
+def _r70_changed_miner_pairs(fresh,initial,at,repair_targets=None):
+    # A market may have already been model-scored even when its currently
+    # selected Miner book was never evaluated. Compare actual producer pairs.
+    if initial is None:return set()
+    books=defaultdict(dict)
+    paired,_=v55_validate_shadow_quote_pairs(fresh)
+    for q in paired:
+        qt,kick=clock(q.get('quote_observed_at_utc')),clock(q.get('kickoff_utc'))
+        if qt and kick and qt<=at<kick:
+            books[q['game_id'],q['market'],q['book']][q['side']]=q
+    best={}
+    for (g,m,book),sides in books.items():
+        if len(sides)!=2:continue
+        rank=(_r54_pair_rank(sides,repair_targets or {},at),min(clock(q['quote_observed_at_utc']) for q in sides.values()),book)
+        if (g,m) not in best or rank>best[g,m][0]:best[g,m]=(rank,sides)
+    return {(g,m) for (g,m),(_,sides) in best.items()
+            if initial.get(g+'|'+m)!=_r70_pair_signature(sides)}
+
+
 def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, bucket,
                                  bq_client=None, horizon_days=7, now=None, receipt_repair_targets=None):
     """Evaluate the published full-history library with its pinned atom provider."""
@@ -5831,7 +5863,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
     at=clock(now) if now is not None else datetime.now(timezone.utc)
     rules,counts,uri,digest,evaluate_atoms=_v55_published_miner_library(storage_client,bucket)
     import ncaaf_v55_r64 as r64
-    native_reg={};native_counts=Counter()
+    native_reg={};native_counts=Counter();native_coverage={}
     if r64.enabled():
         try:
             import ncaaf_v55_research_database as research_db
@@ -6623,7 +6655,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                 try:
                     native_rows=_v55_r26i_live_pair(row,ap,hp,fixture,gid,teams,held_teams,at,mkt,rules,evaluate_atoms,bool(source_time and source_time<=at<kickoff),return_rows=True)
                     if native_rows:
-                        events64,counts64=r64.native_events(native_reg,*native_rows,mkt,sides,source_time,at,evaluate_atoms,pt_ref=pt_ref)
+                        events64,counts64=r64.native_events(native_reg,*native_rows,mkt,sides,source_time,at,evaluate_atoms,pt_ref=pt_ref,coverage=native_coverage)
                         native_counts.update(counts64)
                         prepared.extend(e for e in events64 if e['capture_id'] not in prior_ids)
                     else:native_counts['SIDE_INPUT_HOLD']+=1
@@ -6850,7 +6882,19 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
         'structural_unavailable_atom_evaluations':len(structural),'structural_unavailable_atoms':structural,
         'missing_atoms_still_unknown':sum(availability.values())-len(structural),
         'structural_exclusions_do_not_change_raw_coverage':True}
+    if r64.enabled():
+        audit['r69_native_system_coverage']={
+            'database_loaded':bool(native_reg),
+            'catalog_rules':len(native_reg.get('r64_native_records',{})),
+            'counts':dict(native_counts),
+            'systems':{sid:dict(native_coverage.get(sid,{})) for sid in native_reg.get('r64_native_records',{})},
+            'persisted_by_system':dict(Counter(e['system_id'] for e in captured if e.get('producer')==r64.PRODUCER)),
+            'bet_authority':0,
+        }
     audit['capture']=capture_audit
+    if _r70_enabled():
+        audit['r70_selected_miner_pairs']={g+'|'+m:_r70_pair_signature(sides)
+                                          for (g,m),(_,sides) in pairs.items()}
     return captured,audit
 
 
@@ -12577,7 +12621,7 @@ def _v55_r39_refresh_direct_shadow(boards,shadow,*,bq=None,at,events=(),feature_
         audit.update(status='PASS_FINAL_EXACT_PRICE_RECHECK' if fresh or not _v55_r40_enabled() else 'HOLD_NO_FRESH_PAIRS',retained_original_quote_sides=len(matched),original_quote_sides=len(shadow.get('records',[])),new_capture_required=True)
         if _v55_r40_enabled():
             audit['r40_raw_price_rows']=json.loads(json.dumps(raw,default=str,allow_nan=False))
-            refreshed,new,audit2=_v55_r40_reexecute(boards,feature_rows,events,fresh,raw,matched,bq=bq,gcs=gcs,models=models,manifest=manifest,at=at)
+            refreshed,new,audit2=_v55_r40_reexecute(boards,feature_rows,events,fresh,raw,matched,bq=bq,gcs=gcs,models=models,manifest=manifest,at=at,initial_miner_pairs=shadow.get('r70_initial_miner_pairs'))
             audit['r40_native_reexecution']=audit2
             if _v55_r46_enabled() and fresh:
                 # Long native runs can exhaust the original quote window. Refresh once,
@@ -12587,7 +12631,7 @@ def _v55_r39_refresh_direct_shadow(boards,shadow,*,bq=None,at,events=(),feature_
                     retry_cfg=bigquery.QueryJobConfig(query_parameters=[bigquery.ScalarQueryParameter('now','TIMESTAMP',stamp)])
                     return [dict(r.items()) for r in bq.query(sql,job_config=retry_cfg).result()]
                 def reexecute(new_pairs,new_raw,retained):
-                    return _v55_r40_reexecute(boards,feature_rows,events,new_pairs,new_raw,retained,bq=bq,gcs=gcs,models=models,manifest=manifest,at=stamp)
+                    return _v55_r40_reexecute(boards,feature_rows,events,new_pairs,new_raw,retained,bq=bq,gcs=gcs,models=models,manifest=manifest,at=stamp,initial_miner_pairs=shadow.get('r70_initial_miner_pairs'))
                 refreshed,new=_v55_r46_refresh_expired(boards,fresh,refreshed,new,audit,stamp,reload_market,reexecute)
             return {**shadow,'r39_direct_fresh_records':refreshed,'r39_final_quote_recheck':audit,'r40_fresh_events':new}
     except Exception as exc:
@@ -12615,7 +12659,7 @@ def _v55_r40_verify_new_events(events,fresh,gcs,at):
     return out,dict(holds)
 
 
-def _v55_r40_reexecute(boards,features,events,fresh,raw,matched,*,bq,gcs,models,manifest,at):
+def _v55_r40_reexecute(boards,features,events,fresh,raw,matched,*,bq,gcs,models,manifest,at,initial_miner_pairs=None):
     """Run native producers once for refreshed game/market groups, never relabel an old capture.
 
     Models are optional and must be the already hash/schema-checked live specs.
@@ -12655,6 +12699,12 @@ def _v55_r40_reexecute(boards,features,events,fresh,raw,matched,*,bq,gcs,models,
                 if _r54_enabled():repair54[k].add(key)
         report['r47_retry_games']=len(retry47)
         if _r54_enabled():report['r54_repair_scope']={'exact_quote_sides':len(repair54),'rule_quote_targets':sum(map(len,repair54.values())),'games':len(retry47)}
+    if _r70_enabled() and initial_miner_pairs is not None:
+        extra=_r70_changed_miner_pairs(fresh,initial_miner_pairs,at,repair54)
+        report['r70_miner_pair_changed_or_not_evaluated']=len(extra)
+        report['r70_extra_game_markets_reexecuted']=len(extra-changed)
+        changed.update(extra)
+        report['changed_game_markets']=len(changed)
     if not changed and not retry47:return fresh_records(at),[],report
     # In the worker path the verified feature snapshots are supplied by the
     # current invocation; the job passes the very same audited inputs.
@@ -12683,10 +12733,12 @@ def _v55_r40_reexecute(boards,features,events,fresh,raw,matched,*,bq,gcs,models,
     changed_games={g for g,m in changed}; subset=[q for q in fresh if (q['game_id'],q['market']) in changed]
     board=pd.DataFrame([normalized[g] for g in sorted(changed_games) if g in normalized]); bucket=os.getenv('MODEL_BUCKET','sharp-models'); new=[]
     def run(name,fn):
+        started=__import__('time').perf_counter()
         try:
             rows,audit=fn();new.extend(rows)
-            report['producers'][name]={'status':audit.get('status'),'returned_events':len(rows),'details':{k:audit[k] for k in ('by_market','by_brain','directional_holds','error','reason','paired_quote_audit','r54_input_recording',* (('execution_rules','research_rules','saved_expert_catalog','cfbd_bigal_inputs','pathi_recorded_openers','expert_feature_hold','r26h_qb_archive_priors','qualification_lookup') if _v55_r41_enabled() else ())) if k in audit}}
+            report['producers'][name]={'status':audit.get('status'),'returned_events':len(rows),'details':{k:audit[k] for k in ('by_market','by_brain','directional_holds','error','reason','paired_quote_audit','r54_input_recording','r69_native_system_coverage','r64_native_counts',* (('execution_rules','research_rules','saved_expert_catalog','cfbd_bigal_inputs','pathi_recorded_openers','expert_feature_hold','r26h_qb_archive_priors','qualification_lookup') if _v55_r41_enabled() else ())) if k in audit}}
         except Exception as exc:report['producers'][name]={'status':'HOLD_NATIVE_PRODUCER_EXCEPTION','error':type(exc).__name__+':'+str(exc)[:300]}
+        finally:report['producers'][name]['seconds']=round(__import__('time').perf_counter()-started,3)
     if retry47-changed_games:
         retry_board=pd.DataFrame([normalized[g] for g in sorted(retry47-changed_games) if g in normalized])
         retry_quotes=[q for q in fresh if q['game_id'] in retry47-changed_games]
@@ -13588,21 +13640,29 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None):
     if _r47_enabled():events=_r47_current(events or [],at)
     if _v55_r41_enabled():shadow=_v55_r41_active_shadow(shadow)
     pairs=_r52_pair_map(shadow,at); capture_map={};ambiguous=set()
+    handoff=defaultdict(Counter)
+    def note(e,reason):
+        if _r70_enabled() and family(e.get('source_family'))=='SYSTEM_MINER':handoff[s(e.get('system_id'))][reason]+=1
     for e in events or []:
         if not isinstance(e,dict):continue
         f=family(e.get('source_family')); k=(_v55_r4_quote_key(e),clock(e.get('kickoff_utc')))
         g,m,side,book,line,odds,qt=k[0]; kick=k[1];obs=clock(e.get('signal_observed_at_utc'));ref=s(e.get('signal_capture_ref'))
-        if not (f in BRAINS and g and m in ('spreads','totals','h2h') and side in (('OVER','UNDER') if m=='totals' else ('HOME','AWAY')) and ref and k in pairs and qt and obs and kick and qt<=obs<=at<kick):continue
+        if not (f in BRAINS and g and m in ('spreads','totals','h2h') and side in (('OVER','UNDER') if m=='totals' else ('HOME','AWAY')) and ref and qt and obs and kick and qt<=obs<=at<kick):
+            note(e,'INVALID_IDENTITY_OR_CHRONOLOGY');continue
+        if k not in pairs:
+            note(e,'NO_FINAL_EXACT_FRESH_PAIR');continue
         try:
             ident=r64.validate_capture(e,reg,at,_extended_atoms) if r64.enabled() and e.get("producer")==r64.PRODUCER else _v55_r43_capture_identity(e,obs)
         except (KeyError,TypeError,AttributeError,ValueError):ident=None
-        if not ident:continue
+        if not ident:
+            note(e,'CAPTURE_DEFINITION_OR_RECEIPT_HOLD');continue
         capture_key=(k,ref)
         if capture_key in capture_map and capture_map[capture_key][0]!=e:ambiguous.add(capture_key)
         capture_map[capture_key]=(e,ident)
     live=defaultdict(dict); examples={}
     for (k,ref),(e,ident) in capture_map.items():
-        if (k,ref) in ambiguous:continue
+        if (k,ref) in ambiguous:
+            note(e,'AMBIGUOUS_CAPTURE_REF');continue
         member='|'.join(ident); ok=True
         if ident[0]=='SYSTEM_MINER' and not (r64.enabled() and e.get('producer')==r64.PRODUCER):
             try:ok=not _r46_miner_hold(e,'|'.join(ident[:3]))
@@ -13610,6 +13670,7 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None):
         previous=live[k].get(member)
         if ok:live[k][member]=min(previous,ref) if previous else ref
         elif not previous:live[k][member]=''
+        note(e,'EXACT_CAPTURE_ACCEPTED' if ok else 'PREGAME_RULE_INPUT_HOLD')
         examples[k,member]=e
     from itertools import combinations
     scenarios=[];groups=defaultdict(list); all_results=[]; best={}
@@ -13686,6 +13747,9 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None):
             r52_status='COMPLETE',r52_scenarios=scenarios,r52_combinations=combo,r52_by_brain=coverage,
             displayed_test_bets=sum(x['decision']=='TEST BET' for ops in out.values() for x in ops),
             valid_systems=len(set(reg.get('r58_joint_records',{}))|{k for k,v in reg.get('r63_saved_assessments',{}).items() if r65.enabled() and 'direct_history' in v}),r63_decision_counts=dict(Counter(x['decision'] for x in all_results)))
+        if _r70_enabled():
+            direct_audit['r70_miner_handoff']={sid:dict(c) for sid,c in handoff.items()}
+            direct_audit['r70_miner_inventory']=sum(x.startswith('SYSTEM_MINER|') for x in reg.get('r63_runtime_identities',{}))
         if r66.unified_enabled():
             direct_audit['r68_recommendations']=dict(Counter(op['recommendation'] for ops in out.values() for op in ops))
             direct_audit['r68_recommendation_rows']=[{'game':gid,'market':op['market'],'side':op['side'],'line':op['line'],'odds':op['odds'],'book':op['book'],'brain':op['brain'],'system':op['system'],'recommendation':op['recommendation'],'w':op.get('wins'),'l':op.get('losses'),'p':op.get('pushes'),'ev':op.get('reference_return'),'source_selection_verified':(op.get('r58_joint_proof') or {}).get('selection',{}).get('selection_verified')} for gid,ops in out.items() for op in ops if op['recommendation']=='BET']
@@ -14132,11 +14196,13 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
     return dict(out)
 
 
-def _v55_r32_audit_decisions(inputs,quotes,events,history,records,*,now,gcs=None,models=None,manifest=None):
+def _v55_r32_audit_decisions(inputs,quotes,events,history,records,*,now,gcs=None,models=None,manifest=None,initial_miner_pairs=None):
     """Manual audit uses the production decision function, without publishing."""
     if not _v55_r32_enabled():return {'status':'NOT_REQUESTED','bet_authority':0}
     shadow=_v55_r30_pair_records({'records':records,'scored_market_sides':len(records),'scored_games':len({r['game_id'] for r in records})},quotes,now)
     audit={}
+    started=__import__('time').perf_counter()
+    if _r70_enabled():shadow['r70_initial_miner_pairs']=initial_miner_pairs
     if _r50_enabled():
         events,restore50=_r50_restore(events,gcs,clock(now))
     if _v55_r40_enabled():
@@ -14145,7 +14211,13 @@ def _v55_r32_audit_decisions(inputs,quotes,events,history,records,*,now,gcs=None
         shadow=_v55_r39_refresh_direct_shadow(inputs,shadow,at=market_at,events=events,feature_rows=inputs,gcs=gcs,models=models,manifest=manifest)
         events=list(events)+shadow.get('r40_fresh_events',[])
     elif _v55_r39_enabled():shadow=_v55_r39_refresh_direct_shadow(inputs,shadow,at=now)
+    refreshed_at=__import__('time').perf_counter()
     opinions=_v55_r26l_display_opinions(inputs,history,shadow,events,now=datetime.now(timezone.utc) if _v55_r39_enabled() else now,direct_audit=audit)
+    if _r70_enabled():
+        # Canonical early-return previously omitted the closing quote audit.
+        audit['r39_final_quote_recheck']=shadow.get('r39_final_quote_recheck',{})
+        audit['r70_timings']={'restore_and_final_refresh_seconds':round(refreshed_at-started,3),
+                              'saved_decision_seconds':round(__import__('time').perf_counter()-refreshed_at,3)}
     if _r50_enabled():audit['r50_restore']=restore50
     if _v55_r41_enabled():
         audit['r41_opinions']=opinions
@@ -14165,7 +14237,7 @@ def _v55_r32_audit_decisions(inputs,quotes,events,history,records,*,now,gcs=None
 
 
 def _v55_r41_compact_decision(audit):
-    out={k:v for k,v in audit.items() if k not in ('r68_recommendation_rows','r55_inventory','r52_scenarios','r52_combinations','r50_replay','r47_missing','r47_research','r46_unpaired','r46_scenarios','r43_priority_systems','r43_settlement_identities','r41_opinions','r41_historical_receipts','test_decisions','r42_identity_recovery_worklist','r42_source_recovery_counts')}
+    out={k:v for k,v in audit.items() if k not in ('r70_miner_handoff','r68_recommendation_rows','r55_inventory','r52_scenarios','r52_combinations','r50_replay','r47_missing','r47_research','r46_unpaired','r46_scenarios','r43_priority_systems','r43_settlement_identities','r41_opinions','r41_historical_receipts','test_decisions','r42_identity_recovery_worklist','r42_source_recovery_counts')}
     if 'r41_historical_receipts' in audit:out['r41_historical_receipt_count']=len(audit['r41_historical_receipts'])
     if 'r41_identity_receipt' in out:out['r41_identity_receipt']={k:v for k,v in out['r41_identity_receipt'].items() if k not in ('by_system','definition_inventory')}
     if isinstance(out.get('r39_final_quote_recheck'),dict):
@@ -19503,7 +19575,7 @@ def _v55_r18_market_quote_inference(models, manifest, q, live_market, *, capture
 
 
 def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,storage_client=None,
-                   capture_model_origins=None, defer_history=False, r42_model_refresh_only=False):
+                   capture_model_origins=None, defer_history=False, r42_model_refresh_only=False, initial_miner_pairs=None):
     """Score audited forward feature snapshots and actual fresh paired quotes.
 
     No probability or odds is synthesized if a required feature or current quote
@@ -20000,7 +20072,7 @@ def score_snapshot(models, manifest, inputs, quotes, signals=(), *,now=None,stor
     if not defer_history and _v55_r32_enabled():
         # Identical decision function as production publication; no board write.
         try:
-            r32_direct_audit=_v55_r32_audit_decisions(inputs,quotes,combined_events,saved_history,records,now=datetime.now(timezone.utc),**({'gcs':storage_client,'models':models,'manifest':manifest} if _v55_r40_enabled() else {}))
+            r32_direct_audit=_v55_r32_audit_decisions(inputs,quotes,combined_events,saved_history,records,now=datetime.now(timezone.utc),initial_miner_pairs=initial_miner_pairs,**({'gcs':storage_client,'models':models,'manifest':manifest} if _v55_r40_enabled() else {}))
             if _v55_r41_enabled():
                 r32_direct_audit['r41_original_model_evaluation']=model_capture_audit.get('by_family_evaluation',{})
                 r32_direct_audit['r41_initial_exact_captures_by_family']={f:exact_counts.get(f,0) for f in sorted(BRAINS)}
