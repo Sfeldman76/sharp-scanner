@@ -236,6 +236,18 @@ def publish_dataframe(weekly, audit, *, bq_client=None, publication_type="WEEKLY
     if len(weekly) > 10000:
         raise RuntimeError("V55_BOARD_UNEXPECTED_ROW_VOLUME")
     _verify_authorized_rows(weekly,audit)
+    import os
+    if os.getenv('NCAAF_V55_R74_ENABLED')=='1' or audit.get('r74_backend_revision')=='R74':
+        if (audit.get('r74_backend_revision')!='R74' or audit.get('r74_publication_route')!='CANONICAL_LIVE_JOB'
+                or audit.get('r73_backend_revision')!='R73' or audit.get('r281_direct_decision',{}).get('revision')!='R68'
+                or audit.get('r281_direct_decision',{}).get('status')!='PASS_DIRECT_DECISION_TEST'
+                or not audit.get('r74_decision_at_utc') or 'r73_expected_recommendations' not in audit):
+            raise RuntimeError('R74_LEGACY_OR_INCOMPLETE_PUBLICATION_BLOCKED')
+        at=_utcnow()
+        decided=_timestamp(audit['r74_decision_at_utc'])
+        if pd.isna(decided) or decided.to_pydatetime()>at:raise RuntimeError('R74_INVALID_DECISION_CLOCK')
+        rr=r73_recommendation_readback(weekly,{**audit,'publication_status':'PASS','published_at_utc':at.isoformat()},now=at)
+        if rr['status']!='PASS':raise RuntimeError('R74_PREPUBLICATION_RECOMMENDATION_MISMATCH:'+str(rr)[:300])
     publication_type = str(publication_type).upper()
     if publication_type not in ("WEEKLY", "MARKET_REFRESH"):
         raise ValueError("V55_INVALID_PUBLICATION_TYPE")
@@ -305,6 +317,8 @@ def publish_dataframe(weekly, audit, *, bq_client=None, publication_type="WEEKLY
             "priced_games":int(audit.get("priced_games",0) or 0),"type":publication_type,
             "published_at":now,"v55_bet_authority":int(audit.get("v55_bet_authority",0) or 0),
             "authorized_bets":int(audit.get("v55_authorized_bet_rows",0) or 0)}
+    if audit.get("r74_backend_revision")=="R74":
+        result.update(r74_backend_revision="R74",r74_decision_at_utc=audit["r74_decision_at_utc"])
     logging.info("[NCAAF-V55-BOARD-PUBLISH] %s",json.dumps(result,sort_keys=True))
     return result
 
@@ -316,12 +330,27 @@ def read_published_latest(*, bq_client=None, max_market_age_minutes=180):
     from google.cloud import bigquery
     import pandas as pd
     client=bq_client or bigquery.Client(project="sharplogger")
+    # Once a complete R74 snapshot exists, a legacy writer (even an older
+    # deployed image) cannot make its later write the displayed snapshot.
+    # Order canonical decisions by evaluation time, not by completion order.
+    # Stale canonical snapshots still go through the existing freshness mask.
+    # Explicit rollback is available only via a dashboard environment switch.
+    import os
+    canonical_order=("""
+        CASE WHEN JSON_VALUE(audit_json,'$.r74_backend_revision')='R74'
+          AND JSON_VALUE(audit_json,'$.r74_publication_route')='CANONICAL_LIVE_JOB'
+          AND SAFE_CAST(JSON_VALUE(audit_json,'$.r74_decision_at_utc') AS TIMESTAMP) IS NOT NULL
+          THEN 1 ELSE 0 END DESC,
+        CASE WHEN JSON_VALUE(audit_json,'$.r74_backend_revision')='R74'
+          AND JSON_VALUE(audit_json,'$.r74_publication_route')='CANONICAL_LIVE_JOB'
+          THEN SAFE_CAST(JSON_VALUE(audit_json,'$.r74_decision_at_utc') AS TIMESTAMP) ELSE published_at END DESC,
+        """ if os.getenv('NCAAF_V55_R74_ALLOW_LEGACY_BOARD')!='1' else '')
     q=f"""SELECT snapshot_id,published_at,record_kind,payload_json,audit_json,
               row_count,payload_sha256,publication_type
         FROM `{TABLE}`
         WHERE snapshot_id=(SELECT snapshot_id FROM `{TABLE}`
                            WHERE record_kind='COMPLETE'
-                           ORDER BY published_at DESC LIMIT 1)"""
+                           ORDER BY {canonical_order} published_at DESC,snapshot_id DESC LIMIT 1)"""
     rows=list(client.query(q).result())
     commits=[r for r in rows if r.record_kind=='COMPLETE']
     if len(commits)!=1:raise RuntimeError('V55_BQ_PUBLICATION_INCOMPLETE_OR_MISSING')
@@ -3977,7 +4006,7 @@ def render_r26l_published_board(st,frame,meta):
         st.subheader('Current research BET recommendations')
         receipt=r73_recommendation_readback(frame,meta,details=details)
         bets=[r for r in decision if r.get('Recommendation')=='BET']
-        st.caption('R73 board · Snapshot '+str(meta.get('snapshot_id','unknown'))+' · '+str(len(bets))+' current recommendations · Betting authority OFF. Research returns are estimates, not guaranteed or certified wins.')
+        st.caption(('R74 board' if meta.get('r74_backend_revision')=='R74' else 'R73 board')+' · Snapshot '+str(meta.get('snapshot_id','unknown'))+' · '+str(len(bets))+' current recommendations · Betting authority OFF. Research returns are estimates, not guaranteed or certified wins.')
         if bets:
             cols=['Recommendation','Game time (ET)','Game','Best opinion','Odds','Book','Brain','Research EV','Historical W-L-P','Certification']
             st.dataframe(pd.DataFrame(bets)[cols],use_container_width=True,hide_index=True)

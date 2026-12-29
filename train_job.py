@@ -889,10 +889,22 @@ def main():
     if HEADLESS:
         install_streamlit_shim(log_func)
 
-    # On every backend-driven NCAAF job, check CFBD; refresh at a 30-minute age. Applies to
-    # NCAAF live audit, Weekly Update and Heavy Research; no historical refit.
+    # R74: only the dedicated maintenance route may refresh CFBD. A live
+    # worker still requires the exact successful-pull clock AND warehouse readback.
     cfbd_started=__import__('time').perf_counter()
-    cfbd_result=_v55_ensure_current_cfbd(sport=sport, market=market, log_func=log_func, bucket=bucket)
+    r74_live=(str(sport).upper().strip()=='NCAAF' and str(market).lower().strip()=='ncaaf_v55_live_audit' and os.getenv('NCAAF_V55_R74_ENABLED')=='1')
+    if r74_live:
+        import ncaaf_v55_backend as _r74_backend
+        from ncaaf_v55_r74 import cfbd_state
+        from google.cloud import bigquery as _r74_bq
+        if not _r74_backend._r74_enabled() or os.getenv('NCAAF_V55_R74_CFBD_READ_ONLY')!='1':
+            raise RuntimeError('R74_LIVE_WORKER_CONFIGURATION_INCOMPLETE')
+        cfbd_result=cfbd_state(_r74_bq.Client(project=os.getenv('GCP_PROJECT','sharplogger')),gcs,bucket)
+        log_func('[NCAAF-V55-R74-CFBD-READ-ONLY] '+json.dumps(cfbd_result,sort_keys=True,default=str))
+        if cfbd_result['status']!='PASS_ALREADY_FRESH':
+            raise RuntimeError('R74_CFBD_MAINTENANCE_REQUIRED__RUN_NCAAF_CFBD_REFRESH')
+    else:
+        cfbd_result=_v55_ensure_current_cfbd(sport=sport, market=market, log_func=log_func, bucket=bucket)
     if str(sport).upper().strip()=='NCAAF' and str(market).lower().strip()=='ncaaf_v55_live_audit' and os.getenv('NCAAF_V55_R70_ENABLED')=='1':
         print('[NCAAF-V55-R70-STAGE] '+json.dumps({'stage':'cfbd_freshness','seconds':round(__import__('time').perf_counter()-cfbd_started,3),'status':(cfbd_result or {}).get('status')}),flush=True)
 
@@ -935,10 +947,12 @@ def main():
             "scored_games": result.get("scoring", {}).get("scored_games", 0),
             "scored_market_sides": result.get("scoring", {}).get("scored_market_sides", 0),
             "bet_authority": 0}, sort_keys=True))
-        if refresh_requested:
+        if refresh_requested or r74_live:
             publication=result.get("scoring",{}).get("r21_research_board_publication",{})
             if publication.get("status")!="PASS" or not publication.get("snapshot_id"):
                 raise RuntimeError("NCAAF_V55_REFRESH_PUBLICATION_HOLD__SEE_gs://"+bucket+"/"+result_key)
+            if r74_live and (publication.get('r73_recommendation_readback') or {}).get('status')!='PASS':
+                raise RuntimeError('R74_EXACT_RECOMMENDATION_READBACK_HOLD__SEE_gs://'+bucket+'/'+result_key)
         if not str(result.get("status", "")).startswith("PASS"):
             raise RuntimeError("NCAAF_V55_LIVE_AUDIT_HOLD__SEE_" + "gs://" + bucket + "/" + result_key)
         return

@@ -5842,6 +5842,10 @@ def _r73_enabled():
     return os.getenv('NCAAF_V55_R73_ENABLED')=='1' and _r72_enabled()
 
 
+def _r74_enabled():
+    return os.getenv('NCAAF_V55_R74_ENABLED')=='1' and _r73_enabled()
+
+
 def _r73_miner_fixture_labels(board_rows,features,at,cache):
     """Preserve initial ordered school labels within this execution only.
 
@@ -14507,7 +14511,9 @@ def _v55_r32_audit_decisions(inputs,quotes,events,history,records,*,now,gcs=None
         events=list(events)+shadow.get('r40_fresh_events',[])
     elif _v55_r39_enabled():shadow=_v55_r39_refresh_direct_shadow(inputs,shadow,at=now)
     refreshed_at=__import__('time').perf_counter()
-    opinions=_v55_r26l_display_opinions(inputs,history,shadow,events,now=datetime.now(timezone.utc) if _v55_r39_enabled() else now,direct_audit=audit)
+    decision_at=datetime.now(timezone.utc) if _v55_r39_enabled() else now
+    opinions=_v55_r26l_display_opinions(inputs,history,shadow,events,now=decision_at,direct_audit=audit)
+    if _r74_enabled():audit['r74_decision_at_utc']=decision_at.isoformat()
     if _r70_enabled():
         # Canonical early-return previously omitted the closing quote audit.
         audit['r39_final_quote_recheck']=shadow.get('r39_final_quote_recheck',{})
@@ -14604,6 +14610,12 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
         from ncaaf_v55_board import r73_recommendation_key
         compact['r73_expected_recommendations']=[r73_recommendation_key(r.get('game'),r) for r in direct_audit.get('r68_recommendation_rows',[]) if r.get('recommendation')=='BET']
         compact['r73_backend_revision']='R73'
+    if os.getenv('NCAAF_V55_R74_ENABLED')=='1':
+        if not _r74_enabled() or completed is None or direct_audit.get('revision')!='R68' or direct_audit.get('status')!='PASS_DIRECT_DECISION_TEST' or not clock(direct_audit.get('r74_decision_at_utc')):
+            raise RuntimeError('R74_REQUIRES_COMPLETED_CANONICAL_R73_DECISION')
+        compact['r74_backend_revision']='R74'
+        compact['r74_decision_at_utc']=direct_audit['r74_decision_at_utc']
+        compact['r74_publication_route']='CANONICAL_LIVE_JOB'
     if _v55_r38_enabled() and not _r63_enabled():
         blocked=[gid for gid,ops in opinions.items() if any(o.get('market')=='totals' and o.get('decision') in ('TEST BET','TEST STRONG BET','PASS — CONFLICT') for o in ops)]
         report=shadow.get('r38_final') or _v55_r38_run_final(bq=client,blocked_game_ids=blocked)
@@ -14742,6 +14754,11 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     executes. Requires separately captured live directional signals; missing
     feed is clearly held and cannot become certified betting evidence.
     """
+    if os.getenv('NCAAF_V55_R74_DISPATCH')=='1':
+        from ncaaf_v55_r74 import dispatch
+        return dispatch(storage_client=storage_client,bq_client=bq_client,bucket_name=bucket_name,log_func=log_func)
+    if os.getenv('NCAAF_V55_R74_ENABLED')=='1':
+        raise RuntimeError('R74_LEGACY_SCANNER_PUBLICATION_DISABLED')
     import logging
     from google.cloud import storage,bigquery
     from google.api_core.exceptions import NotFound
