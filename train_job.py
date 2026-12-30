@@ -893,7 +893,14 @@ def main():
     # worker still requires the exact successful-pull clock AND warehouse readback.
     cfbd_started=__import__('time').perf_counter()
     r74_live=(str(sport).upper().strip()=='NCAAF' and str(market).lower().strip()=='ncaaf_v55_live_audit' and os.getenv('NCAAF_V55_R74_ENABLED')=='1')
+    r80=os.getenv('NCAAF_V55_R80_ENABLED')=='1' and str(sport).upper().strip()=='NCAAF'
+    if r80 and str(market).lower().strip()=='ncaaf_cfbd_refresh':
+        log_func('[NCAAF-V55-R80-CFBD] MAINTENANCE_STARTED_NO_BOARD_WRITE')
     if r74_live:
+        if r80:
+            if os.getenv('NCAAF_V55_R76_REFRESH_THEN_SCORE')!='0' or os.getenv('NCAAF_CFBD_AUTO_REFRESH')!='0' or os.getenv('NCAAF_CFBD_FORCE_REFRESH')!='0':
+                raise RuntimeError('R80_LIVE_REFRESH_FORBIDDEN')
+            log_func('[NCAAF-V55-R80-CFBD] LIVE_READ_ONLY_STARTED')
         import ncaaf_v55_backend as _r74_backend
         from ncaaf_v55_r74 import cfbd_state
         from google.cloud import bigquery as _r74_bq
@@ -910,6 +917,22 @@ def main():
         log_func('[NCAAF-V55-R74-CFBD-READ-ONLY] '+json.dumps(cfbd_result,sort_keys=True,default=str))
         if cfbd_result['status']!='PASS_ALREADY_FRESH':
             raise RuntimeError('R74_CFBD_MAINTENANCE_REQUIRED__RUN_NCAAF_CFBD_REFRESH')
+    elif r80 and str(market).lower().strip()=='ncaaf_cfbd_refresh':
+        from ncaaf_v55_r74 import cfbd_state
+        from google.cloud import bigquery as _r80_bq
+        reader=_r80_bq.Client(project=os.getenv('GCP_PROJECT','sharplogger'))
+        cfbd_result=cfbd_state(reader,gcs,bucket,max_age=2)
+        if cfbd_result['status']=='HOLD_R80_CFBD_WRITER_LEASE':
+            raise RuntimeError('R80_CFBD_WRITER_LEASE_ACTIVE')
+        if cfbd_result['status']!='PASS_ALREADY_FRESH':
+            # Force only in this maintenance execution after the successful
+            # receipt/readback is due, absent or the prior lease has expired.
+            # Loader's generation-matched lease still owns the refresh.
+            os.environ['NCAAF_CFBD_FORCE_REFRESH']='1'
+            cfbd_result=_v55_ensure_current_cfbd(sport=sport,market=market,log_func=log_func,bucket=bucket)
+            cfbd_result=cfbd_state(reader,gcs,bucket,max_age=3)
+            if cfbd_result['status']!='PASS_ALREADY_FRESH':raise RuntimeError('R80_MAINTENANCE_READBACK_HOLD')
+        log_func('[NCAAF-V55-R80-CFBD] MAINTENANCE_VERIFIED '+json.dumps(cfbd_result,sort_keys=True,default=str))
     else:
         cfbd_result=_v55_ensure_current_cfbd(sport=sport, market=market, log_func=log_func, bucket=bucket)
     if str(sport).upper().strip()=='NCAAF' and str(market).lower().strip()=='ncaaf_v55_live_audit' and os.getenv('NCAAF_V55_R70_ENABLED')=='1':

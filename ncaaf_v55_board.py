@@ -321,6 +321,8 @@ def publish_dataframe(weekly, audit, *, bq_client=None, publication_type="WEEKLY
         result.update(r74_backend_revision="R74",r74_decision_at_utc=audit["r74_decision_at_utc"])
         if audit.get("r75_backend_revision")=="R75":result["r75_backend_revision"]="R75"
         if audit.get("r76_backend_revision")=="R76":result["r76_backend_revision"]="R76"
+        if audit.get("r80_backend_revision")=="R80":result["r80_backend_revision"]="R80"
+        if audit.get("r80b_backend_revision")=="R80B":result["r80b_backend_revision"]="R80B"
     logging.info("[NCAAF-V55-BOARD-PUBLISH] %s",json.dumps(result,sort_keys=True))
     return result
 
@@ -4035,7 +4037,7 @@ def render_r26l_published_board(st,frame,meta):
         st.subheader('Current research BET recommendations')
         receipt=r73_recommendation_readback(frame,meta,details=details)
         bets=[r for r in decision if r.get('Recommendation')=='BET']
-        st.caption(('R76 board' if meta.get('r76_backend_revision')=='R76' else 'R75 board' if meta.get('r75_backend_revision')=='R75' else 'R74 board' if meta.get('r74_backend_revision')=='R74' else 'R73 board')+' · Snapshot '+str(meta.get('snapshot_id','unknown'))+' · '+str(len(bets))+' current recommendations · Betting authority OFF. Research returns are estimates, not guaranteed or certified wins.')
+        st.caption(('R80B board' if meta.get('r80b_backend_revision')=='R80B' else 'R80 board' if meta.get('r80_backend_revision')=='R80' else 'R76 board' if meta.get('r76_backend_revision')=='R76' else 'R75 board' if meta.get('r75_backend_revision')=='R75' else 'R74 board' if meta.get('r74_backend_revision')=='R74' else 'R73 board')+' · Snapshot '+str(meta.get('snapshot_id','unknown'))+' · '+str(len(bets))+' current recommendations · Betting authority OFF. Research returns are estimates, not guaranteed or certified wins.')
         if bets:
             cols=['Recommendation','Game time (ET)','Game','Best opinion','Odds','Book','Brain','Research EV','Historical W-L-P','Certification']
             if meta.get('r75_backend_revision')=='R75':cols+=['Quote verification']

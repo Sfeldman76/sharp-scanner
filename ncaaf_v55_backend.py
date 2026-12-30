@@ -3237,7 +3237,7 @@ def _v55_miner_ypp_context(bq_client, seasons, teams, held_teams, at):
     ])
     def read_feeds(table):
         return bq_client.query(f"""
-        SELECT season, game_id, feed, payload_json, ingested_at
+        SELECT {"DISTINCT" if os.getenv("NCAAF_V55_R80_ENABLED")=="1" else ""} season, game_id, feed, payload_json, ingested_at
         FROM `sharplogger.sharp_data.{table}`
         WHERE season IN UNNEST(@seasons) AND ingested_at <= @as_of
           AND status = 'PRESENT' AND payload_json IS NOT NULL
@@ -3333,18 +3333,27 @@ def _v55_miner_ypp_context(bq_client, seasons, teams, held_teams, at):
                 }
         return ypp
 
+    r80=os.getenv('NCAAF_V55_R80_ENABLED')=='1'
+    pair_cache={}
     def build_timeline(source, quality_boxes=None):
         timeline={}
         for key,sources in source.items():
-            visible={}
+            visible={};visible_raw={}
             updates=sorted((timestamp,feed,payload) for feed,versions in sources.items()
                            for timestamp,payload in versions.items())
             history=[]
             for i,(timestamp,feed,payload) in enumerate(updates):
                 visible[feed]=json.loads(payload) if payload is not None else []
+                if r80:visible_raw[feed]=payload
                 if i+1==len(updates) or timestamp!=updates[i+1][0]:
                     quality={} if quality_boxes is not None and i+1==len(updates) else None
-                    history.append((timestamp,pairs_for(key,visible,quality)))
+                    cache_key=(key,tuple(sorted(visible_raw.items()))) if r80 else None
+                    if r80 and quality is None and cache_key in pair_cache:
+                        values=pair_cache[cache_key]
+                    else:
+                        values=pairs_for(key,visible,quality)
+                        if r80 and len(pair_cache)<20000:pair_cache[cache_key]=values
+                    history.append((timestamp,values))
                     if quality:
                         quality_boxes[key]=quality
             timeline[key]=history
@@ -6250,6 +6259,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
         held_teams=set()
         prior_meetings={}
         r79_roles={}
+        raw_pool=raw_future=None
         audit['completed_game_inputs']={'status':'NOT_EVALUATED','games_with_fields':0}
         audit['ypp_inputs']={'status':'NOT_EVALUATED','games_with_fields':0}
         audit['box_score_version_capture']={'status':'NOT_EVALUATED'}
@@ -6293,13 +6303,18 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                     except Exception as exc:audit['r26e_raw_travel_geography']={'status':'HOLD_CFBD_ARCHIVE_GEOGRAPHY','error':type(exc).__name__+':'+str(exc)[:180]}
                 try:
                     static_prior_fields,audit['static_prior_recovery']=timed(_v55_miner_static_prior_inputs,bq_client,relevant,seasons,at)
-                    try:
-                        raw_static,raw_elo_fields,audit['raw_cfbd_recovery']=timed(_v55_raw_cfbd_recovery,bq_client,relevant,features,seasons,at,static_prior_fields,complete_sources)
-                        coherent_portal=audit['raw_cfbd_recovery'].pop('coherent_portal_overlay',{})
-                        for key,values in raw_static.items():
-                            static_prior_fields.setdefault(key,{}).update({k:v for k,v in values.items() if num(static_prior_fields.get(key,{}).get(k)) is None})
-                    except Exception as exc:
-                        audit['raw_cfbd_recovery']={'status':'HOLD_RAW_CFBD_SOURCE','error':type(exc).__name__+':'+str(exc)[:240]}
+                    if os.getenv('NCAAF_V55_R80_ENABLED')=='1':
+                        from concurrent.futures import ThreadPoolExecutor
+                        raw_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='r80-raw-cfbd')
+                        raw_future=raw_pool.submit(timed,_v55_raw_cfbd_recovery,bq_client,relevant,features,seasons,at,static_prior_fields,complete_sources)
+                    else:
+                        try:
+                            raw_static,raw_elo_fields,audit['raw_cfbd_recovery']=timed(_v55_raw_cfbd_recovery,bq_client,relevant,features,seasons,at,static_prior_fields,complete_sources)
+                            coherent_portal=audit['raw_cfbd_recovery'].pop('coherent_portal_overlay',{})
+                            for key,values in raw_static.items():
+                                static_prior_fields.setdefault(key,{}).update({k:v for k,v in values.items() if num(static_prior_fields.get(key,{}).get(k)) is None})
+                        except Exception as exc:
+                            audit['raw_cfbd_recovery']={'status':'HOLD_RAW_CFBD_SOURCE','error':type(exc).__name__+':'+str(exc)[:240]}
                 except Exception as exc:
                     audit['static_prior_recovery']={'status':'HOLD_STATIC_PRIOR_SOURCE','error':type(exc).__name__+':'+str(exc)[:240]}
                 try:
@@ -6362,6 +6377,17 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                         ypp_provenance={}
                         audit['ypp_inputs']={'status':'HOLD_CFBD_BOX_SCORE_INPUTS',
                             'error':type(exc).__name__+':'+str(exc)[:240],'games_with_fields':0}
+        if raw_future is not None:
+            try:
+                raw_static,raw_elo_fields,audit['raw_cfbd_recovery']=raw_future.result()
+                coherent_portal=audit['raw_cfbd_recovery'].pop('coherent_portal_overlay',{})
+                for key,values in raw_static.items():
+                    static_prior_fields.setdefault(key,{}).update({k:v for k,v in values.items() if num(static_prior_fields.get(key,{}).get(k)) is None})
+            except Exception as exc:
+                audit['raw_cfbd_recovery']={'status':'HOLD_RAW_CFBD_SOURCE','error':type(exc).__name__+':'+str(exc)[:240]}
+            finally:
+                raw_pool.shutdown(wait=True)
+            audit['r80_parallel_archive_read']=True
         r26h_qb={}
         if bq_client is not None and context_fixtures:
             try:
@@ -6978,6 +7004,16 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                             r79_audit=audit.setdefault('r79_live_handoff',{'counts':{},'games':{}})
                             r79_audit['games'][str(gid)+'|'+mkt]=changes
                             for key,value in changes.items():r79_audit['counts'][key]=r79_audit['counts'].get(key,0)+value
+                        if mkt=='spreads' and os.getenv('NCAAF_V55_R80B_SPREAD_REPAIR')=='1':
+                            import ncaaf_v55_r80b as r80b
+                            # Copy the exact native side rows; do not alter the
+                            # existing unified/home-anchor producer.
+                            review_rows=tuple(dict(x) for x in native_rows)
+                            raw_pt=pt_rows[gid][0] if pt_ref and gid in pt_rows else None
+                            changes=r80b.spread_pair(*review_rows,raw_pt,row.get('Opening_Spread'),pt_ref,__import__(__name__),r64._r72_pathi_fields(evaluate_atoms,r72_memo))
+                            detail=audit.setdefault('r80b_spread_pair',{'counts':{},'games':{}})
+                            detail['games'][str(gid)]=changes
+                            for key,value in changes.items():detail['counts'][key]=detail['counts'].get(key,0)+value
                         if r78_candidate_fields.get(gid):
                             try:
                                 import ncaaf_v55_r78 as r78
@@ -13098,7 +13134,7 @@ def _v55_r40_reexecute(boards,features,events,fresh,raw,matched,*,bq,gcs,models,
         started=__import__('time').perf_counter()
         try:
             rows,audit=fn();new.extend(rows)
-            report['producers'][name]={'status':audit.get('status'),'returned_events':len(rows),'details':{k:audit[k] for k in ('by_market','by_brain','directional_holds','error','reason','paired_quote_audit','r54_input_recording','r69_native_system_coverage','r64_native_counts','r71_team_context','r72_performance','r72_pt_by_game','r73_fixture_labels','r78_score_context','r78_candidate_comparison','r79_live_handoff','miner_pt_live_inputs',* (('execution_rules','research_rules','saved_expert_catalog','cfbd_bigal_inputs','pathi_recorded_openers','expert_feature_hold','r26h_qb_archive_priors','qualification_lookup') if _v55_r41_enabled() else ())) if k in audit}}
+            report['producers'][name]={'status':audit.get('status'),'returned_events':len(rows),'details':{k:audit[k] for k in ('by_market','by_brain','directional_holds','error','reason','paired_quote_audit','r54_input_recording','r69_native_system_coverage','r64_native_counts','r71_team_context','r72_performance','r72_pt_by_game','r73_fixture_labels','r78_score_context','r78_candidate_comparison','r79_live_handoff','r80b_spread_pair','miner_pt_live_inputs',* (('execution_rules','research_rules','saved_expert_catalog','cfbd_bigal_inputs','pathi_recorded_openers','expert_feature_hold','r26h_qb_archive_priors','qualification_lookup') if _v55_r41_enabled() else ())) if k in audit}}
         except Exception as exc:report['producers'][name]={'status':'HOLD_NATIVE_PRODUCER_EXCEPTION','error':type(exc).__name__+':'+str(exc)[:300]}
         finally:report['producers'][name]['seconds']=round(__import__('time').perf_counter()-started,3)
     if retry47-changed_games:
@@ -13988,7 +14024,7 @@ def _r63_assess(ids,k,pair,reg,at,captures):
     return r66.compare(base,ids,k,pair,reg,at,captures) if r66.enabled() else base
 
 
-def _r63_display_opinions(shadow,events,at,direct_audit=None):
+def _r63_display_opinions(shadow,events,at,direct_audit=None,*,miner_context=None):
     """Canonical decision path; does not call the legacy historical evaluator."""
     import ncaaf_v55_research_database as research_db
     import ncaaf_v55_r64 as r64
@@ -14009,6 +14045,12 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None):
     if r76_on:
         import ncaaf_v55_r76 as r76
         replay_memo={'provider':_extended_atoms,'evaluated':{}};replay_stats=Counter();display_captures={}
+        if os.getenv('NCAAF_V55_R80_ENABLED')=='1' and isinstance(miner_context,dict):
+            candidate=miner_context.get('r72_native_memo') or {}
+            ns=candidate.get('namespace') or ()
+            if candidate.get('provider') is _extended_atoms and len(ns)>=3 and ns[1]==reg.get('r63_library_sha256') and ns[2]==os.getenv('NCAAF_V55_R68_DATABASE_SHA256'):
+                replay_memo=candidate
+                replay_stats['r80_shared_producer_entries']=len(candidate['evaluated'])
     handoff=defaultdict(Counter)
     def note(e,reason):
         if _r70_enabled() and family(e.get('source_family'))=='SYSTEM_MINER':handoff[s(e.get('system_id'))][reason]+=1
@@ -14145,7 +14187,7 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None):
     return dict(out)
 
 
-def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_audit=None):
+def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_audit=None,miner_context=None):
     """Display-only shortlist, exact original event + exact paired quote.
 
     No ranking here can change a production decision. One opinion per game/market;
@@ -14154,7 +14196,7 @@ def _v55_r26l_display_opinions(rows, history, shadow, events, *, now, direct_aud
     """
     at=clock(now)
     if _r63_enabled():
-        return _r63_display_opinions(shadow,events,at,direct_audit)
+        return _r63_display_opinions(shadow,events,at,direct_audit,miner_context=miner_context)
     if _r47_enabled():events=_r47_current(events or [],at)
     q=(history or {}).get('r4_qualification') or {}
     if _v55_r41_enabled():shadow=_v55_r41_active_shadow(shadow)
@@ -14600,7 +14642,7 @@ def _v55_r32_audit_decisions(inputs,quotes,events,history,records,*,now,gcs=None
     elif _v55_r39_enabled():shadow=_v55_r39_refresh_direct_shadow(inputs,shadow,at=now)
     refreshed_at=__import__('time').perf_counter()
     decision_at=datetime.now(timezone.utc) if _v55_r39_enabled() else now
-    opinions=_v55_r26l_display_opinions(inputs,history,shadow,events,now=decision_at,direct_audit=audit)
+    opinions=_v55_r26l_display_opinions(inputs,history,shadow,events,now=decision_at,direct_audit=audit,miner_context=miner_context)
     if _r74_enabled():audit['r74_decision_at_utc']=decision_at.isoformat()
     if _r70_enabled():
         # Canonical early-return previously omitted the closing quote audit.
@@ -14709,6 +14751,8 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
         if _r76_enabled():compact['r76_backend_revision']='R76'
         if _r76_enabled() and os.getenv('NCAAF_V55_R78_ENABLED')=='1':compact['r78_backend_revision']='R78'
         if _r76_enabled() and os.getenv('NCAAF_V55_R79_ENABLED')=='1':compact['r79_backend_revision']='R79'
+        if os.getenv('NCAAF_V55_R80_ENABLED')=='1':compact['r80_backend_revision']='R80'
+        if os.getenv('NCAAF_V55_R80B_SPREAD_REPAIR')=='1':compact['r80b_backend_revision']='R80B'
     if _v55_r38_enabled() and not _r63_enabled():
         blocked=[gid for gid,ops in opinions.items() if any(o.get('market')=='totals' and o.get('decision') in ('TEST BET','TEST STRONG BET','PASS — CONFLICT') for o in ops)]
         report=shadow.get('r38_final') or _v55_r38_run_final(bq=client,blocked_game_ids=blocked)
