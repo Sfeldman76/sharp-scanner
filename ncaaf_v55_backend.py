@@ -57,6 +57,10 @@ V55_MINER_ADDITIONAL_PRIORS=frozenset((
     'CFBD_QB_Game_PPA_SeasonPrior','CFBD_Opp_QB_Game_PPA_SeasonPrior',
     'CFBD_QB_Game_Pass_Success_SeasonPrior','CFBD_Opp_QB_Game_Pass_Success_SeasonPrior',
 ))
+def _r79_forward_fields():
+    if os.getenv('NCAAF_V55_R79_ENABLED')!='1':return frozenset()
+    import ncaaf_v55_r79 as r79
+    return r79.FIELDS
 V55_MINER_PREGAME_LABELS=frozenset(('CFBD_Conference','CFBD_Opp_Conference','Opponent_Subdivision'))
 # Live weather is not collected by the forward CFBD feature feed. Preserve the
 # frozen library unchanged, but do not hold live data completion or emit a
@@ -872,7 +876,7 @@ def build_live_cfbd_feature_snapshots(board_rows, cfbd_rows, required_features, 
     cfbd_rows=list(cfbd_rows)
     available_priors=sorted({key for r in cfbd_rows if isinstance(r,dict) for key in r
                              if key.endswith('_Prior') or key in V55_MINER_PREGAME_FIELDS
-                             or key in V55_MINER_MATCHUP_INPUTS or key in V55_MINER_ADDITIONAL_PRIORS
+                             or key in V55_MINER_MATCHUP_INPUTS or key in V55_MINER_ADDITIONAL_PRIORS or key in _r79_forward_fields()
                              or key in V55_MINER_PREGAME_LABELS})
     exact_fields=V55_MINER_PREGAME_FIELDS & set(available_priors)
     exact_field_coverage=Counter()
@@ -1019,6 +1023,19 @@ def build_live_cfbd_feature_snapshots(board_rows, cfbd_rows, required_features, 
         if not (any(math.isfinite(v) for v in features.values()) or
                 any(num(hr.get(c)) is not None for c in available_priors if c not in priors)):
             holds['NO_NUMERIC_PREGAME_PRIORS']+=1;continue
+        if os.getenv('NCAAF_V55_R79_ENABLED')=='1':
+            import ncaaf_v55_r79 as r79
+            hr,ar=dict(hr),dict(ar)
+            for rr in (hr,ar):
+                cleaned=r79.sanitize(rr)
+                for name in ('CFBD_QB_Returning_Flag','CFBD_Prior_TopPPA_Returned','CFBD_Prior_TopUsage_Returned'):
+                    if name not in cleaned:rr.pop(name,None)
+            labels=[s(hr.get('CFBD_Conference')).strip(),s(ar.get('CFBD_Conference')).strip()]
+            vals={num(rr.get('CFBD_Same_Conference')) for rr in (hr,ar)}
+            if (len(vals)!=1 or next(iter(vals)) not in (0,1) or any(x.lower() in ('','none','nan','unknown','null','<na>') for x in labels)
+                or next(iter(vals))!=int(labels[0].casefold()==labels[1].casefold())):
+                for rr in (hr,ar):rr.pop('CFBD_Same_Conference',None)
+            exact_field_coverage.update(c for c in _r79_forward_fields() if num(hr.get(c)) is not None)
         exact_field_coverage.update(c for c in exact_fields if num(hr.get(c)) is not None)
         out.append({'game_id':board_id,'cfbd_game_id':source_id,
                     'Home_Team':home,'Away_Team':away,'Season':int(now.year),'kickoff_utc':kick.isoformat(),
@@ -1094,11 +1111,11 @@ def read_live_cfbd_rows_from_bq(bq_client, table_id, required_features, *,now=No
         # inputs. Read available numeric priors from the approved source.
         priors.update(f.name for f in table.schema
                       if (f.name.endswith('_Prior') or f.name in V55_MINER_PREGAME_FIELDS
-                          or f.name in V55_MINER_MATCHUP_INPUTS or f.name in V55_MINER_ADDITIONAL_PRIORS)
+                          or f.name in V55_MINER_MATCHUP_INPUTS or f.name in V55_MINER_ADDITIONAL_PRIORS or f.name in _r79_forward_fields())
                       and f.field_type.upper() in
                       ('FLOAT','FLOAT64','INTEGER','INT64','NUMERIC','BIGNUMERIC','BOOLEAN','BOOL'))
         optional.extend(sorted(V55_MINER_PREGAME_LABELS & fields))
-    wanted=['Game_ID','Team_Key','Is_Home','Game_Date','Season','Week']+optional+sorted(priors)
+    wanted=list(dict.fromkeys(['Game_ID','Team_Key','Is_Home','Game_Date','Season','Week']+optional+sorted(priors)))
     sql=('SELECT '+','.join('`'+c+'`' for c in wanted)+f' FROM `{table_id}` '
          # Include a bounded earlier CFBD midnight sentinel so an actual
          # future market kickoff later the same day can be verified.
@@ -3446,7 +3463,7 @@ def _v55_miner_prior_meetings(storage_client,bucket,teams):
     return meetings
 
 
-def _v55_r26e_expand_prior_meetings(bq,meetings,fixtures,at):
+def _v55_r26e_expand_prior_meetings(bq,meetings,fixtures,at,*,roles=None):
     """Recover additional actual CFBD finals for current matchup pairs.
     Raw CFBD game ids and final scores must agree with any canonical counterpart.
     Never infer no prior meeting from an incomplete archive.
@@ -3458,7 +3475,20 @@ def _v55_r26e_expand_prior_meetings(bq,meetings,fixtures,at):
     cfg=bigquery.QueryJobConfig(query_parameters=[bigquery.ScalarQueryParameter('at','TIMESTAMP',at)])
     sql="""SELECT Season,Payload_JSON,Retrieved_At FROM `sharplogger.sharp_data.ncaaf_cfbd_api_archive`
        WHERE Season BETWEEN 2013 AND 2026 AND Endpoint='/games' AND Retrieved_At<=@at"""
-    raw=defaultdict(set); identity_pairs=defaultdict(set); rejected=Counter()
+    if roles is not None:
+        # Same archive rows and identity conflict checks; strip unused payload fields
+        # in BigQuery rather than download all CFBD game metadata.
+        sql=sql.replace('Season,Payload_JSON,Retrieved_At', '''Season,TO_JSON_STRING(STRUCT(
+            JSON_VALUE(Payload_JSON,'$.season') AS season,
+            JSON_VALUE(Payload_JSON,'$.id') AS id,
+            JSON_VALUE(Payload_JSON,'$.startDate') AS startDate,
+            JSON_VALUE(Payload_JSON,'$.homeTeam') AS homeTeam,
+            JSON_VALUE(Payload_JSON,'$.awayTeam') AS awayTeam,
+            SAFE_CAST(JSON_VALUE(Payload_JSON,'$.homePoints') AS FLOAT64) AS homePoints,
+            SAFE_CAST(JSON_VALUE(Payload_JSON,'$.awayPoints') AS FLOAT64) AS awayPoints,
+            SAFE_CAST(JSON_VALUE(Payload_JSON,'$.completed') AS BOOL) AS completed,
+            SAFE_CAST(JSON_VALUE(Payload_JSON,'$.neutralSite') AS BOOL) AS neutralSite)) AS Payload_JSON,Retrieved_At''')
+    raw=defaultdict(set); identity_pairs=defaultdict(set); rejected=Counter(); role_rows=defaultdict(set)
     for row in bq.query(sql,job_config=cfg).result():
         try:
             y=int(row['Season']);p=json.loads(row['Payload_JSON']);gid=_v55_live_id(p.get('id'));kick=clock(p.get('startDate'));observed=clock(row['Retrieved_At'])
@@ -3469,6 +3499,7 @@ def _v55_r26e_expand_prior_meetings(bq,meetings,fixtures,at):
             hp,ap=num(p.get('homePoints')),num(p.get('awayPoints'))
             if p.get('completed') is not True or hp is None or ap is None or hp<0 or ap<0 or hp!=int(hp) or ap!=int(ap):continue
             raw[y,gid].add((kick,h,a,hp,ap))
+            if roles is not None:role_rows[y,gid].add((kick,h,a,p.get("neutralSite") if isinstance(p.get("neutralSite"),bool) else None))
         except (ValueError,TypeError,KeyError,OverflowError):rejected['INVALID_RAW_GAME']+=1
     merged=defaultdict(dict,{k:dict(v) for k,v in meetings.items()});existing={k:(pair,v) for pair,values in meetings.items() for k,v in values.items()}
     added=upgraded=0;conflicted=set()
@@ -3488,6 +3519,13 @@ def _v55_r26e_expand_prior_meetings(bq,meetings,fixtures,at):
                 conflicted.add(pair);rejected['SAME_PAIR_DATE_DIFFERENT_GAME_ID']+=1;continue
             merged[pair][k]=(kick,True,scores);added+=1
     for pair in conflicted:merged.pop(pair,None)
+    if roles is not None:
+        for pair,items in merged.items():
+            for k,(date,exact,scores) in items.items():
+                choices=role_rows.get(k,set())
+                if exact and len(choices)==1:
+                    val=next(iter(choices))
+                    if val[0]==date and frozenset(val[1:3])==pair:roles[k]=val
     return merged,{'status':'R26E_CFBD_RAW_MEETING_RECOVERY','added':added,'exact_kickoff_upgrades':upgraded,'conflicted_target_pairs':len(conflicted & pairs),'holds':dict(rejected),'absence_certified':False}
 
 
@@ -6144,7 +6182,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
     build_key=_r71_context_key(context_fixtures,features,{(g,'context'):None for g in context_fixtures},at) if r72_on else r71_key
     r72_eval_stats=Counter()
     r72_memo=None
-    r71_namespace=(bucket,digest,os.getenv('NCAAF_V55_R68_DATABASE_SHA256'),getattr(bq_client,'project',None),os.getenv('NCAAF_V55_R78_ENABLED'))
+    r71_namespace=(bucket,digest,os.getenv('NCAAF_V55_R68_DATABASE_SHA256'),getattr(bq_client,'project',None),os.getenv('NCAAF_V55_R78_ENABLED'),os.getenv('NCAAF_V55_R79_ENABLED'))
     if r72_on:
         # Same verified provider object, library/database and warehouse namespace;
         # no cache across independently launched jobs. Exact evidence only.
@@ -6188,6 +6226,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
         teams=values['teams']
         held_teams=values['held_teams']
         prior_meetings=values['prior_meetings']
+        r79_roles=values.get('r79_roles',{})
         r26h_qb=values['r26h_qb']
     else:
         before_keys=set(audit)
@@ -6210,6 +6249,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
         teams={}
         held_teams=set()
         prior_meetings={}
+        r79_roles={}
         audit['completed_game_inputs']={'status':'NOT_EVALUATED','games_with_fields':0}
         audit['ypp_inputs']={'status':'NOT_EVALUATED','games_with_fields':0}
         audit['box_score_version_capture']={'status':'NOT_EVALUATED'}
@@ -6346,7 +6386,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                 audit['rivalry_history']={'status':'READ','pairs_in_source':len(prior_meetings)}
                 if bq_client is not None:
                     try:
-                        prior_meetings,audit['r26e_raw_meeting_recovery']=timed(_v55_r26e_expand_prior_meetings,bq_client,prior_meetings,context_fixtures,at)
+                        prior_meetings,audit['r26e_raw_meeting_recovery']=timed(_v55_r26e_expand_prior_meetings,bq_client,prior_meetings,context_fixtures,at,**({'roles':r79_roles} if os.getenv('NCAAF_V55_R79_ENABLED')=='1' else {}))
                     except Exception as exc:audit['r26e_raw_meeting_recovery']={'status':'HOLD_CFBD_RAW_MEETINGS','error':type(exc).__name__+':'+str(exc)[:180]}
             except Exception as exc:
                 audit['rivalry_history']={'status':'HOLD_CFBD_MEETING_HISTORY',
@@ -6359,7 +6399,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                 audit['r78_score_context']={'status':'HOLD_SCORE_CONTEXT','error':type(exc).__name__+':'+str(exc)[:240]}
         context_at=at
         if r71_on and build_key:
-            values={'prior_market_fields':prior_market_fields,'score_fields':score_fields,'ypp_fields':ypp_fields,'r78_candidate_fields':r78_candidate_fields,'ypp_provenance':ypp_provenance,'schedule_context':schedule_context,'travel_fields':travel_fields,'returning_fields':returning_fields,'static_prior_fields':static_prior_fields,'raw_elo_fields':raw_elo_fields,'coherent_portal':coherent_portal,'complete_sources':bool(complete_sources),'teams':teams,'held_teams':held_teams,'prior_meetings':prior_meetings,'r26h_qb':r26h_qb}
+            values={'prior_market_fields':prior_market_fields,'score_fields':score_fields,'ypp_fields':ypp_fields,'r78_candidate_fields':r78_candidate_fields,'ypp_provenance':ypp_provenance,'schedule_context':schedule_context,'travel_fields':travel_fields,'returning_fields':returning_fields,'static_prior_fields':static_prior_fields,'raw_elo_fields':raw_elo_fields,'coherent_portal':coherent_portal,'complete_sources':bool(complete_sources),'teams':teams,'held_teams':held_teams,'prior_meetings':prior_meetings,'r79_roles':r79_roles,'r26h_qb':r26h_qb}
             _r71_save_context(miner_context,build_key,at,r71_namespace,values,
                               {k:v for k,v in audit.items() if k not in before_keys})
     if r71_on:
@@ -6932,6 +6972,12 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                                 if val is not None and num(rr.get('CFBD_Returning_Pct_Receive_PPA')) is None:
                                     rr['CFBD_Returning_Pct_Receive_PPA']=val
                                     native_counts['R72_VERIFIED_RETURNING_RECEIVE_PPA']+=1
+                        if os.getenv('NCAAF_V55_R79_ENABLED')=='1':
+                            import ncaaf_v55_r79 as r79
+                            changes=r79.pair_overlay(*native_rows,hp,ap,fixture,canonical_id,at,prior_meetings,r79_roles,__import__(__name__))
+                            r79_audit=audit.setdefault('r79_live_handoff',{'counts':{},'games':{}})
+                            r79_audit['games'][str(gid)+'|'+mkt]=changes
+                            for key,value in changes.items():r79_audit['counts'][key]=r79_audit['counts'].get(key,0)+value
                         if r78_candidate_fields.get(gid):
                             try:
                                 import ncaaf_v55_r78 as r78
@@ -13052,7 +13098,7 @@ def _v55_r40_reexecute(boards,features,events,fresh,raw,matched,*,bq,gcs,models,
         started=__import__('time').perf_counter()
         try:
             rows,audit=fn();new.extend(rows)
-            report['producers'][name]={'status':audit.get('status'),'returned_events':len(rows),'details':{k:audit[k] for k in ('by_market','by_brain','directional_holds','error','reason','paired_quote_audit','r54_input_recording','r69_native_system_coverage','r64_native_counts','r71_team_context','r72_performance','r72_pt_by_game','r73_fixture_labels','r78_score_context','r78_candidate_comparison','miner_pt_live_inputs',* (('execution_rules','research_rules','saved_expert_catalog','cfbd_bigal_inputs','pathi_recorded_openers','expert_feature_hold','r26h_qb_archive_priors','qualification_lookup') if _v55_r41_enabled() else ())) if k in audit}}
+            report['producers'][name]={'status':audit.get('status'),'returned_events':len(rows),'details':{k:audit[k] for k in ('by_market','by_brain','directional_holds','error','reason','paired_quote_audit','r54_input_recording','r69_native_system_coverage','r64_native_counts','r71_team_context','r72_performance','r72_pt_by_game','r73_fixture_labels','r78_score_context','r78_candidate_comparison','r79_live_handoff','miner_pt_live_inputs',* (('execution_rules','research_rules','saved_expert_catalog','cfbd_bigal_inputs','pathi_recorded_openers','expert_feature_hold','r26h_qb_archive_priors','qualification_lookup') if _v55_r41_enabled() else ())) if k in audit}}
         except Exception as exc:report['producers'][name]={'status':'HOLD_NATIVE_PRODUCER_EXCEPTION','error':type(exc).__name__+':'+str(exc)[:300]}
         finally:report['producers'][name]['seconds']=round(__import__('time').perf_counter()-started,3)
     if retry47-changed_games:
@@ -14662,6 +14708,7 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
         if _r75_enabled():compact['r75_backend_revision']='R75'
         if _r76_enabled():compact['r76_backend_revision']='R76'
         if _r76_enabled() and os.getenv('NCAAF_V55_R78_ENABLED')=='1':compact['r78_backend_revision']='R78'
+        if _r76_enabled() and os.getenv('NCAAF_V55_R79_ENABLED')=='1':compact['r79_backend_revision']='R79'
     if _v55_r38_enabled() and not _r63_enabled():
         blocked=[gid for gid,ops in opinions.items() if any(o.get('market')=='totals' and o.get('decision') in ('TEST BET','TEST STRONG BET','PASS — CONFLICT') for o in ops)]
         report=shadow.get('r38_final') or _v55_r38_run_final(bq=client,blocked_game_ids=blocked)
