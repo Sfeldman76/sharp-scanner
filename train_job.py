@@ -899,7 +899,14 @@ def main():
         from google.cloud import bigquery as _r74_bq
         if not _r74_backend._r74_enabled() or os.getenv('NCAAF_V55_R74_CFBD_READ_ONLY')!='1':
             raise RuntimeError('R74_LIVE_WORKER_CONFIGURATION_INCOMPLETE')
-        cfbd_result=cfbd_state(_r74_bq.Client(project=os.getenv('GCP_PROJECT','sharplogger')),gcs,bucket)
+        cfbd_bq=_r74_bq.Client(project=os.getenv('GCP_PROJECT','sharplogger'))
+        if _r74_backend._r76_enabled() and os.getenv('NCAAF_V55_R76_REFRESH_THEN_SCORE')=='1':
+            from ncaaf_v55_r74 import refresh_then_verify
+            if os.getenv('NCAAF_CFBD_AUTO_REFRESH')!='1' or os.getenv('NCAAF_CFBD_FORCE_REFRESH')!='0':
+                raise RuntimeError('R76_CFBD_REFRESH_CONFIGURATION_INCOMPLETE')
+            cfbd_result=refresh_then_verify(cfbd_bq,gcs,bucket,lambda:_v55_ensure_current_cfbd(sport=sport,market=market,log_func=log_func,bucket=bucket),log_func)
+        else:
+            cfbd_result=cfbd_state(cfbd_bq,gcs,bucket)
         log_func('[NCAAF-V55-R74-CFBD-READ-ONLY] '+json.dumps(cfbd_result,sort_keys=True,default=str))
         if cfbd_result['status']!='PASS_ALREADY_FRESH':
             raise RuntimeError('R74_CFBD_MAINTENANCE_REQUIRED__RUN_NCAAF_CFBD_REFRESH')

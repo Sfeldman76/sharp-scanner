@@ -320,6 +320,7 @@ def publish_dataframe(weekly, audit, *, bq_client=None, publication_type="WEEKLY
     if audit.get("r74_backend_revision")=="R74":
         result.update(r74_backend_revision="R74",r74_decision_at_utc=audit["r74_decision_at_utc"])
         if audit.get("r75_backend_revision")=="R75":result["r75_backend_revision"]="R75"
+        if audit.get("r76_backend_revision")=="R76":result["r76_backend_revision"]="R76"
     logging.info("[NCAAF-V55-BOARD-PUBLISH] %s",json.dumps(result,sort_keys=True))
     return result
 
@@ -3917,8 +3918,15 @@ def r26l_decision_rows(frame, meta, *, now=None):
             def wlp(x):return '-'.join(str(x[k]) for k in ('wins','losses','pushes')) if all(x.get(k) is not None for k in ('wins','losses','pushes')) else '—'
             quote_status='Reconfirmed unchanged; last full decision retained' if continuity and display_old!=old else 'Original decision quote'
 
+            trigger=o.get('r76_trigger') or {};scope=o.get('r76_scope') or {}
+            trigger_values=trigger.get('values') or {}
+            values_text='; '.join(str(group)+': '+', '.join(str(k)+'='+format(v,'.6g') if isinstance(v,(int,float)) else str(k)+'='+str(v) for k,v in vals.items()) for group,vals in trigger_values.items()) if trigger_values else '—'
+            hold_text=', '.join((o.get('direct_holds') or []))
+            if scope.get('numerical_price_pass') is True and o.get('decision')=='PASS':
+                hold_text='Numerical price screen passed; '+(hold_text or 'research decision remains PASS')
             detail={**base,**o,'Pick':selection(r,m,side,o.get('line')),'_r73_game_id':str(r.get('Game_ID') or r.get('game_id') or '')};details.append(detail)
             result.append({**base,'Market':m,'Best opinion':detail['Pick'],'Odds':o.get('odds'),'Book':o.get('book'),'Brain':o.get('brain'),'System':o.get('system'),'Why':o.get('why'),
+                'Trigger':trigger.get('description') or '—','Rule direction':trigger.get('direction') or '—','Trigger perspective':', '.join(trigger.get('trigger_perspective') or []) or '—','Trigger values':values_text,'Matched scope W-L-P':wlp(scope),'Matched scope EV':percent(scope.get('research_ev')),'Matched scope lower EV':percent(scope.get('research_lower_ev')),'Decision reason':hold_text or o.get('basis'),
                 'Historical W-L-P':f'{int(w)}-{int(l)}-{int(p)}' if None not in (w,l,p) else '—','Win %':percent(winpct),'N':hist_n,'Historical N':hist_n,'Historical basis':history_basis,'Full-history W-L-P':wlp(reference),'Paper W-L-P':wlp(paper),'Quote verification':quote_status,
                 'Bayesian confidence':percent(hist_posterior),'Model probability':percent(o.get('model_probability')),'Research EV':percent(o.get('reference_return') if o.get('reference_return') is not None else o.get('model_ev')),
                 'Certified EV':'—','Support':', '.join(o.get('supporting_brains') or []),'Opposition':', '.join(o.get('opposing_brains') or []),
@@ -3978,7 +3986,7 @@ def r52_scenario_board(frame,meta,*,now=None):
             q=_timestamp(x.get('oldest_quote')); observed=_timestamp(x.get('quote'));kick=_timestamp(x.get('kickoff'))
             if pd.isna(q) or pd.isna(observed) or pd.isna(kick) or kick!=k or not q<=observed<=at or not 0<=(at-q.to_pydatetime()).total_seconds()<=3600:continue
             result.append({'_r52_kickoff_utc':k,'Game time (ET)':k.tz_convert('America/New_York').tz_localize(None).to_pydatetime(),'Game':r.get('Matchup'),
-                'Market':x.get('market'),'Side':x.get('side'),'Brain':x.get('brain'),'System':x.get('system'),'Line':x.get('line'),'Odds':x.get('odds'),'Book':x.get('book'),
+                'Market':x.get('market'),'Side':x.get('side'),'Brain':x.get('brain'),'System':x.get('system'),'Trigger':(x.get('r76_trigger') or {}).get('description'),'Rule direction':(x.get('r76_trigger') or {}).get('direction'),'Line':x.get('line'),'Odds':x.get('odds'),'Book':x.get('book'),
                 'History basis':x.get('basis'),'Historical N':x.get('games'),'Wins':x.get('wins'),'Losses':x.get('losses'),'Pushes':x.get('pushes'),'Historical posterior':x.get('posterior'),
                 'Paper evidence':x.get('paper_basis'),'Recorded paper games':x.get('paper_games'),'Recorded paper ROI':x.get('paper_roi'),'Matched range N':x.get('range_games'),'Research EV':x.get('range_ev'),'Numerical screen':('Passed — research' if x.get('range_pass') is True else 'Not passed' if x.get('range_games') else None),
                 'Archived expert N':(x.get('r55_expert_reference') or {}).get('games'),'Archived expert W':(x.get('r55_expert_reference') or {}).get('wins'),'Archived expert L':(x.get('r55_expert_reference') or {}).get('losses'),'Archive opener grade matches':(x.get('r55_expert_reference') or {}).get('canonical_open_agrees'),
@@ -4027,10 +4035,11 @@ def render_r26l_published_board(st,frame,meta):
         st.subheader('Current research BET recommendations')
         receipt=r73_recommendation_readback(frame,meta,details=details)
         bets=[r for r in decision if r.get('Recommendation')=='BET']
-        st.caption(('R75 board' if meta.get('r75_backend_revision')=='R75' else 'R74 board' if meta.get('r74_backend_revision')=='R74' else 'R73 board')+' · Snapshot '+str(meta.get('snapshot_id','unknown'))+' · '+str(len(bets))+' current recommendations · Betting authority OFF. Research returns are estimates, not guaranteed or certified wins.')
+        st.caption(('R76 board' if meta.get('r76_backend_revision')=='R76' else 'R75 board' if meta.get('r75_backend_revision')=='R75' else 'R74 board' if meta.get('r74_backend_revision')=='R74' else 'R73 board')+' · Snapshot '+str(meta.get('snapshot_id','unknown'))+' · '+str(len(bets))+' current recommendations · Betting authority OFF. Research returns are estimates, not guaranteed or certified wins.')
         if bets:
             cols=['Recommendation','Game time (ET)','Game','Best opinion','Odds','Book','Brain','Research EV','Historical W-L-P','Certification']
             if meta.get('r75_backend_revision')=='R75':cols+=['Quote verification']
+            if meta.get('r76_backend_revision')=='R76':cols+=['Trigger','Rule direction','Matched scope W-L-P','Matched scope EV']
             st.dataframe(pd.DataFrame(bets)[cols],use_container_width=True,hide_index=True)
         else:st.info('No current research BET rows meet the existing display checks.')
         if receipt['status']=='HOLD_RECOMMENDATION_DISPLAY_MISMATCH':
@@ -4079,6 +4088,8 @@ def render_r26l_published_board(st,frame,meta):
                 if meta.get('r281_direct_decision',{}).get('revision')=='R68':show.insert(0,'Recommendation')
                 if meta.get('r75_backend_revision')=='R75':
                     show[show.index('Win %')+1:show.index('Win %')+1]=['Historical N','Historical basis','Full-history W-L-P','Paper W-L-P','Recorded historical ROI','Historical ROI at assumed -110','Quote verification']
+                if meta.get('r76_backend_revision')=='R76':
+                    show[show.index('Why'):show.index('Why')]=['Trigger','Rule direction','Trigger perspective','Trigger values','Matched scope W-L-P','Matched scope EV','Matched scope lower EV','Decision reason']
                 for c in show:
                     if c not in df:df[c]=None
                 st.dataframe(df[show],use_container_width=True,hide_index=True,column_config={'Why':st.column_config.TextColumn('Why',width='large'),'System':st.column_config.TextColumn('System',width='medium'),'Certification':st.column_config.TextColumn('Certification',width='large')})

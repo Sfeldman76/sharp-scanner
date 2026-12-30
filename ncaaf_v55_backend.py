@@ -5848,6 +5848,9 @@ def _r74_enabled():
 def _r75_enabled():
     return os.getenv('NCAAF_V55_R75_ENABLED')=='1' and _r74_enabled()
 
+def _r76_enabled():
+    return os.getenv('NCAAF_V55_R76_ENABLED')=='1' and _r75_enabled()
+
 
 def _r73_miner_fixture_labels(board_rows,features,at,cache):
     """Preserve initial ordered school labels within this execution only.
@@ -13942,6 +13945,10 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None):
     if _r47_enabled():events=_r47_current(events or [],at)
     if _v55_r41_enabled():shadow=_v55_r41_active_shadow(shadow)
     pairs=_r52_pair_map(shadow,at); capture_map={};ambiguous=set()
+    r76_on=_r76_enabled()
+    if r76_on:
+        import ncaaf_v55_r76 as r76
+        replay_memo={'provider':_extended_atoms,'evaluated':{}};replay_stats=Counter();display_captures={}
     handoff=defaultdict(Counter)
     def note(e,reason):
         if _r70_enabled() and family(e.get('source_family'))=='SYSTEM_MINER':handoff[s(e.get('system_id'))][reason]+=1
@@ -13954,7 +13961,7 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None):
         if k not in pairs:
             note(e,'NO_FINAL_EXACT_FRESH_PAIR');continue
         try:
-            ident=r64.validate_capture(e,reg,at,_extended_atoms) if r64.enabled() and e.get("producer")==r64.PRODUCER else _v55_r43_capture_identity(e,obs)
+            ident=r64.validate_capture(e,reg,at,_extended_atoms,**({'memo':replay_memo,'memo_stats':replay_stats} if r76_on else {})) if r64.enabled() and e.get("producer")==r64.PRODUCER else _v55_r43_capture_identity(e,obs)
         except (KeyError,TypeError,AttributeError,ValueError):ident=None
         if not ident:
             note(e,'CAPTURE_DEFINITION_OR_RECEIPT_HOLD');continue
@@ -13973,7 +13980,7 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None):
         if ok:live[k][member]=min(previous,ref) if previous else ref
         elif not previous:live[k][member]=''
         note(e,'EXACT_CAPTURE_ACCEPTED' if ok else 'PREGAME_RULE_INPUT_HOLD')
-        examples[k,member]=e
+        if not r76_on or (ok and live[k][member]==ref) or (not previous and not ok):examples[k,member]=e
     from itertools import combinations
     scenarios=[];groups=defaultdict(list); all_results=[]; best={}
     for k,items in live.items():
@@ -14017,9 +14024,13 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None):
             if _r75_enabled():
                 from ncaaf_v55_r75 import saved_history
                 r['r75_saved_history']=saved_history(r,source)
+            if r76_on:
+                r['capture_verified']=bool(ref)
+                r['r76_trigger']=r76.trigger(r,e,reg,_r46_archive())
+                display_captures[r76.capture_key(r)]=r
             # Display representative only, but keep ALL quotes for conflict
             # and candidate evaluation. Never rank by an unapproved ROI.
-            rank=(result['decision']=='TEST BET',result['decision']=='PASS — STAY AWAY',result['decision']=='PASS',bool(ref),qt,book)
+            rank=(result['decision']=='TEST BET',result['decision']=='PASS — STAY AWAY',result['decision']=='PASS',bool(ref),*(r76.rank(r) if r76_on else ()),qt,book)
             sk=(g,m,side,member)
             if sk not in best or rank>best[sk][0]:best[sk]=(rank,r)
         if m in ('spreads','totals'):
@@ -14032,7 +14043,7 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None):
     for r in scenarios:bymarket[r['game'],r['market']].append(r)
     for (g,m),rows in bymarket.items():
         # Show recognized systems before forecast-only or unknown ones.
-        r=max(rows,key=lambda x:(x['decision'] in ('TEST BET','PASS — STAY AWAY'),x['decision']=='PASS',not x['forecast_only'],x['quote'],x['system']))
+        r=max(rows,key=lambda x:(x['decision'] in ('TEST BET','PASS — STAY AWAY'),x['decision']=='PASS',not x['forecast_only'],*(r76.rank(x) if r76_on else ()),x['quote'],x['system']))
         op=_r52_fallback({**r,'decision':'PASS'})
         if op:
             op.update(decision=r['decision'] if r['decision'] not in ('TEST BET','PASS — STAY AWAY') else 'PASS',basis=r['history']['basis'],supporting_brains=[],opposing_brains=[],support_independence_certified=False)
@@ -14044,6 +14055,11 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None):
         if direct_audit is not None:
             display=[o for ops in out.values() for o in ops]
             direct_audit['r75_summary']={'matched_rows':len(display),'saved_wlp_rows':sum(bool((o.get('r75_saved_history') or {}).get('reference') or (o.get('r75_saved_history') or {}).get('paper') or all(o.get(k) is not None for k in ('wins','losses','pushes'))) for o in display),'bet_pair_receipts':sum(bool(o.get('r75_original_pair')) for o in display),'bet_rows':sum(o.get('decision') in ('TEST BET','TEST STRONG BET') for o in display)}
+    if r76_on:
+        r76.bind(out,display_captures)
+        if direct_audit is not None:
+            direct_audit['r76_summary']=r76.summary(scenarios,reg)
+            direct_audit['r76_summary']['native_validation_memo']=dict(replay_stats)
     if r66.unified_enabled():
         for ops in out.values():
             for op in ops:
@@ -14551,6 +14567,7 @@ def _v55_r32_audit_decisions(inputs,quotes,events,history,records,*,now,gcs=None
 
 def _v55_r41_compact_decision(audit):
     out={k:v for k,v in audit.items() if k not in ('r70_miner_handoff','r68_recommendation_rows','r55_inventory','r52_scenarios','r52_combinations','r50_replay','r47_missing','r47_research','r46_unpaired','r46_scenarios','r43_priority_systems','r43_settlement_identities','r41_opinions','r41_historical_receipts','test_decisions','r42_identity_recovery_worklist','r42_source_recovery_counts')}
+    if isinstance(out.get('r76_summary'),dict):out['r76_summary']={k:v for k,v in out['r76_summary'].items() if k!='worklist'}
     if 'r41_historical_receipts' in audit:out['r41_historical_receipt_count']=len(audit['r41_historical_receipts'])
     if 'r41_identity_receipt' in out:out['r41_identity_receipt']={k:v for k,v in out['r41_identity_receipt'].items() if k not in ('by_system','definition_inventory')}
     if isinstance(out.get('r39_final_quote_recheck'),dict):
@@ -14629,6 +14646,7 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
         compact['r74_decision_at_utc']=direct_audit['r74_decision_at_utc']
         compact['r74_publication_route']='CANONICAL_LIVE_JOB'
         if _r75_enabled():compact['r75_backend_revision']='R75'
+        if _r76_enabled():compact['r76_backend_revision']='R76'
     if _v55_r38_enabled() and not _r63_enabled():
         blocked=[gid for gid,ops in opinions.items() if any(o.get('market')=='totals' and o.get('decision') in ('TEST BET','TEST STRONG BET','PASS — CONFLICT') for o in ops)]
         report=shadow.get('r38_final') or _v55_r38_run_final(bq=client,blocked_game_ids=blocked)
@@ -14653,6 +14671,8 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
                     item.update({k:h75.get(k) for k in ('basis','games','wins','losses','pushes','posterior')})
                     item['paper_basis']=(saved.get('paper') or {}).get('basis')
             if _r55_enabled() and h.get('r55_expert_reference'):item['r55_expert_reference']=h['r55_expert_reference']
+            if _r76_enabled():
+                item['r76_trigger']={k:v for k,v in (sr.get('r76_trigger') or {}).items() if k!='values'}
             if sr.get('r65_history'):
                 eh=sr['r65_history'];es=sr.get('r65_scope') or {}
                 item.update(r65_historical_roi_assumed_minus110=eh.get('assumed_minus110_roi'),r65_scope_status=es.get('status'),r65_scope_action=es.get('action'),r65_scope_wins=es.get('wins'),r65_scope_losses=es.get('losses'),r65_scope_pushes=es.get('pushes'),r65_projected_lower_ev=es.get('research_lower_ev'))
@@ -14680,6 +14700,10 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
                     decision=jr['decision'],history_holds=jr.get('holds',[]),price_holds=[],basis='EXACT_SAVED_JOINT_SCOPE',range_games=es.get('games'),range_ev=es.get('research_ev'),range_pass=es.get('numerical_price_pass'),
                     r65_scope_status=es.get('status'),r65_scope_action=es.get('action'),r65_scope_wins=es.get('wins'),r65_scope_losses=es.get('losses'),r65_scope_pushes=es.get('pushes'),r65_projected_lower_ev=es.get('research_lower_ev')))
         size=len(json.dumps(projection,separators=(',',':'),default=str).encode())
+        if _r76_enabled() and size>750000:
+            # Optional trigger labels may never displace already-visible scenarios.
+            projection=[{k:v for k,v in row.items() if k!='r76_trigger'} for row in projection]
+            size=len(json.dumps(projection,separators=(',',':'),default=str).encode())
         total_projection_rows=len(projection);projection_status='COMPLETE'
         # Do not let the optional R66 evidence columns crowd out the
         # existing Seven Brains table. Full records remain in the job audit.

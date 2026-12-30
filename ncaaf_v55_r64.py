@@ -426,7 +426,7 @@ def native_events(reg,home,away,market,sides,source_time,at,evaluator,*,pt_ref=N
             continue
     return events,dict(counts)
 
-def validate_capture(e,reg,at,evaluator):
+def validate_capture(e,reg,at,evaluator,*,memo=None,memo_stats=None):
     import ncaaf_v55_backend as b
     rule=reg.get('r64_native_records',{}).get(e['system_id'])
     from ncaaf_v55_r66 import native_catalog_enabled
@@ -434,9 +434,9 @@ def validate_capture(e,reg,at,evaluator):
     if not all(e.get(f) is True for f in ('direction_verified','original_event_created_prospectively','prospective_evaluation_after_quote')):return None
     r=e['r64_native_receipt'];source=b.clock(r['feature_asof_utc']);obs=b.clock(e['signal_observed_at_utc']);qt=b.clock(e['quote_observed_at_utc']);kick=b.clock(e['kickoff_utc'])
     if not source or not obs or not qt or not kick or not source<=obs<=at<kick or not qt<=obs or obs-qt>b.timedelta(minutes=b._v55_direct_quote_minutes()):return None
-    if r['source_sha256']!=rule['source_sha256'] or r['provider_sha256']!=provider_sha(evaluator) or r['evaluated_at_utc']!=e['signal_observed_at_utc']:return None
+    if r['source_sha256']!=rule['source_sha256'] or r['provider_sha256']!=_r72_provider_sha(evaluator,memo) or r['evaluated_at_utc']!=e['signal_observed_at_utc']:return None
     if native_catalog_enabled(reg) and (any(not r66_contract_known(a) or b._v55_miner_live_excluded_atom(a) for a in rule['atoms']) or (any(a.startswith(('PT_','PTIDX_','META_PT_')) for a in rule['atoms']) and not r.get('pt_ref'))):return None
-    replay=evaluate_pair(rule,r['home_inputs'],r['away_inputs'],evaluator)
+    replay=evaluate_pair(rule,r['home_inputs'],r['away_inputs'],evaluator,memo=memo,memo_stats=memo_stats)
     if any(r.get(k)!=v for k,v in replay.items()) or replay['status']!='FIRED' or replay['side']!=e['side']:return None
     fields={k:e[k] for k in ('game_id','market','side','book','line','odds','quote_observed_at_utc','kickoff_utc')}
     cid=b.sha([PRODUCER,e['system_id'],rule['definition_sha256'],fields,r])
