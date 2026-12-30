@@ -6144,7 +6144,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
     build_key=_r71_context_key(context_fixtures,features,{(g,'context'):None for g in context_fixtures},at) if r72_on else r71_key
     r72_eval_stats=Counter()
     r72_memo=None
-    r71_namespace=(bucket,digest,os.getenv('NCAAF_V55_R68_DATABASE_SHA256'),getattr(bq_client,'project',None))
+    r71_namespace=(bucket,digest,os.getenv('NCAAF_V55_R68_DATABASE_SHA256'),getattr(bq_client,'project',None),os.getenv('NCAAF_V55_R78_ENABLED'))
     if r72_on:
         # Same verified provider object, library/database and warehouse namespace;
         # no cache across independently launched jobs. Exact evidence only.
@@ -6176,6 +6176,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
         prior_market_fields=values['prior_market_fields']
         score_fields=values['score_fields']
         ypp_fields=values['ypp_fields']
+        r78_candidate_fields=values.get('r78_candidate_fields',{})
         ypp_provenance=values['ypp_provenance']
         schedule_context=values['schedule_context']
         travel_fields=values['travel_fields']
@@ -6193,6 +6194,7 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
         prior_market_fields={}
         score_fields={}
         ypp_fields={}
+        r78_candidate_fields={}
         ypp_provenance={}
         schedule_context={}
         travel_fields={}
@@ -6349,9 +6351,15 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
             except Exception as exc:
                 audit['rivalry_history']={'status':'HOLD_CFBD_MEETING_HISTORY',
                                           'error':type(exc).__name__+':'+str(exc)[:240]}
+        if _r76_enabled() and os.getenv('NCAAF_V55_R78_ENABLED')=='1':
+            try:
+                import ncaaf_v55_r78 as r78
+                audit['r78_score_context']=r78.paired_context(teams,held_teams,context_fixtures,features,at,__import__(__name__),r78_candidate_fields)
+            except Exception as exc:
+                audit['r78_score_context']={'status':'HOLD_SCORE_CONTEXT','error':type(exc).__name__+':'+str(exc)[:240]}
         context_at=at
         if r71_on and build_key:
-            values={'prior_market_fields':prior_market_fields,'score_fields':score_fields,'ypp_fields':ypp_fields,'ypp_provenance':ypp_provenance,'schedule_context':schedule_context,'travel_fields':travel_fields,'returning_fields':returning_fields,'static_prior_fields':static_prior_fields,'raw_elo_fields':raw_elo_fields,'coherent_portal':coherent_portal,'complete_sources':bool(complete_sources),'teams':teams,'held_teams':held_teams,'prior_meetings':prior_meetings,'r26h_qb':r26h_qb}
+            values={'prior_market_fields':prior_market_fields,'score_fields':score_fields,'ypp_fields':ypp_fields,'r78_candidate_fields':r78_candidate_fields,'ypp_provenance':ypp_provenance,'schedule_context':schedule_context,'travel_fields':travel_fields,'returning_fields':returning_fields,'static_prior_fields':static_prior_fields,'raw_elo_fields':raw_elo_fields,'coherent_portal':coherent_portal,'complete_sources':bool(complete_sources),'teams':teams,'held_teams':held_teams,'prior_meetings':prior_meetings,'r26h_qb':r26h_qb}
             _r71_save_context(miner_context,build_key,at,r71_namespace,values,
                               {k:v for k,v in audit.items() if k not in before_keys})
     if r71_on:
@@ -6924,6 +6932,12 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                                 if val is not None and num(rr.get('CFBD_Returning_Pct_Receive_PPA')) is None:
                                     rr['CFBD_Returning_Pct_Receive_PPA']=val
                                     native_counts['R72_VERIFIED_RETURNING_RECEIVE_PPA']+=1
+                        if r78_candidate_fields.get(gid):
+                            try:
+                                import ncaaf_v55_r78 as r78
+                                r78.compare_live(native_reg,native_rows,r78_candidate_fields[gid],gid,mkt,sides,source_time,at,evaluate_atoms,r64,audit,pt_ref=pt_ref,**({'memo':r72_memo,'memo_stats':r72_eval_stats} if r72_on else {}))
+                            except Exception as exc:
+                                audit.setdefault('r78_candidate_comparison',{}).setdefault('errors',[]).append(type(exc).__name__+':'+str(exc)[:180])
                         events64,counts64=r64.native_events(native_reg,*native_rows,mkt,sides,source_time,at,evaluate_atoms,pt_ref=pt_ref,coverage=native_coverage,**({'memo':r72_memo,'memo_stats':r72_eval_stats} if r72_on else {}))
                         native_counts.update(counts64)
                         prepared.extend(e for e in events64 if e['capture_id'] not in prior_ids)
@@ -13038,7 +13052,7 @@ def _v55_r40_reexecute(boards,features,events,fresh,raw,matched,*,bq,gcs,models,
         started=__import__('time').perf_counter()
         try:
             rows,audit=fn();new.extend(rows)
-            report['producers'][name]={'status':audit.get('status'),'returned_events':len(rows),'details':{k:audit[k] for k in ('by_market','by_brain','directional_holds','error','reason','paired_quote_audit','r54_input_recording','r69_native_system_coverage','r64_native_counts','r71_team_context','r72_performance','r72_pt_by_game','r73_fixture_labels','miner_pt_live_inputs',* (('execution_rules','research_rules','saved_expert_catalog','cfbd_bigal_inputs','pathi_recorded_openers','expert_feature_hold','r26h_qb_archive_priors','qualification_lookup') if _v55_r41_enabled() else ())) if k in audit}}
+            report['producers'][name]={'status':audit.get('status'),'returned_events':len(rows),'details':{k:audit[k] for k in ('by_market','by_brain','directional_holds','error','reason','paired_quote_audit','r54_input_recording','r69_native_system_coverage','r64_native_counts','r71_team_context','r72_performance','r72_pt_by_game','r73_fixture_labels','r78_score_context','r78_candidate_comparison','miner_pt_live_inputs',* (('execution_rules','research_rules','saved_expert_catalog','cfbd_bigal_inputs','pathi_recorded_openers','expert_feature_hold','r26h_qb_archive_priors','qualification_lookup') if _v55_r41_enabled() else ())) if k in audit}}
         except Exception as exc:report['producers'][name]={'status':'HOLD_NATIVE_PRODUCER_EXCEPTION','error':type(exc).__name__+':'+str(exc)[:300]}
         finally:report['producers'][name]['seconds']=round(__import__('time').perf_counter()-started,3)
     if retry47-changed_games:
@@ -14647,6 +14661,7 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
         compact['r74_publication_route']='CANONICAL_LIVE_JOB'
         if _r75_enabled():compact['r75_backend_revision']='R75'
         if _r76_enabled():compact['r76_backend_revision']='R76'
+        if _r76_enabled() and os.getenv('NCAAF_V55_R78_ENABLED')=='1':compact['r78_backend_revision']='R78'
     if _v55_r38_enabled() and not _r63_enabled():
         blocked=[gid for gid,ops in opinions.items() if any(o.get('market')=='totals' and o.get('decision') in ('TEST BET','TEST STRONG BET','PASS — CONFLICT') for o in ops)]
         report=shadow.get('r38_final') or _v55_r38_run_final(bq=client,blocked_game_ids=blocked)
