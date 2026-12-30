@@ -27,6 +27,11 @@ def worker_env(route='ncaaf_v55_live_audit',marker=None,*,r76=True,r78=False,r79
         if route=='ncaaf_v55_live_audit':values.update(NCAAF_CFBD_AUTO_REFRESH='0',NCAAF_V55_R74_CFBD_READ_ONLY='1')
         else:values.update(NCAAF_CFBD_MAX_AGE_HOURS='2')
     else:values.update(NCAAF_V55_R80_ENABLED='0',NCAAF_V55_R80B_SPREAD_REPAIR='0')
+    values['NCAAF_V55_R82_ENABLED']='0'
+    if r80 and route=='ncaaf_v55_live_audit' and os.getenv('NCAAF_V55_R82_ENABLED')=='1':
+        pin=os.getenv('NCAAF_V55_R82_DATABASE_SHA256','')
+        if len(pin)!=64 or any(c not in '0123456789abcdef' for c in pin):raise ValueError('R82_PIN_REQUIRED')
+        values.update(NCAAF_V55_R82_ENABLED='1',NCAAF_V55_R68_DATABASE_SHA256=pin)
     return values
 
 def cfbd_state(bq,gcs,bucket,*,max_age=None,verify=True,now=None):

@@ -24,6 +24,9 @@ def history_record(src,basis,*,paper=False):
 def saved_history(row,source):
     h=row.get('history') or {}
     full=history_record(row.get('r65_history'),str((row.get('r65_history') or {}).get('basis') or 'Saved historical reference')) or history_record(h,str(h.get('basis') or 'Saved historical reference'))
+    corrected=row.get('r66_history') or {}
+    if corrected.get('basis') in ('R82_QUOTED_REFERENCE_RECONSTRUCTED','R81_RECOVERED_OPENING_REFERENCE_ONLY'):
+        full=history_record(corrected,corrected['basis']) or full
     if not full:
         x=row.get('r66_history') or {}
         full=history_record(x,str(x.get('basis') or 'Recovered historical reference'))

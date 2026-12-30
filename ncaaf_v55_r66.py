@@ -74,7 +74,7 @@ def attach(doc,p):
 def native_catalog_enabled(reg):
     return enabled() and reg.get('r66_reference_load_status')=='LOADED'
 
-def compare(result,ids,k,pair,reg,at,captures):
+def _compare_existing(result,ids,k,pair,reg,at,captures):
     """Compare one recovered reference at this exact current scope. Never
     manufacture a decision from original W/L, assumed odds or marginal data."""
     import ncaaf_v55_backend as b
@@ -137,12 +137,17 @@ def compare(result,ids,k,pair,reg,at,captures):
                 selection=proof,history_games=n,verified=n,posterior=s['target_posterior'],ev=ev,lower_ev=lower,
                 win=c['win_probability'],wins=c['wins'],losses=c['losses'],pushes=c['pushes'],sample_sha256=pin,band=band,authority=0)
 
+def compare(result,ids,k,pair,reg,at,captures):
+    out=_compare_existing(result,ids,k,pair,reg,at,captures)
+    from ncaaf_v55_r82 import compare as corrected
+    return corrected(result,out,ids,k,pair,reg,at,captures)
+
 def short_reason(result):
     s=result.get('r66_scope') or {};h=result.get('r66_history') or {}
     if s:
-        text=f"R66 reference scope {s['wins']}–{s['losses']}–{s['pushes']} ({s['games']} games)"
+        text=f"{'R82 quoted' if s.get('status')=='R82_CORRECTED_SCOPE' else 'R66'} reference scope {s['wins']}–{s['losses']}–{s['pushes']} ({s['games']} games)"
         if s.get('research_ev') is not None:text+=f"; reference EV {s['research_ev']:.1%}, lower {s['research_lower_ev']:.1%}"
-        if result.get('research_disposition')=='R68_SAVED_SCOPE_MATCH':return text+'; recommendation from saved matching scope'
+        if result.get('research_disposition') in ('R68_SAVED_SCOPE_MATCH','R82_SAVED_SCOPE_MATCH'):return text+'; recommendation from saved matching scope'
         return text+'; '+(', '.join(result.get('holds') or []) or 'reference only')
     if h.get('wins') is not None:
         return f"R66 {h['basis']}: {h['wins']}–{h['losses']}–{h['pushes']} ({h['regraded_rows']}/{h['reference_rows']} graded)"
