@@ -14123,6 +14123,7 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None,*,miner_context=Non
             if r66.enabled() and result.get('r66_history'):
                 r['r66_history']=result['r66_history'];r['r66_scope']=result.get('r66_scope') or {}
                 r['why']+=' | '+r66.short_reason(result)
+            if result.get('r84_evidence'):r['r84_evidence']=result['r84_evidence']
             if _r75_enabled():
                 from ncaaf_v55_r75 import saved_history
                 r['r75_saved_history']=saved_history(r,source)
@@ -14159,6 +14160,8 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None,*,miner_context=Non
             direct_audit['r75_summary']={'matched_rows':len(display),'saved_wlp_rows':sum(bool((o.get('r75_saved_history') or {}).get('reference') or (o.get('r75_saved_history') or {}).get('paper') or all(o.get(k) is not None for k in ('wins','losses','pushes'))) for o in display),'bet_pair_receipts':sum(bool(o.get('r75_original_pair')) for o in display),'bet_rows':sum(o.get('decision') in ('TEST BET','TEST STRONG BET') for o in display)}
     if r76_on:
         r76.bind(out,display_captures)
+        from ncaaf_v55_r84 import bind as bind_r84
+        bind_r84(out,display_captures)
         if direct_audit is not None:
             direct_audit['r76_summary']=r76.summary(scenarios,reg)
             direct_audit['r76_summary']['native_validation_memo']=dict(replay_stats)
@@ -14183,6 +14186,8 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None,*,miner_context=Non
             direct_audit['r68_recommendations']=dict(Counter(op['recommendation'] for ops in out.values() for op in ops))
             direct_audit['r68_recommendation_rows']=[{'game':gid,'market':op['market'],'side':op['side'],'line':op['line'],'odds':op['odds'],'book':op['book'],'brain':op['brain'],'system':op['system'],'recommendation':op['recommendation'],'w':op.get('wins'),'l':op.get('losses'),'p':op.get('pushes'),'ev':op.get('reference_return'),'source_selection_verified':(op.get('r58_joint_proof') or {}).get('selection',{}).get('selection_verified')} for gid,ops in out.items() for op in ops if op['recommendation']=='BET']
             direct_audit['r68_scope_holds']=dict(Counter(h for x in all_results for h in x.get('holds',[])))
+        if os.getenv('NCAAF_V55_R84_ENABLED')=='1':
+            direct_audit['r84_summary']={'load_status':reg.get('r84_load_status','UNAVAILABLE'),'evidence_sha256':reg.get('r84_evidence_sha256'),'exact_scope_inventory':len(reg.get('r84_scopes',{})),'live_exact_scope_matches':sum(bool(x.get('r84_evidence')) for x in all_results),'live_holds':dict(Counter(h for x in all_results if x.get('r84_evidence') for h in x['r84_evidence'].get('blockers',[]))),'new_approved_records':0}
         if r66.enabled():direct_audit.update(r66_reference_load_status=reg.get('r66_reference_load_status','UNAVAILABLE'),r66_reference_records=len(reg.get('r66_records',{})),r66_reference_scopes=len(reg.get('r66_scopes',{})),r66_live_scope_matches=sum(bool(x.get('r66_scope')) for x in all_results),r66_live_numerical_passes=sum((x.get('r66_scope') or {}).get('numerical_price_pass') is True for x in all_results))
     return dict(out)
 
@@ -14753,6 +14758,10 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
         if _r76_enabled() and os.getenv('NCAAF_V55_R79_ENABLED')=='1':compact['r79_backend_revision']='R79'
         if os.getenv('NCAAF_V55_R80_ENABLED')=='1':compact['r80_backend_revision']='R80'
         if os.getenv('NCAAF_V55_R80B_SPREAD_REPAIR')=='1':compact['r80b_backend_revision']='R80B'
+        if os.getenv('NCAAF_V55_R84_ENABLED')=='1':
+            r84=direct_audit.get('r84_summary') or {}
+            if r84.get('load_status')!='LOADED' or r84.get('exact_scope_inventory')!=14:raise RuntimeError('R84_PUBLICATION_REQUIRES_MATCHED_EVIDENCE')
+            compact['r84_backend_revision']='R84';compact['r84_summary']=r84
     if _v55_r38_enabled() and not _r63_enabled():
         blocked=[gid for gid,ops in opinions.items() if any(o.get('market')=='totals' and o.get('decision') in ('TEST BET','TEST STRONG BET','PASS — CONFLICT') for o in ops)]
         report=shadow.get('r38_final') or _v55_r38_run_final(bq=client,blocked_game_ids=blocked)
@@ -14787,6 +14796,7 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
                 eh=sr['r66_history'];es=sr.get('r66_scope') or {}
                 item['r66_reference']={k:eh.get(k) for k in ('basis','reference_rows','regraded_rows','wins','losses','pushes','assumed_minus110_roi','original_selection_play')}
                 item['r66_scope']={k:es.get(k) for k in ('status','games','wins','losses','pushes','research_ev','research_lower_ev','numerical_price_pass','holds')} if es else {}
+            if sr.get('r84_evidence'):item['r84_evidence']=sr['r84_evidence']
             projection.append(item)
         # The R65 seven-brain table also exposes actual saved joint scopes,
         # without appending every untested pair or inflating the compact board.

@@ -66,6 +66,9 @@ def validate(doc):
     if 'r82_spread_research' in doc:
         from ncaaf_v55_r82 import validate as validate_r82
         validate_r82(doc,__import__(__name__))
+    if 'r83_source_recovery' in doc or 'r84_matched_evidence' in doc:
+        from ncaaf_v55_r84 import validate as validate_r84
+        validate_r84(doc)
     return doc
 
 def load_bytes(raw,pin):
@@ -76,6 +79,9 @@ def view(doc,pin):
     No external history/cache, legacy registry, or research engine is read.
     """
     return {**doc['runtime_registry'],'r63_canonical_mode':True,
+            'r84_load_status':'LOADED' if 'r84_matched_evidence' in doc else 'UNAVAILABLE',
+            'r84_scopes':doc.get('r84_matched_evidence',{}).get('scopes',{}),
+            'r84_evidence_sha256':doc.get('r84_matched_evidence_sha256'),
             'r66_reference_load_status':'LOADED' if 'r66_recovered' in doc else 'UNAVAILABLE',
             'r81_spread_summary':doc.get('r81_integrity',{}).get('systems',{}),
             'r82_records':doc.get('r82_spread_research',{}).get('records',{}),'r82_scopes':doc.get('r82_spread_research',{}).get('scopes',{}),
@@ -106,6 +112,7 @@ def load_current(client=None,bucket='sharp-models'):
         if not doc.get('r66_recovered'):
             raise ValueError('R68_RECOVERED_REFERENCES_REQUIRED')
         if os.getenv('NCAAF_V55_R82_ENABLED')=='1' and not doc.get('r82_spread_research'):raise ValueError('R82_RESEARCH_REQUIRED')
+        if os.getenv('NCAAF_V55_R84_ENABLED')=='1' and not doc.get('r84_matched_evidence'):raise ValueError('R84_MATCHED_EVIDENCE_REQUIRED')
         return view(doc,pin)
     pointer=json.loads(b.blob(CURRENT).download_as_bytes())
     pin=pointer['sha256']; path=PREFIX+'/generations/'+pin+'.json.gz'

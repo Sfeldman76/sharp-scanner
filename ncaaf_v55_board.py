@@ -4060,9 +4060,11 @@ def r26l_decision_rows(frame, meta, *, now=None):
             hold_text=', '.join((o.get('direct_holds') or []))
             if scope.get('numerical_price_pass') is True and o.get('decision')=='PASS':
                 hold_text='Numerical price screen passed; '+(hold_text or 'research decision remains PASS')
+            source84=o.get('r84_evidence') or {}
+            r84_text=(f"{source84['component']} inputs {source84['recovered']}/{source84['games']}; component condition {source84['component_matches']}/{source84['games']}; all atoms replayed {source84['all_atoms_replayed']}/{source84['games']}" if source84 else '—')
             detail={**base,**o,'Pick':selection(r,m,side,o.get('line')),'_r73_game_id':str(r.get('Game_ID') or r.get('game_id') or '')};details.append(detail)
             result.append({**base,'Market':m,'Best opinion':detail['Pick'],'Odds':o.get('odds'),'Book':o.get('book'),'Brain':o.get('brain'),'System':o.get('system'),'Why':o.get('why'),
-                'Trigger':trigger.get('description') or '—','Rule direction':trigger.get('direction') or '—','Trigger perspective':', '.join(trigger.get('trigger_perspective') or []) or '—','Trigger values':values_text,'Matched scope W-L-P':wlp(scope),'Matched scope EV':percent(scope.get('research_ev')),'Matched scope lower EV':percent(scope.get('research_lower_ev')),'Decision reason':hold_text or o.get('basis'),
+                'Trigger':trigger.get('description') or '—','Rule direction':trigger.get('direction') or '—','Trigger perspective':', '.join(trigger.get('trigger_perspective') or []) or '—','Trigger values':values_text,'Matched scope W-L-P':wlp(scope),'Matched scope EV':percent(scope.get('research_ev')),'Matched scope lower EV':percent(scope.get('research_lower_ev')),'Decision reason':hold_text or o.get('basis'),'Matched source recovery':r84_text,
                 'Historical W-L-P':f'{int(w)}-{int(l)}-{int(p)}' if None not in (w,l,p) else '—','Win %':percent(winpct),'N':hist_n,'Historical N':hist_n,'Historical basis':history_basis,'Full-history W-L-P':wlp(reference),'Paper W-L-P':wlp(paper),'Quote verification':quote_status,
                 **_r82c_matched_history(o),**_r82c_full_system_history(reference),
                 'Bayesian confidence':percent(hist_posterior),'Model forecast EV':percent(o.get('model_ev')),'Model probability':percent(o.get('model_probability')),'Research EV':percent(o.get('reference_return') if o.get('reference_return') is not None else o.get('model_ev')),
@@ -4132,6 +4134,7 @@ def r52_scenario_board(frame,meta,*,now=None):
                 'Archived expert N':(x.get('r55_expert_reference') or {}).get('games'),'Archived expert W':(x.get('r55_expert_reference') or {}).get('wins'),'Archived expert L':(x.get('r55_expert_reference') or {}).get('losses'),'Archive opener grade matches':(x.get('r55_expert_reference') or {}).get('canonical_open_agrees'),
                 'Historical ROI (assumed -110)':x.get('r65_historical_roi_assumed_minus110'),'Saved scope status':x.get('r65_scope_status'),'Research direction':x.get('r65_scope_action'),'Scope W-L-P':(' / '.join(str(x.get(k)) for k in ('r65_scope_wins','r65_scope_losses','r65_scope_pushes')) if x.get('r65_scope_wins') is not None else None),'Research lower EV':x.get('r65_projected_lower_ev'),
                 **({'Recovered history':(x.get('r66_reference') or {}).get('basis'),'Recovered games':(x.get('r66_reference') or {}).get('regraded_rows'),'Recovered W-L-P':' / '.join(str((x.get('r66_reference') or {}).get(k)) for k in ('wins','losses','pushes')) if (x.get('r66_reference') or {}).get('wins') is not None else None,'Recovered ROI (assumed -110)':(x.get('r66_reference') or {}).get('assumed_minus110_roi'),'Recovered scope games':(x.get('r66_scope') or {}).get('games'),'Recovered scope W-L-P':' / '.join(str((x.get('r66_scope') or {}).get(k)) for k in ('wins','losses','pushes')) if (x.get('r66_scope') or {}).get('wins') is not None else None,'Recovered research EV':(x.get('r66_scope') or {}).get('research_ev'),'Recovered lower EV':(x.get('r66_scope') or {}).get('research_lower_ev'),'Recovered numerical pass (not a bet)':(x.get('r66_scope') or {}).get('numerical_price_pass'),'Recovered source holds':'; '.join((x.get('r66_scope') or {}).get('holds') or [])} if x.get('r66_reference') else {}),
+                **({'R84 recovered inputs':(x['r84_evidence']['recovered']),'R84 matched N':x['r84_evidence']['games'],'R84 component matches':x['r84_evidence']['component_matches'],'R84 all-atom replay':x['r84_evidence']['all_atoms_replayed']} if x.get('r84_evidence') else {}),
                 'Decision':x.get('decision'),'Hold':'; '.join((x.get('history_holds') or [])+(x.get('price_holds') or []))})
     result.sort(key=lambda x:(x['_r52_kickoff_utc'],str(x['Game']).casefold(),{'spreads':0,'h2h':1,'totals':2}.get(x['Market'],3),str(x['Brain']),str(x['System']),str(x['Side'])))
     for r in result:r.pop('_r52_kickoff_utc',None)
@@ -4226,6 +4229,7 @@ def render_r26l_published_board(st,frame,meta):
                         show.extend(['Comparison range','Rule N','Exact N','Range N','Verified N','Changed grades'])
                     show.extend(['Recorded paper ROI','Paper games','Paper through UTC','Independent support','Forecast ROI at assumed -110'])
                 if meta.get('r281_direct_decision',{}).get('revision')=='R68':show.insert(0,'Recommendation')
+                if meta.get('r84_backend_revision')=='R84':show.insert(show.index('Decision reason')+1,'Matched source recovery')
                 show+=_R82C_FULL_COLUMNS
                 if meta.get('r75_backend_revision')=='R75':
                     show+=['Paper W-L-P','Quote verification']
