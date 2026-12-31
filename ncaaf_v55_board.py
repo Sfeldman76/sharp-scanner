@@ -3817,6 +3817,36 @@ def render_r22_published_board(st, frame, meta):
     import pandas as pd
     return render_r26l_published_board(st,frame,meta)
 
+def _r82_saved_scope_display_proof(meta, opinion, joint, members, proof):
+    """Accept only the existing R82 research-only decision receipt.
+    Do not promote, reprice, certify, or infer any additional recommendation.
+    """
+    if (meta.get('r281_direct_decision',{}).get('revision')!='R68'
+        or joint.get('research_disposition')!='R82_SAVED_SCOPE_MATCH'
+        or len(members)!=1 or opinion.get('brain')!='SYSTEM_MINER'
+        or opinion.get('market')!='spreads'
+        or proof.get('method')!='R82_FIXED_RULE_QUOTED_REFERENCE'
+        or proof.get('selection_verified') is not False
+        or proof.get('reference_timestamp_verified') is not False
+        or proof.get('rule_equivalence') is not True
+        or proof.get('pregame_feature_lineage') is not True
+        or proof.get('authority')!=0):
+        return False
+    from ncaaf_v55_r82 import TARGETS
+    from ncaaf_v55_r66 import key
+    def pin(x):
+        return isinstance(x,str) and len(x)==64 and all(c in '0123456789abcdef' for c in x)
+    database=meta.get('r281_direct_decision',{}).get('r63_database_sha256')
+    if (opinion.get('system') not in TARGETS or not pin(database)
+        or database!=proof.get('database_sha256') or not pin(proof.get('scope_sha256'))
+        or not pin(joint.get('sample_sha256'))):
+        return False
+    try:
+        return proof.get('scope_key')==key(members[0],'spreads',opinion.get('side'),opinion.get('line'))
+    except (ValueError,TypeError,OverflowError):
+        return False
+
+
 def r26l_decision_rows(frame, meta, *, now=None):
     """Read only backend-ranked opinions. Never turn a research row into a bet."""
     from ncaaf_v55_backend import V55_EXECUTION_QUOTE_MAX_AGE
@@ -3877,7 +3907,7 @@ def r26l_decision_rows(frame, meta, *, now=None):
                 if not (meta.get('r281_direct_decision',{}).get('revision') in ('R58','R63','R64','R65','R66','R68') and o.get('historical_lane')=='R58_STAY_AWAY' and proof.get('action')=='STAY_AWAY' and proof.get('authority')==0 and proof.get('source_ref') and len(str(proof.get('qualification_sha256') or ''))==64 and time(proof.get('validated_at_utc')) and time(proof['validated_at_utc'])<q and all(proof.get(k)==o.get(k) for k in ('market','side','line')) and o.get('direct_test_eligible') is False and o.get('direct_holds')==['RESEARCH_STAY_AWAY']):continue
             if o.get('historical_lane')=='R58_JOINT_RANGE' and o.get('decision')=='TEST BET':
                 j=o.get('r58_joint_proof') or {};members=j.get('components') or [];joint_selection=j.get('selection') or {}
-                if (meta.get('r281_direct_decision',{}).get('revision') not in ('R58','R63','R64','R65','R66','R68') or (o.get('brain')!='CROSS_BRAIN' if len(members)==2 else not (len(members)==1 and members[0].split('|')[0] not in ('CORE','STAT') and members[0].split('|')[:3]==[o.get('brain'),o.get('system'),m] and members[0].split('|')[-1]==o.get('definition_sha256'))) or j.get('authority')!=0 or j.get('decision')!='TEST BET' or j.get('holds')!=[] or not ((meta.get('r281_direct_decision',{}).get('revision')=='R68' and len(members)==1 and j.get('research_disposition')=='R68_SAVED_SCOPE_MATCH' and joint_selection.get('method')=='R68_SAVED_SCOPE' and type(joint_selection.get('selection_verified')) is bool and joint_selection.get('rule_equivalence') is True and joint_selection.get('pregame_feature_lineage') is True and joint_selection.get('authority')==0 and len(str(joint_selection.get('scope_sha256','')))==64) or (joint_selection.get('selection_verified') is True and joint_selection.get('method')=='R58B_FROZEN_RESEARCH_LOOKUP' and len(str(joint_selection.get('qualification_key') or ''))==64 and len(str(joint_selection.get('qualification_sha256') or ''))==64 and joint_selection.get('source_ref') and time(joint_selection.get('validated_at_utc')) and time(joint_selection['validated_at_utc'])<q)) or len(members) not in (1,2) or len({x.split('|')[0] for x in members})!=len(members) or len(j.get('component_captures',[]))!=len(members) or not all(j['component_captures']) or j.get('sample_sha256')!=o.get('sample_sha256') or any(j.get(a)!=o.get(b) for a,b in (('market','market'),('side','side'),('book','book'),('line','line'),('odds','odds'),('quote','quote_utc'),('kickoff','kickoff_utc')))):continue
+                if (meta.get('r281_direct_decision',{}).get('revision') not in ('R58','R63','R64','R65','R66','R68') or (o.get('brain')!='CROSS_BRAIN' if len(members)==2 else not (len(members)==1 and members[0].split('|')[0] not in ('CORE','STAT') and members[0].split('|')[:3]==[o.get('brain'),o.get('system'),m] and members[0].split('|')[-1]==o.get('definition_sha256'))) or j.get('authority')!=0 or j.get('decision')!='TEST BET' or j.get('holds')!=[] or not (_r82_saved_scope_display_proof(meta,o,j,members,joint_selection) or (meta.get('r281_direct_decision',{}).get('revision')=='R68' and len(members)==1 and j.get('research_disposition')=='R68_SAVED_SCOPE_MATCH' and joint_selection.get('method')=='R68_SAVED_SCOPE' and type(joint_selection.get('selection_verified')) is bool and joint_selection.get('rule_equivalence') is True and joint_selection.get('pregame_feature_lineage') is True and joint_selection.get('authority')==0 and len(str(joint_selection.get('scope_sha256','')))==64) or (joint_selection.get('selection_verified') is True and joint_selection.get('method')=='R58B_FROZEN_RESEARCH_LOOKUP' and len(str(joint_selection.get('qualification_key') or ''))==64 and len(str(joint_selection.get('qualification_sha256') or ''))==64 and joint_selection.get('source_ref') and time(joint_selection.get('validated_at_utc')) and time(joint_selection['validated_at_utc'])<q)) or len(members) not in (1,2) or len({x.split('|')[0] for x in members})!=len(members) or len(j.get('component_captures',[]))!=len(members) or not all(j['component_captures']) or j.get('sample_sha256')!=o.get('sample_sha256') or any(j.get(a)!=o.get(b) for a,b in (('market','market'),('side','side'),('book','book'),('line','line'),('odds','odds'),('quote','quote_utc'),('kickoff','kickoff_utc')))):continue
             if r46 and o.get('decision') in ('TEST BET','TEST STRONG BET'):
                 projection=o.get('r46_projection') or {}
                 if (not projection or projection.get('history')!=[] or projection.get('price')!=[]
