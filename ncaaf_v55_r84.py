@@ -179,3 +179,4 @@ def bind(opinions,captures):
             k=(str(g),o.get('brain'),o.get('system'),o.get('definition_sha256'),o.get('market'),o.get('side'),o.get('book'),o.get('line'),o.get('odds'),o.get('quote_utc'),o.get('signal_capture_ref'))
             row=captures.get(k)
             if row and row.get('r84_evidence'):o['r84_evidence']=row['r84_evidence']
+            if row and row.get('r85_evidence'):o['r85_evidence']=row['r85_evidence']

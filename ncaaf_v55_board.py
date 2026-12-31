@@ -4062,6 +4062,9 @@ def r26l_decision_rows(frame, meta, *, now=None):
                 hold_text='Numerical price screen passed; '+(hold_text or 'research decision remains PASS')
             source84=o.get('r84_evidence') or {}
             r84_text=(f"{source84['component']} inputs {source84['recovered']}/{source84['games']}; component condition {source84['component_matches']}/{source84['games']}; all atoms replayed {source84['all_atoms_replayed']}/{source84['games']}" if source84 else '—')
+            source85=o.get('r85_evidence') or {};replay85=source85.get('scope_replay') or {};cached85=source85.get('cached_sample') or {}
+            if replay85:r84_text+=f"; R85 frozen rule replay {replay85['all_atoms_replayed']}/{replay85['games']} (vintage/selection unverified)"
+            if cached85:r84_text+=f"; original sample hash verified ({cached85['games']} games)"
             detail={**base,**o,'Pick':selection(r,m,side,o.get('line')),'_r73_game_id':str(r.get('Game_ID') or r.get('game_id') or '')};details.append(detail)
             result.append({**base,'Market':m,'Best opinion':detail['Pick'],'Odds':o.get('odds'),'Book':o.get('book'),'Brain':o.get('brain'),'System':o.get('system'),'Why':o.get('why'),
                 'Trigger':trigger.get('description') or '—','Rule direction':trigger.get('direction') or '—','Trigger perspective':', '.join(trigger.get('trigger_perspective') or []) or '—','Trigger values':values_text,'Matched scope W-L-P':wlp(scope),'Matched scope EV':percent(scope.get('research_ev')),'Matched scope lower EV':percent(scope.get('research_lower_ev')),'Decision reason':hold_text or o.get('basis'),'Matched source recovery':r84_text,
@@ -4088,6 +4091,13 @@ def r26l_decision_rows(frame, meta, *, now=None):
             no_match=bool(fresh and meta.get('r281_direct_decision',{}).get('revision') in ('R58','R63','R64','R65','R66','R68') and isinstance(scenario,list) and scenario and all(isinstance(x,dict) and x.get('decision')=='NO MATCH' for x in scenario))
             result.append({**base,'Market':'—','Best opinion':'—','Decision':'STALE' if not fresh else 'NO MATCH' if no_match else 'PASS' if r.get('V55_R21_Priced_Game') else 'NO DATA','Why':'No fresh publication' if not fresh else 'No ranked opinion meeting research display criteria' if r.get('V55_R21_Priced_Game') else 'No verified priced fixture','Certification':'Not applicable'})
     for row in result:
+        if meta.get('r85_backend_revision')=='R85':
+            if row.get('Decision')=='PASS':
+                reasons=str(row.get('Decision reason') or '')
+                data_prefixes=('MISSING_','UNVERIFIED','NOT_IMPLEMENTED','UNAVAILABLE','NOT_VERIFIED','UNRESOLVED','R84_','LIVE_INPUT_HOLD','LOOKUP_UNAVAILABLE','NO_SAVED_PASSING_RESEARCH_DECISION','JOINT_RESEARCH_HOLD_COMPONENT_VALIDATION','NATIVE_ORIGINAL_REFERENCE_LINE_AND_EXECUTABLE_SCOPE_NOT_SAVED','NO_EXACT_HISTORICAL_REFERENCE')
+                if (any(x in reasons for x in data_prefixes) and 'SAVED_NEGATIVE_REFERENCE_NOT_AUTHORIZED' not in reasons) or row.get('Why')=='No ranked opinion meeting research display criteria':row['Decision']='DATA HOLD'
+            if row.get('Decision') in ('TEST BET','TEST STRONG BET') and row.get('Matched Scenario status')=='NUMERICAL_SCREEN_NOT_PASSED':
+                row['Matched Scenario status']='SAVED DECISION ACCEPTED; reference screen not passed'
         for k,v in {**_r82c_matched_history({}),**_r82c_full_system_history({})}.items():
             row.setdefault(k,v)
     market_order={'spreads':0,'h2h':1,'totals':2}
@@ -4096,7 +4106,7 @@ def r26l_decision_rows(frame, meta, *, now=None):
     for r in result+details:r.pop('_r52_kickoff_utc',None)
     if meta.get('r281_direct_decision',{}).get('revision')=='R68':
         for r in result:
-            r['Recommendation']='BET' if r.get('Decision') in ('TEST BET','TEST STRONG BET') else 'NO MATCH' if r.get('Decision')=='NO MATCH' else 'PASS' if r.get('Decision') not in ('STALE','NO DATA') else r['Decision']
+            r['Recommendation']='BET' if r.get('Decision') in ('TEST BET','TEST STRONG BET') else 'NO MATCH' if r.get('Decision')=='NO MATCH' else 'PASS' if r.get('Decision') not in ('STALE','NO DATA','DATA HOLD') else r['Decision']
     return result,details
 
 

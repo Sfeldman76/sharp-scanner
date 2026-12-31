@@ -69,6 +69,9 @@ def validate(doc):
     if 'r83_source_recovery' in doc or 'r84_matched_evidence' in doc:
         from ncaaf_v55_r84 import validate as validate_r84
         validate_r84(doc)
+    if 'r85_recovered_evidence' in doc:
+        from ncaaf_v55_r85 import validate as validate_r85
+        validate_r85(doc)
     return doc
 
 def load_bytes(raw,pin):
@@ -78,7 +81,8 @@ def view(doc,pin):
     """The same document supplies the identity index AND saved decisions.
     No external history/cache, legacy registry, or research engine is read.
     """
-    return {**doc['runtime_registry'],'r63_canonical_mode':True,
+    from ncaaf_v55_r85 import projection
+    return {**doc['runtime_registry'],**projection(doc,pin),'r63_canonical_mode':True,
             'r84_load_status':'LOADED' if 'r84_matched_evidence' in doc else 'UNAVAILABLE',
             'r84_scopes':doc.get('r84_matched_evidence',{}).get('scopes',{}),
             'r84_evidence_sha256':doc.get('r84_matched_evidence_sha256'),
