@@ -221,6 +221,33 @@ def _v55_reassemble_board_data(rows, identity):
     return payload
 
 
+def _r82b_publication_owner(audit):
+    """Validate Cloud Run writer identity before a DATA or COMPLETE write.
+
+    Local/offline tests retain their existing path. In production a service
+    must never publish, even if revision flags are missing. The existing
+    canonical NCAAF live job remains the only Cloud Run publisher.
+    """
+    service=os.getenv('K_SERVICE','').strip()
+    job=os.getenv('CLOUD_RUN_JOB','').strip()
+    if service:
+        raise RuntimeError('R82B_CLOUD_RUN_SERVICE_BOARD_WRITE_BLOCKED:'+service)
+    if not job:
+        return None
+    if (job!='sharp-train-job' or os.getenv('SPORT','').strip().upper()!='NCAAF'
+            or os.getenv('MARKET','').strip().lower()!='ncaaf_v55_live_audit'
+            or os.getenv('NCAAF_V55_R74_DISPATCH')=='1'
+            or os.getenv('NCAAF_V55_R74_ENABLED')!='1'
+            or not isinstance(audit,dict)
+            or audit.get('r74_backend_revision')!='R74'
+            or audit.get('r74_publication_route')!='CANONICAL_LIVE_JOB'):
+        raise RuntimeError('R82B_NONCANONICAL_JOB_BOARD_WRITE_BLOCKED:'+job)
+    return {'revision':'R82B','job':job,
+            'execution':os.getenv('CLOUD_RUN_EXECUTION',''),
+            'marker':os.getenv('NCAAF_V55_R68_AUDIT_RUN_ID',''),
+            'market':'ncaaf_v55_live_audit'}
+
+
 def publish_dataframe(weekly, audit, *, bq_client=None, publication_type="WEEKLY"):
     """Publish a whole V5.5 forecast only after its source assertions pass.
 
@@ -228,6 +255,9 @@ def publish_dataframe(weekly, audit, *, bq_client=None, publication_type="WEEKLY
     only after DATA succeeded. Readers require both, row count and SHA-256 parity.
     This is a display journal, not a substitute for immutable bet/settlement logs.
     """
+    owner=_r82b_publication_owner(audit)
+    if owner is not None:
+        audit={**audit,'r82b_publication_owner':owner}
     import pandas as pd
     from google.cloud import bigquery
     _verify_audit(audit)
@@ -323,6 +353,7 @@ def publish_dataframe(weekly, audit, *, bq_client=None, publication_type="WEEKLY
         if audit.get("r76_backend_revision")=="R76":result["r76_backend_revision"]="R76"
         if audit.get("r80_backend_revision")=="R80":result["r80_backend_revision"]="R80"
         if audit.get("r80b_backend_revision")=="R80B":result["r80b_backend_revision"]="R80B"
+    if owner is not None:result['r82b_publication_owner']=owner
     logging.info("[NCAAF-V55-BOARD-PUBLISH] %s",json.dumps(result,sort_keys=True))
     return result
 
@@ -3847,6 +3878,79 @@ def _r82_saved_scope_display_proof(meta, opinion, joint, members, proof):
         return False
 
 
+def _r82c_wlp_record(source, n_key='games'):
+    """Return an internally consistent historical sample, never a substitute."""
+    if not isinstance(source,dict):return None
+    w,l,p,n=(source.get(k) for k in ('wins','losses','pushes',n_key))
+    if not all(type(x) is int and x>=0 for x in (w,l,p,n)) or not n or w+l+p!=n:return None
+    return (w,l,p,n)
+
+
+def _r82c_matched_history(opinion):
+    """Use one explicit matched scope, including for held/PASS rows.
+
+    Historical reference and paper WLP are never a fallback for a missing
+    matched scenario. Older verified price-specific lanes may use their own
+    exact opinion WLP instead of the newer R76 presentation receipt.
+    """
+    def pct(x):
+        v=_price(x)
+        return f'{v:.1%}' if v is not None else '—'
+    missing={'Matched Scenario W-L-P':'—','Matched Scenario N':None,
+        'Matched Scenario Win %':'—','Matched Scenario Bayesian confidence':'—',
+        'Matched Scenario EV':'—','Matched Scenario lower EV':'—','Matched Scenario projected win probability':'—',
+        'Matched Scenario status':'No saved matched scenario'}
+    if not isinstance(opinion,dict) or opinion.get('forecast_only') is True or opinion.get('brain') in ('CORE','STAT'):
+        return missing
+    scope=opinion.get('r76_scope') or {}
+    lane=opinion.get('historical_lane')
+    direct=_r82c_wlp_record(opinion,'sample_games') if lane in ('R48_RANGE','R58_JOINT_RANGE','R18_PINNED_DIRECT_REFERENCE','R38_SCOPED_OPEN_TOTAL_REFERENCE') else None
+    matched=_r82c_wlp_record(scope)
+    if (matched and isinstance(scope,dict) and scope.get('basis') in ('r66_scope','r65_scope')
+            and scope.get('side')==opinion.get('side')
+            and _price(scope.get('line'))==_price(opinion.get('line'))
+            and _price(scope.get('odds')) is not None
+            and _price(scope.get('odds'))==_price(opinion.get('odds'))
+            and (opinion.get('market')=='h2h' or _price(scope.get('line')) is not None)
+            and (direct is None or direct==matched)):
+        w,l,p,n=matched
+        posterior,ev,lower=(scope.get(k) for k in ('posterior','research_ev','research_lower_ev'))
+        if direct and opinion.get('decision') in ('TEST BET','TEST STRONG BET','SCOPED TEST BET'):
+            # For a published recommendation the exact decision values are
+            # the authority over presentation receipts at that same WLP.
+            posterior,ev,lower=(opinion.get(k) for k in ('posterior','reference_return','reference_lower_return'))
+        status=scope.get('status') or 'Saved matched research scope'
+    elif direct:
+        w,l,p,n=direct
+        posterior,ev,lower=(opinion.get(k) for k in ('posterior','reference_return','reference_lower_return'))
+        status='Published price-specific research scope'
+    else:return missing
+    return {'Matched Scenario W-L-P':f'{w}-{l}-{p}','Matched Scenario N':n,
+        'Matched Scenario Win %':pct(w/(w+l) if w+l else None),
+        'Matched Scenario Bayesian confidence':pct(posterior),
+        'Matched Scenario EV':pct(ev),'Matched Scenario lower EV':pct(lower),
+        'Matched Scenario projected win probability':pct((opinion.get('r46_projection') or {}).get('win')) if direct else '—',
+        'Matched Scenario status':status}
+
+
+def _r82c_full_system_history(reference):
+    values=_r82c_wlp_record(reference)
+    if not values:return {'Full System W-L-P':'—','Full System N':None,'Full System Win %':'—','Full System basis':'No saved full-system reference','Full System ROI at assumed -110':'—','Recorded Full System ROI':'—'}
+    w,l,p,n=values
+    def pct(x):
+        v=_price(x)
+        return f'{v:.1%}' if v is not None else '—'
+    return {'Full System W-L-P':f'{w}-{l}-{p}','Full System N':n,
+        'Full System Win %':f'{w/(w+l):.1%}' if w+l else '—',
+        'Full System basis':reference.get('basis') or 'Saved historical reference',
+        'Full System ROI at assumed -110':pct(reference.get('assumed_minus110_roi')),'Recorded Full System ROI':pct(reference.get('actual_price_roi'))}
+
+
+_R82C_MATCHED_COLUMNS=['Matched Scenario W-L-P','Matched Scenario Win %','Matched Scenario N',
+    'Matched Scenario Bayesian confidence','Matched Scenario EV','Matched Scenario lower EV','Matched Scenario projected win probability','Matched Scenario status']
+_R82C_FULL_COLUMNS=['Full System W-L-P','Full System Win %','Full System N','Full System basis','Full System ROI at assumed -110','Recorded Full System ROI']
+
+
 def r26l_decision_rows(frame, meta, *, now=None):
     """Read only backend-ranked opinions. Never turn a research row into a bet."""
     from ncaaf_v55_backend import V55_EXECUTION_QUOTE_MAX_AGE
@@ -3960,7 +4064,8 @@ def r26l_decision_rows(frame, meta, *, now=None):
             result.append({**base,'Market':m,'Best opinion':detail['Pick'],'Odds':o.get('odds'),'Book':o.get('book'),'Brain':o.get('brain'),'System':o.get('system'),'Why':o.get('why'),
                 'Trigger':trigger.get('description') or '—','Rule direction':trigger.get('direction') or '—','Trigger perspective':', '.join(trigger.get('trigger_perspective') or []) or '—','Trigger values':values_text,'Matched scope W-L-P':wlp(scope),'Matched scope EV':percent(scope.get('research_ev')),'Matched scope lower EV':percent(scope.get('research_lower_ev')),'Decision reason':hold_text or o.get('basis'),
                 'Historical W-L-P':f'{int(w)}-{int(l)}-{int(p)}' if None not in (w,l,p) else '—','Win %':percent(winpct),'N':hist_n,'Historical N':hist_n,'Historical basis':history_basis,'Full-history W-L-P':wlp(reference),'Paper W-L-P':wlp(paper),'Quote verification':quote_status,
-                'Bayesian confidence':percent(hist_posterior),'Model probability':percent(o.get('model_probability')),'Research EV':percent(o.get('reference_return') if o.get('reference_return') is not None else o.get('model_ev')),
+                **_r82c_matched_history(o),**_r82c_full_system_history(reference),
+                'Bayesian confidence':percent(hist_posterior),'Model forecast EV':percent(o.get('model_ev')),'Model probability':percent(o.get('model_probability')),'Research EV':percent(o.get('reference_return') if o.get('reference_return') is not None else o.get('model_ev')),
                 'Certified EV':'—','Support':', '.join(o.get('supporting_brains') or []),'Opposition':', '.join(o.get('opposing_brains') or []),
                 'Comparison range':f"{band['low']:g} to {band['high']:g}" if band.get('low') is not None else '—',
                 'Exact N':band.get('exact_games'),'Range N':band.get('games'),'Verified N':band.get('verified'),
@@ -3980,6 +4085,9 @@ def r26l_decision_rows(frame, meta, *, now=None):
             except (ValueError,TypeError):scenario=[]
             no_match=bool(fresh and meta.get('r281_direct_decision',{}).get('revision') in ('R58','R63','R64','R65','R66','R68') and isinstance(scenario,list) and scenario and all(isinstance(x,dict) and x.get('decision')=='NO MATCH' for x in scenario))
             result.append({**base,'Market':'—','Best opinion':'—','Decision':'STALE' if not fresh else 'NO MATCH' if no_match else 'PASS' if r.get('V55_R21_Priced_Game') else 'NO DATA','Why':'No fresh publication' if not fresh else 'No ranked opinion meeting research display criteria' if r.get('V55_R21_Priced_Game') else 'No verified priced fixture','Certification':'Not applicable'})
+    for row in result:
+        for k,v in {**_r82c_matched_history({}),**_r82c_full_system_history({})}.items():
+            row.setdefault(k,v)
     market_order={'spreads':0,'h2h':1,'totals':2}
     result.sort(key=lambda r:(r['_r52_kickoff_utc'],r['Game'].casefold(),market_order.get(r.get('Market'),3)))
     details.sort(key=lambda r:(r['_r52_kickoff_utc'],r['Game'].casefold(),market_order.get(r.get('market'),3)))
@@ -4069,10 +4177,11 @@ def render_r26l_published_board(st,frame,meta):
         bets=[r for r in decision if r.get('Recommendation')=='BET']
         st.caption(('R80B board' if meta.get('r80b_backend_revision')=='R80B' else 'R80 board' if meta.get('r80_backend_revision')=='R80' else 'R76 board' if meta.get('r76_backend_revision')=='R76' else 'R75 board' if meta.get('r75_backend_revision')=='R75' else 'R74 board' if meta.get('r74_backend_revision')=='R74' else 'R73 board')+' · Snapshot '+str(meta.get('snapshot_id','unknown'))+' · '+str(len(bets))+' current recommendations · Betting authority OFF. Research returns are estimates, not guaranteed or certified wins.')
         if bets:
-            cols=['Recommendation','Game time (ET)','Game','Best opinion','Odds','Book','Brain','Research EV','Historical W-L-P','Certification']
+            cols=['Recommendation','Game time (ET)','Game','Best opinion','Odds','Book']+_R82C_MATCHED_COLUMNS+['Brain','Certification']
             if meta.get('r75_backend_revision')=='R75':cols+=['Quote verification']
-            if meta.get('r76_backend_revision')=='R76':cols+=['Trigger','Rule direction','Matched scope W-L-P','Matched scope EV']
-            st.dataframe(pd.DataFrame(bets)[cols],use_container_width=True,hide_index=True)
+            if meta.get('r76_backend_revision')=='R76':cols+=['Trigger','Rule direction']
+            cols+=_R82C_FULL_COLUMNS
+            st.dataframe(pd.DataFrame(bets).reindex(columns=cols),use_container_width=True,hide_index=True)
         else:st.info('No current research BET rows meet the existing display checks.')
         if receipt['status']=='HOLD_RECOMMENDATION_DISPLAY_MISMATCH':
             st.warning(f"Published {receipt['expected_count']} research BET rows; currently visible {receipt['visible_count']}. A quote may have expired, a game may have started, or a display check rejected the row. Expired or changed quotes are not treated as current; unchanged quotes require fresh observations.")
@@ -4111,22 +4220,22 @@ def render_r26l_published_board(st,frame,meta):
         with tabs[0]:
             if decision:
                 df=pd.DataFrame(decision)
-                show=['Game time (ET)','Game','Market','Best opinion','Brain','System','Why','Odds','Book','Historical W-L-P','Win %','Bayesian confidence','Model probability','Research EV','Decision','Certification']
+                show=['Game time (ET)','Game','Market','Best opinion','Odds','Book']+_R82C_MATCHED_COLUMNS+['Decision','Decision reason','Brain','System','Certification','Why','Model probability','Model forecast EV']
                 if meta.get('r281_direct_decision',{}).get('revision') in ('R46','R47','R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68'):
                     if meta['r281_direct_decision']['revision'] in ('R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68'):
                         show.extend(['Comparison range','Rule N','Exact N','Range N','Verified N','Changed grades'])
-                    show.insert(show.index('Research EV'),'Matched win probability')
                     show.extend(['Recorded paper ROI','Paper games','Paper through UTC','Independent support','Forecast ROI at assumed -110'])
                 if meta.get('r281_direct_decision',{}).get('revision')=='R68':show.insert(0,'Recommendation')
+                show+=_R82C_FULL_COLUMNS
                 if meta.get('r75_backend_revision')=='R75':
-                    show[show.index('Win %')+1:show.index('Win %')+1]=['Historical N','Historical basis','Full-history W-L-P','Paper W-L-P','Recorded historical ROI','Historical ROI at assumed -110','Quote verification']
+                    show+=['Paper W-L-P','Quote verification']
                 if meta.get('r76_backend_revision')=='R76':
-                    show[show.index('Why'):show.index('Why')]=['Trigger','Rule direction','Trigger perspective','Trigger values','Matched scope W-L-P','Matched scope EV','Matched scope lower EV','Decision reason']
+                    show[show.index('Why'):show.index('Why')]=['Trigger','Rule direction','Trigger perspective','Trigger values']
                 for c in show:
                     if c not in df:df[c]=None
                 st.dataframe(df[show],use_container_width=True,hide_index=True,column_config={'Why':st.column_config.TextColumn('Why',width='large'),'System':st.column_config.TextColumn('System',width='medium'),'Certification':st.column_config.TextColumn('Certification',width='large')})
                 if meta.get('r281_direct_decision',{}).get('revision') in ('R46','R47','R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68'):
-                    st.caption('Recorded paper ROI uses one unit per game at original 2026 odds across the entire rule. It cannot qualify a recommendation. Historical W-L-P refers to the displayed reference sample.')
+                    st.caption('Matched Scenario is the saved side/line sample evaluated at the current quote. Win % excludes pushes; N includes them. A blank match means no matched sample is available, not zero wins. Full System is the separate broader reference. Matched numerical results can remain PASS when evidence or selection controls are held. Recorded paper ROI cannot qualify a recommendation.')
                     if meta['r281_direct_decision']['revision'] in ('R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68'):
                         st.caption('Range replay uses historical final scores at the displayed line. Range N counts nearby saved lines. Verified N counts accepted pregame grade references. R49 includes pinned archive lines without exact timestamps. Pooled opinions show whole-rule records. Replay returns are hypothetical.')
                     else:st.caption('The matched probability and research EV use historical results for this side and line at the displayed odds. PASS includes unverified matches. Only independent, qualified support at the same quote can produce TEST STRONG BET.')

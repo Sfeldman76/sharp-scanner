@@ -14903,10 +14903,22 @@ def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,lo
     feed is clearly held and cannot become certified betting evidence.
     """
     if os.getenv('NCAAF_V55_R74_DISPATCH')=='1':
+        # The live production scanner must dispatch the same R82 database
+        # used by the successful manual worker, never the default R68 pin.
+        if os.getenv('K_SERVICE') in ('sharp-detection-trigger','sharp-scanner'):
+            pin=os.getenv('NCAAF_V55_R82_DATABASE_SHA256','')
+            if (os.getenv('NCAAF_V55_R80_ENABLED')!='1'
+                    or os.getenv('NCAAF_V55_R82_ENABLED')!='1'
+                    or len(pin)!=64 or any(c not in '0123456789abcdef' for c in pin)):
+                raise RuntimeError('R82B_SCANNER_PIN_OR_FLAGS_MISSING__NO_DISPATCH')
         from ncaaf_v55_r74 import dispatch
         return dispatch(storage_client=storage_client,bq_client=bq_client,bucket_name=bucket_name,log_func=log_func)
-    if os.getenv('NCAAF_V55_R74_ENABLED')=='1':
-        raise RuntimeError('R74_LEGACY_SCANNER_PUBLICATION_DISABLED')
+    # R82B: a production scanner must never run the legacy board publisher
+    # just because its dispatcher flag was lost during a revision rollout.
+    if (os.getenv('K_SERVICE') in ('sharp-detection-trigger','sharp-scanner')
+            or os.getenv('NCAAF_V55_R82_ENABLED')=='1'
+            or os.getenv('NCAAF_V55_R74_ENABLED')=='1'):
+        raise RuntimeError('R82B_SCANNER_DISPATCH_REQUIRED__NO_LEGACY_PUBLICATION')
     import logging
     from google.cloud import storage,bigquery
     from google.api_core.exceptions import NotFound
