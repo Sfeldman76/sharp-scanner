@@ -65,6 +65,9 @@ def compare(result,ids,k,pair,reg,at,captures,*,max_minutes=60):
     from ncaaf_v55_r92c import compare as r92c_compare
     extra=r92c_compare(reg,i,side,line,prior['games'],receipt)
     if extra:receipt['r92c_cfbd_replay']=extra
+    from ncaaf_v55_r94 import compare as r94_compare
+    recovered=r94_compare(reg,i,m,side,line,prior)
+    if recovered:receipt['r94_source_recovery']=recovered
     return dict(result,r91_evidence=receipt)
 def bind(opinions,captures):
     for g,ops in opinions.items():
@@ -75,8 +78,8 @@ def bind(opinions,captures):
 def summary(rows):
     r=[x['r91_evidence'] for x in rows if x.get('r91_evidence')]
     recovered=[x['r92c_cfbd_replay'] for x in r if x.get('r92c_cfbd_replay')]
-    return {'status_counts':dict(Counter(x['status'] for x in r)),'reference_numerical_passes':sum(x.get('numerical_reference_pass') is True for x in r),'r92c_exact_scope_matches':len(recovered),'r92c_prior_only_atom_occurrences':sum(x['prior_only_predicate_passes'] for x in recovered),'authority':0,'new_approved_records':0}
-def display(ev):
+    return {'r94_exact_scope_matches':sum(bool(x.get('r94_source_recovery')) for x in r),'status_counts':dict(Counter(x['status'] for x in r)),'reference_numerical_passes':sum(x.get('numerical_reference_pass') is True for x in r),'r92c_exact_scope_matches':len(recovered),'r92c_prior_only_atom_occurrences':sum(x['prior_only_predicate_passes'] for x in recovered),'authority':0,'new_approved_records':0}
+def _display_r91(ev):
     if not ev:return ''
     status=ev.get('status')
     if status=='MATCHED_ARCHIVED_REFERENCE_CONNECTED':
@@ -89,6 +92,11 @@ def display(ev):
         return text+"; original equivalence, vintage and selection still require proof"
     if status=='PARTIAL_RULE_REPLAY_ORIGINAL_PROOF_OPEN':return f"R91 partial numerical rule replay {ev['numerically_replayed_rows']}/{ev['matched_scope_games']}; original proof still open"
     return ''
+def display(ev):
+    old=_display_r91(ev)
+    from ncaaf_v55_r94 import display as r94_display
+    new=r94_display((ev or {}).get('r94_source_recovery'))
+    return '; '.join(x for x in (old,new) if x)
 def bigal_missing(context,number):
     # Instrument only: preserve frozen CF1 predicate. Never infer a phase gate.
     return [k for k in PROOF_FIELDS if number(context.get(k)) is None]
