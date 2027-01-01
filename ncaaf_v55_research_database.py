@@ -78,6 +78,9 @@ def validate(doc):
     if "r88_consolidated_evidence" in doc:
         from ncaaf_v55_r88 import validate as validate_r88
         validate_r88(doc)
+    if "r90_restored_reference" in doc:
+        from ncaaf_v55_r90 import validate as validate_r90
+        validate_r90(doc)
     return doc
 
 def load_bytes(raw,pin):
@@ -90,7 +93,8 @@ def view(doc,pin):
     from ncaaf_v55_r85 import projection
     from ncaaf_v55_r86 import projection as r86_projection
     from ncaaf_v55_r88 import projection as r88_projection
-    return {**doc['runtime_registry'],**projection(doc,pin),**r86_projection(doc,pin),**r88_projection(doc,pin),'r63_canonical_mode':True,
+    from ncaaf_v55_r90 import projection as r90_projection
+    return {**doc['runtime_registry'],**r90_projection(doc,pin),**projection(doc,pin),**r86_projection(doc,pin),**r88_projection(doc,pin),'r63_canonical_mode':True,
             'r84_load_status':'LOADED' if 'r84_matched_evidence' in doc else 'UNAVAILABLE',
             'r84_scopes':doc.get('r84_matched_evidence',{}).get('scopes',{}),
             'r84_evidence_sha256':doc.get('r84_matched_evidence_sha256'),

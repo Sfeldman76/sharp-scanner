@@ -7643,17 +7643,22 @@ def _v55_cfbd_expert_bigal_rows(source, board, *, bq_client, storage_client, buc
     prior_audit['complete_cfbd_source_bundle']=bundle_audit
     readiness=defaultdict(Counter)
     r88_context=[]
+    r90_input_rows=Counter()
     for idx,quote in out.iterrows():
         gid=_v55_live_id(quote.get('V55_Quote_Game_ID'))
         outcome=_norm_team(quote.get('Outcome'))
         home=_norm_team(quote.get('Home_Team_Norm')); away=_norm_team(quote.get('Away_Team_Norm'))
         side='HOME' if outcome and outcome==home else 'AWAY' if outcome and outcome==away else None
         fixture=views.get((gid,side))
-        if not fixture:continue
+        if not fixture:
+            r90_input_rows['CANONICAL_FIXTURE_OR_SIDE_UNAVAILABLE']+=1
+            continue
         _,_,_,kickoff,_,_=_v55_board_fixture_identity(fixture)
         canonical_id=_v55_live_id(fixture.get('CFBD_Game_ID'))
         line=num(quote.get('Value'))
-        if not canonical_id or not kickoff or line is None:continue
+        if not canonical_id or not kickoff or line is None:
+            r90_input_rows['MISSING_CANONICAL_ID_KICKOFF_OR_LINE']+=1
+            continue
         context=_v55_miner_score_fields(fixture,canonical_id,teams,held,at)
         context.update(prior.get((gid,side),{}))
         context.update(_v55_miner_rivalry_fields(meetings,fixture,canonical_id,kickoff,at))
@@ -7673,6 +7678,8 @@ def _v55_cfbd_expert_bigal_rows(source, board, *, bq_client, storage_client, buc
             context['Is_Home']=int(side=='HOME')
         if num(sched.get('Is_Conference_Game')) in (0,1):
             context['Is_Conference_Game']=sched['Is_Conference_Game']
+        r90_input_rows['EVALUATED']+=1
+        r90_input_rows['PHASE_'+(str(int(phase)) if phase in (0,1) else 'UNKNOWN')]+=1
         flags=_v55_miner_bigal_inputs(context)
         if os.getenv('NCAAF_V55_R88_ENABLED')=='1':
             from ncaaf_v55_r88 import enabled as r88_enabled, bigal_context, context_record
@@ -7693,7 +7700,7 @@ def _v55_cfbd_expert_bigal_rows(source, board, *, bq_client, storage_client, buc
     return out, {'status':'PASS_CFBD_BIGAL_RULE_EVALUATION',**({'r88_context':r88_context} if r88_context else {}),'source':'CFBD_FINALS_AND_VERIFIED_SCORES_WITH_FEATURES',
                  'legacy_context_used':False,'prior_market_history':prior_audit,
                  'completed_game_history':counts,'held_team_seasons':len(held),
-                 'by_rule':{k:dict(v) for k,v in readiness.items()},
+                 'r90_input_rows':{'quote_rows':len(out),**dict(r90_input_rows)},'by_rule':{k:dict(v) for k,v in readiness.items()},
                  'r26d_rule_readiness':{name:('FULLY_EVALUATED_NO_FIRE' if readiness[name]['FALSE'] and not readiness[name]['TRUE'] and not readiness[name]['MISSING'] else 'FIRED' if readiness[name]['TRUE'] else 'INPUTS_INCOMPLETE') for name in names},'bet_authority':0}
 
 
@@ -14016,7 +14023,11 @@ def _r63_assess_base(ids,k,pair,reg,at,captures):
             from ncaaf_v55_r88 import forecast_access
             r88_forecast_ok=forecast_access(reg,ids,m,side,line,_r58_joint_key(ids,m,side,line) if line is not None and m in ('spreads','totals') and _r48_band(m,line) else None)
         if not r88_forecast_ok:
-            return dict(out,decision='FORECAST ONLY',holds=['FORECAST_ONLY'],research_disposition='FORECAST_ONLY')
+            diagnostic={}
+            if os.getenv('NCAAF_V55_R88_ENABLED')=='1':
+                from ncaaf_v55_r88 import forecast_diagnostics
+                diagnostic=forecast_diagnostics(reg,ids,m,side,line,_r58_joint_key(ids,m,side,line) if line is not None and m in ('spreads','totals') and _r48_band(m,line) else None)
+            return dict(out,decision='FORECAST ONLY',holds=['FORECAST_ONLY'],research_disposition='FORECAST_ONLY',**({'r90_forecast_diagnostics':diagnostic} if diagnostic else {}))
     if reg.get('r58_joint_load_status')!='LOADED':
         return dict(out,holds=['RESEARCH_LOOKUP_UNAVAILABLE'],research_disposition='LOOKUP_UNAVAILABLE')
     if any(i not in reg.get('r63_runtime_identities',{}) for i in ids):
@@ -14052,7 +14063,9 @@ def _r63_assess(ids,k,pair,reg,at,captures):
     import ncaaf_v55_r65 as r65
     base=r65.direct_assess(base,ids,k,pair,reg,at,captures) if r65.enabled() else base
     import ncaaf_v55_r66 as r66
-    return r66.compare(base,ids,k,pair,reg,at,captures) if r66.enabled() else base
+    base=r66.compare(base,ids,k,pair,reg,at,captures) if r66.enabled() else base
+    from ncaaf_v55_r90 import compare as compare_r90
+    return compare_r90(base,ids,k,pair,reg,at,captures,max_minutes=_v55_direct_quote_minutes())
 
 
 def _r63_display_opinions(shadow,events,at,direct_audit=None,*,miner_context=None):
@@ -14158,6 +14171,8 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None,*,miner_context=Non
             if result.get('r85_evidence'):r['r85_evidence']=result['r85_evidence']
             if result.get('r86_evidence'):r['r86_evidence']=result['r86_evidence']
             if result.get('r88_evidence'):r['r88_evidence']=result['r88_evidence']
+            if result.get('r90_reference'):r['r90_reference']=result['r90_reference']
+            if result.get('r90_forecast_diagnostics'):r['r90_forecast_diagnostics']=result['r90_forecast_diagnostics']
             if result.get('r88_forecast_scope_verified'):r['r88_forecast_scope_verified']=True
             if _r75_enabled():
                 from ncaaf_v55_r75 import saved_history
@@ -14201,6 +14216,9 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None,*,miner_context=Non
         bind_r86(out,display_captures)
         from ncaaf_v55_r88 import bind as bind_r88
         bind_r88(out,display_captures)
+        from ncaaf_v55_r90 import bind as bind_r90,summary as summary_r90
+        bind_r90(out,display_captures)
+        if direct_audit is not None and reg.get("r90_catalog_sha256"):direct_audit["r90_summary"]=summary_r90(reg,scenarios)
         if direct_audit is not None:
             direct_audit['r76_summary']=r76.summary(scenarios,reg)
             direct_audit['r76_summary']['native_validation_memo']=dict(replay_stats)
@@ -14726,6 +14744,11 @@ def _v55_r41_compact_decision(audit):
         z={k:v for k,v in out['r39_final_quote_recheck'].items() if k not in ('r40_raw_price_rows','r46_latest_raw_rows','r41_fixture_exclusion_examples')}
         if isinstance(z.get('r40_native_reexecution'),dict):
             z['r40_native_reexecution']={**z['r40_native_reexecution'],'producers':{k:{i:j for i,j in v.items() if i!='details'} for k,v in z['r40_native_reexecution'].get('producers',{}).items()}}
+            if os.getenv('NCAAF_V55_R88_ENABLED')=='1':
+                details=(out['r39_final_quote_recheck'].get('r40_native_reexecution',{}).get('producers',{}).get('PATHI_BIG_AL',{}).get('details') or {})
+                bigal=details.get('cfbd_bigal_inputs') or {}
+                z['r40_native_reexecution']['r90_bigal_readiness']={k:bigal[k] for k in ('status','by_rule','r26d_rule_readiness','r90_input_rows') if k in bigal}
+
         out['r39_final_quote_recheck']=z
     return out
 
@@ -14860,6 +14883,9 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
             if sr.get('r84_evidence'):item['r84_evidence']=sr['r84_evidence']
             if sr.get('r85_evidence'):item['r85_evidence']=sr['r85_evidence']
             if sr.get('r88_evidence'):item['r88_evidence']=sr['r88_evidence']
+            if sr.get('r90_reference'):
+                from ncaaf_v55_r90 import compact as compact_r90
+                item['r90_reference']=compact_r90(sr['r90_reference'])
             projection.append(item)
         # The R65 seven-brain table also exposes actual saved joint scopes,
         # without appending every untested pair or inflating the compact board.
@@ -14879,6 +14905,9 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
                     decision=jr['decision'],history_holds=jr.get('holds',[]),price_holds=[],basis='EXACT_SAVED_JOINT_SCOPE',range_games=es.get('games'),range_ev=es.get('research_ev'),range_pass=es.get('numerical_price_pass'),
                     r65_scope_status=es.get('status'),r65_scope_action=es.get('action'),r65_scope_wins=es.get('wins'),r65_scope_losses=es.get('losses'),r65_scope_pushes=es.get('pushes'),r65_projected_lower_ev=es.get('research_lower_ev')))
         size=len(json.dumps(projection,separators=(',',':'),default=str).encode())
+        if size>750000 and any('r90_reference' in row for row in projection):
+            projection=[{k:v for k,v in row.items() if k!='r90_reference'} for row in projection]
+            size=len(json.dumps(projection,separators=(',',':'),default=str).encode())
         if _r76_enabled() and size>750000:
             # Optional trigger labels may never displace already-visible scenarios.
             projection=[{k:v for k,v in row.items() if k!='r76_trigger'} for row in projection]

@@ -45,6 +45,26 @@ def forecast_access(reg,ids,m,side,line,key):
  if not isinstance(d,dict):return False
  return (d.get('components')==list(ids) and d.get('market')==m and d.get('side')==side and d.get('line')==line and d.get('status')=='VALIDATED' and d.get('action')=='PLAY' and d.get('selection_control_verified') is True and d.get('bet_authority')==0 and not d.get('holds') and bool(reg.get('history_sha256')) and d.get('history_sha256')==reg.get('history_sha256') and (d.get('research_selection') or {}).get('method')=='REUSE_ORIGINAL_FROZEN_SYSTEM_SELECTION' and bool(d.get('source_ref')) and d.get('component_samples')==[f.get('sample_sha256')] and bool(f.get('sample_sha256')))
 
+def forecast_diagnostics(reg,ids,m,side,line,key):
+ """Read-only proof inventory; do not treat a fact as verified if absent."""
+ ids=tuple(ids)
+ if len(ids)!=1:return {'status':'DEPENDENT_OR_COMBINED_FORECAST','authority':0}
+ ident=ids[0]
+ f=reg.get('r65_source_facts',{}).get('items',{}).get(ident,{})
+ facts={n:f.get('facts',{}).get(n) is True for n in ('rule_equivalence','pregame_feature_lineage','selection_control')}
+ saved=reg.get('r63_saved_assessments',{}).get(key,{}) if key else {}
+ scope=reg.get('r66_scopes',{}).get(key,{}) if key else {}
+ d=reg.get('r58_joint_records',{}).get(key) if key else None
+ if not d and saved.get('evidence')=='READY' and (saved.get('direct_history') or {}).get('source_and_reference_verified') is True:
+  d=(saved.get('direct_history') or {}).get('record')
+ return {'identity':ident,'market':m,'side':side,'line':line,'scope_key':key,'authority':0,
+         'lookup_loaded':reg.get('r58_joint_load_status')=='LOADED','exact_identity_present':ident in reg.get('r63_runtime_identities',{}),
+         'source_fact_record_present':bool(f),'source_facts':facts,'source_holds':f.get('holds',[]),
+         'saved_scope_present':bool(scope),'saved_assessment_present':bool(saved),'saved_decision_present':bool(d),
+         'saved_decision_status':d.get('status') if isinstance(d,dict) else None,
+         'saved_decision_action':d.get('action') if isinstance(d,dict) else None,
+         'forecast_access':forecast_access(reg,ids,m,side,line,key)}
+
 # The same immutable research database carries the R88 evidence. The payload
 # is pinned at build time; the child generation is byte-pinned at preparation.
 import hashlib,json
@@ -99,6 +119,12 @@ def compare(result,ids,k,pair,reg,at,captures):
  metrics=saved.get('target_metrics') or {}
  matches=all(scope.get(f)==metrics.get(f) for f in ('wins','losses','pushes')) and scope.get('games')==rec['count']
  evidence={'scope_key':key,'scope_sample_sha256':rec['scope_sha256'],'reference_games':rec['count'],'exact_sample_recovered':True,'matched_metrics_agree':matches,'priority':key in reg['r88_priority_scopes'],'authority':0}
+ # R82 corrected scope is the active display/decision reference, not the old R66 sample.
+ # Keep the old receipt for audit but never describe it as the active matched sample.
+ evidence['reference_kind']='R66_LEGACY_REFERENCE' if scope.get('status')=='R82_CORRECTED_SCOPE' else 'R66_RECOVERED_REFERENCE'
+ evidence['active_scope_status']=scope.get('status')
+ evidence['active_scope_games']=scope.get('games')
+ evidence['comparison_status']='R82_CORRECTED_SCOPE_LEGACY_COMPARISON' if scope.get('status')=='R82_CORRECTED_SCOPE' else 'MATCHED_METRICS_AGREE' if matches else 'UNRECONCILED_METRICS'
  if evidence['priority']:
   p=reg['r88_priority_scopes'][key]
   evidence.update(original_frozen_selection_found=True,selection_control_verified=False,prior_selection_grade_matches=p['prior_selection_grade_matches'],selection_status='ORIGINAL_SELECTION_CONTROL_NOT_CERTIFIED')

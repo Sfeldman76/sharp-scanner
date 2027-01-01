@@ -3900,8 +3900,20 @@ def _r82c_matched_history(opinion):
         'Matched Scenario Win %':'—','Matched Scenario Bayesian confidence':'—',
         'Matched Scenario EV':'—','Matched Scenario lower EV':'—','Matched Scenario projected win probability':'—',
         'Matched Scenario status':'No saved matched scenario'}
-    if not isinstance(opinion,dict) or opinion.get('forecast_only') is True or (opinion.get('brain') in ('CORE','STAT') and opinion.get('r88_forecast_scope_verified') is not True):
-        return missing
+    if not isinstance(opinion,dict):return missing
+    ref=opinion.get('r90_reference') or {}
+    scope90=ref.get('scope') or {}
+    def recovered():
+        values=_r82c_wlp_record(scope90)
+        if not values or ref.get('authority')!=0 or any(ref.get(k)!=opinion.get(k) for k in ('market','side','book','line','odds')):return missing
+        w,l,p,n=values
+        return {'Matched Scenario W-L-P':f'{w}-{l}-{p}','Matched Scenario N':n,
+            'Matched Scenario Win %':pct(w/(w+l) if w+l else None),
+            'Matched Scenario Bayesian confidence':pct(scope90.get('posterior')),
+            'Matched Scenario EV':pct(scope90.get('research_ev')),'Matched Scenario lower EV':pct(scope90.get('research_lower_ev')),
+            'Matched Scenario projected win probability':'—','Matched Scenario status':scope90['basis']+' — reference only; selection/vintage not certified'}
+    if opinion.get('forecast_only') is True or (opinion.get('brain') in ('CORE','STAT') and opinion.get('r88_forecast_scope_verified') is not True):
+        return recovered()
     scope=opinion.get('r76_scope') or {}
     lane=opinion.get('historical_lane')
     direct=_r82c_wlp_record(opinion,'sample_games') if lane in ('R48_RANGE','R58_JOINT_RANGE','R18_PINNED_DIRECT_REFERENCE','R38_SCOPED_OPEN_TOTAL_REFERENCE') else None
@@ -3924,7 +3936,7 @@ def _r82c_matched_history(opinion):
         w,l,p,n=direct
         posterior,ev,lower=(opinion.get(k) for k in ('posterior','reference_return','reference_lower_return'))
         status='Published price-specific research scope'
-    else:return missing
+    else:return recovered()
     return {'Matched Scenario W-L-P':f'{w}-{l}-{p}','Matched Scenario N':n,
         'Matched Scenario Win %':pct(w/(w+l) if w+l else None),
         'Matched Scenario Bayesian confidence':pct(posterior),
@@ -4041,7 +4053,7 @@ def r26l_decision_rows(frame, meta, *, now=None):
                 if not (meta.get('r281_direct_decision',{}).get('status')=='PASS_DIRECT_DECISION_TEST' and o.get('direct_system_valid') is True and o.get('direct_test_eligible') is True and not o.get('direct_holds') and not o.get('opposing_brains') and at-display_old<=__import__('datetime').timedelta(minutes=60 if meta.get('r281_direct_decision',{}).get('revision') in ('R33','R41','R42','R43','R44','R46','R47','R48','R49','R50','R51','R52','R53','R54','R55','R56','R57','R58','R63','R64','R65','R66','R68') else 30 if meta.get('r281_direct_decision',{}).get('revision') in ('R29','R30','R31','R32') else 15) and ev is not None and ev>=0.02 and lower is not None and lower>0 and posterior is not None and posterior>=0.8 and o.get('historical_lane') in (('R48_RANGE','R58_JOINT_RANGE') if range48 else ('R18_PINNED_DIRECT_REFERENCE',)) and len(str(o.get('sample_sha256') or ''))==64):continue
             seen.add(m);w=_price(o.get('wins'));l=_price(o.get('losses'));p=_price(o.get('pushes'))
             hist=o.get('r75_saved_history') or {}
-            reference=hist.get('reference') or {};paper=hist.get('paper') or {}
+            reference=hist.get('reference') or (o.get('r90_reference') or {}).get('full') or {};paper=hist.get('paper') or {}
             shown=reference or paper
             has_scope=None not in (w,l,p)
             if not has_scope and shown:
@@ -4077,7 +4089,14 @@ def r26l_decision_rows(frame, meta, *, now=None):
             else:gap_text='—';gap_categories=[]
             r88=o.get('r88_evidence') or {}
             if meta.get('r88_backend_revision')=='R88' and r88.get('exact_sample_recovered'):
-                r84_text+=f"; R88 exact historical sample verified ({r88['reference_games']} games)"
+                if r88.get('comparison_status')=='R82_CORRECTED_SCOPE_LEGACY_COMPARISON' or (scope.get('status')=='R82_CORRECTED_SCOPE' and r88.get('matched_metrics_agree') is False):
+                    r84_text+=f"; R88 legacy reference ({r88['reference_games']} games); active matched statistics use corrected R82 scope"
+                elif r88.get('matched_metrics_agree') is False:
+                    r84_text+=f"; R88 recovered reference ({r88['reference_games']} games); active metrics not reconciled"
+                    gap_text=('' if gap_text=='—' else gap_text+'; ')+'Reference metrics differ from active scope'
+                    gap_categories.append('VERIFICATION REQUIRED')
+                else:
+                    r84_text+=f"; R88 exact historical sample verified ({r88['reference_games']} games)" 
                 if r88.get('priority'):
                     gap_text=('' if gap_text=='—' else gap_text+'; ')+'Original frozen rule found; selection-control not certified'
                     if o.get('decision')=='PASS' and not any(gap_category(h)=='PERFORMANCE FAIL' for h in (o.get('direct_holds') or [])):
@@ -4123,8 +4142,8 @@ def r26l_decision_rows(frame, meta, *, now=None):
                 row['Decision']='NO RANKED OPINION';row['Evidence gaps']='No ranked opinion published; candidate holds: '+row['Evidence gaps'] if row.get('Evidence gaps') not in (None,'','—') else 'No ranked opinion published; inspect full candidate diagnostics'
             elif row.get('Decision') in ('PASS','DATA HOLD'):
                 reasons=str(row.get('Decision reason') or '')
-                if 'SAVED_NEGATIVE_REFERENCE_NOT_AUTHORIZED' in reasons:row['Decision']='PASS'
-                elif cats.intersection({'DATA NOT CONNECTED','VERIFICATION REQUIRED','REVIEW REQUIRED'}):row['Decision']='DATA HOLD'
+                if cats.intersection({'DATA NOT CONNECTED','VERIFICATION REQUIRED','REVIEW REQUIRED'}):row['Decision']='DATA HOLD'
+                elif 'SAVED_NEGATIVE_REFERENCE_NOT_AUTHORIZED' in reasons:row['Decision']='PASS'
                 elif 'SAVED DECISION ABSENT' in cats:row['Decision']='NO SAVED DECISION'
                 elif 'NO SAVED MATCH' in cats:row['Decision']='NO MATCH'
                 elif 'PERFORMANCE FAIL' in cats:row['Decision']='PASS'
@@ -4180,6 +4199,13 @@ def r52_scenario_board(frame,meta,*,now=None):
                 'Historical ROI (assumed -110)':x.get('r65_historical_roi_assumed_minus110'),'Saved scope status':x.get('r65_scope_status'),'Research direction':x.get('r65_scope_action'),'Scope W-L-P':(' / '.join(str(x.get(k)) for k in ('r65_scope_wins','r65_scope_losses','r65_scope_pushes')) if x.get('r65_scope_wins') is not None else None),'Research lower EV':x.get('r65_projected_lower_ev'),
                 **({'Recovered history':(x.get('r66_reference') or {}).get('basis'),'Recovered games':(x.get('r66_reference') or {}).get('regraded_rows'),'Recovered W-L-P':' / '.join(str((x.get('r66_reference') or {}).get(k)) for k in ('wins','losses','pushes')) if (x.get('r66_reference') or {}).get('wins') is not None else None,'Recovered ROI (assumed -110)':(x.get('r66_reference') or {}).get('assumed_minus110_roi'),'Recovered scope games':(x.get('r66_scope') or {}).get('games'),'Recovered scope W-L-P':' / '.join(str((x.get('r66_scope') or {}).get(k)) for k in ('wins','losses','pushes')) if (x.get('r66_scope') or {}).get('wins') is not None else None,'Recovered research EV':(x.get('r66_scope') or {}).get('research_ev'),'Recovered lower EV':(x.get('r66_scope') or {}).get('research_lower_ev'),'Recovered numerical pass (not a bet)':(x.get('r66_scope') or {}).get('numerical_price_pass'),'Recovered source holds':'; '.join((x.get('r66_scope') or {}).get('holds') or [])} if x.get('r66_reference') else {}),
                 **({'R84 recovered inputs':(x['r84_evidence']['recovered']),'R84 matched N':x['r84_evidence']['games'],'R84 component matches':x['r84_evidence']['component_matches'],'R84 all-atom replay':x['r84_evidence']['all_atoms_replayed']} if x.get('r84_evidence') else {}),
+                **({'R90 full W-L-P': ' / '.join(str(x['r90_reference']['full'].get(k)) for k in ('wins','losses','pushes')),
+                    'R90 full N':x['r90_reference']['full'].get('games'),
+                    'R90 matched W-L-P':' / '.join(str(x['r90_reference']['scope'].get(k)) for k in ('wins','losses','pushes')) if x['r90_reference']['scope'] else None,
+                    'R90 matched N':x['r90_reference']['scope'].get('games'),'R90 matched EV':x['r90_reference']['scope'].get('research_ev'),
+                    'R90 matched lower EV':x['r90_reference']['scope'].get('research_lower_ev'),'R90 matched posterior':x['r90_reference']['scope'].get('posterior'),
+                    'R90 numerical screen (reference only)':x['r90_reference']['scope'].get('numerical_price_pass'),
+                    'R90 source':x['r90_reference']['scope'].get('basis'),'R90 proof status':x['r90_reference']['status']} if x.get('r90_reference') else {}),
                 'Decision':x.get('decision'),'Hold':'; '.join((x.get('history_holds') or [])+(x.get('price_holds') or []))})
     result.sort(key=lambda x:(x['_r52_kickoff_utc'],str(x['Game']).casefold(),{'spreads':0,'h2h':1,'totals':2}.get(x['Market'],3),str(x['Brain']),str(x['System']),str(x['Side'])))
     for r in result:r.pop('_r52_kickoff_utc',None)
