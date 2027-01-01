@@ -5196,6 +5196,9 @@ def _v55_miner_schedule_classifications(bq_client,seasons,at):
                SAFE_CAST(JSON_VALUE(Payload_JSON,'$.neutralSite') AS BOOL) AS neutral_site,
                LOWER(JSON_VALUE(Payload_JSON,'$.seasonType')) AS season_type,
                SAFE_CAST(JSON_VALUE(Payload_JSON,'$.conferenceGame') AS BOOL) AS conference_game,
+               SAFE_CAST(JSON_VALUE(Payload_JSON,'$.completed') AS BOOL) AS api_completed,
+               SAFE_CAST(JSON_VALUE(Payload_JSON,'$.homePoints') AS FLOAT64) AS home_points,
+               SAFE_CAST(JSON_VALUE(Payload_JSON,'$.awayPoints') AS FLOAT64) AS away_points,
                Retrieved_At AS observed
         FROM `sharplogger.sharp_data.ncaaf_cfbd_api_archive`
         WHERE Season IN UNNEST(@seasons) AND Endpoint = '/games' AND Retrieved_At <= @cutoff
@@ -7645,6 +7648,7 @@ def _v55_cfbd_expert_bigal_rows(source, board, *, bq_client, storage_client, buc
     r88_context=[]
     r90_input_rows=Counter()
     r91_cf1_missing=[]
+    r92_cf1_negative=[]
     for idx,quote in out.iterrows():
         gid=_v55_live_id(quote.get('V55_Quote_Game_ID'))
         outcome=_norm_team(quote.get('Outcome'))
@@ -7683,6 +7687,16 @@ def _v55_cfbd_expert_bigal_rows(source, board, *, bq_client, storage_client, buc
         r90_input_rows['PHASE_'+(str(int(phase)) if phase in (0,1) else 'UNKNOWN')]+=1
         flags=_v55_miner_bigal_inputs(context)
         if 'BigAl_CF1_Week2Home42Win' not in flags:
+            from ncaaf_v55_r92 import cf1_negative
+            _,actual_home,actual_away,_,_,_=_v55_board_fixture_identity(fixtures[gid])
+            proof=cf1_negative(schedule_rows,season=num(fixtures[gid].get('Season')),game=canonical_id,
+                home=actual_home,away=actual_away,kickoff=kickoff,side=side,at=at,key=_v55_cfbd_school_key)
+            if proof:
+                # Negative-only: two prior finals exclude the original week-two gate.
+                # Never fill a full prior-count or certify a positive from a partial schedule.
+                flags['BigAl_CF1_Week2Home42Win']=0
+                r92_cf1_negative.append(proof)
+        if 'BigAl_CF1_Week2Home42Win' not in flags:
             from ncaaf_v55_r91 import bigal_missing
             r91_cf1_missing.append({'game':gid,'cfbd_game':canonical_id,'side':side,'phase':phase,'missing_fields':bigal_missing(context,num),'known_prior_game_count':num(context.get('Team_Game_Number_Prior'))})
         if os.getenv('NCAAF_V55_R88_ENABLED')=='1':
@@ -7704,7 +7718,7 @@ def _v55_cfbd_expert_bigal_rows(source, board, *, bq_client, storage_client, buc
     return out, {'status':'PASS_CFBD_BIGAL_RULE_EVALUATION',**({'r88_context':r88_context} if r88_context else {}),'source':'CFBD_FINALS_AND_VERIFIED_SCORES_WITH_FEATURES',
                  'legacy_context_used':False,'prior_market_history':prior_audit,
                  'completed_game_history':counts,'held_team_seasons':len(held),
-                 'r90_input_rows':{'quote_rows':len(out),**dict(r90_input_rows)},'r91_cf1_missing':r91_cf1_missing,'by_rule':{k:dict(v) for k,v in readiness.items()},
+                 'r90_input_rows':{'quote_rows':len(out),**dict(r90_input_rows)},'r91_cf1_missing':r91_cf1_missing,'r92_cf1_negative':r92_cf1_negative,'by_rule':{k:dict(v) for k,v in readiness.items()},
                  'r26d_rule_readiness':{name:('FULLY_EVALUATED_NO_FIRE' if readiness[name]['FALSE'] and not readiness[name]['TRUE'] and not readiness[name]['MISSING'] else 'FIRED' if readiness[name]['TRUE'] else 'INPUTS_INCOMPLETE') for name in names},'bet_authority':0}
 
 
@@ -10199,7 +10213,8 @@ def _r47_fields(name,row,default,*,capture_receipt=False):
     if name=='OPP_RECENT3_DEF_YPP_WORSE_050':
         count='Opp_Deep_Game_Count_Prior' if num(row.get('Opp_Deep_Game_Count_Prior')) is not None else 'Opp_Game_Number_Prior'
         return (count,'Opp_CTX_Season_Def_YPP_Allowed','Opp_CTX_Recent3_Def_YPP_Allowed')
-    return _R47_FIELDS.get(name,default)
+    from ncaaf_v55_r92 import fields as r92_fields
+    return r92_fields(name,row,_R47_FIELDS.get(name,default))
 
 def _r47_parent(e):
     exact=tuple(e.get(k) for k in ('game_id','market','side','book','line','odds','quote_observed_at_utc','kickoff_utc','system_id'))
@@ -10267,8 +10282,10 @@ def _r46_inputs(rule,row,states,source_time,observed,overrides,book,openings,*,c
     # Store only fields used by the predicate. Never include postgame labels.
     from ncaaf_v55_research import _V55_R26_ATOM_FIELDS
     result={}
+    from ncaaf_v55_r92 import FIELDS as r92_contracts
     for name in rule['atoms']:
-        columns=_r47_fields(name,row,_V55_R26_ATOM_FIELDS.get(name,()),capture_receipt=capture_receipt)
+        view={**row,**overrides.get(name,{})} if name in r92_contracts else row
+        columns=_r47_fields(name,view,_V55_R26_ATOM_FIELDS.get(name,()),capture_receipt=capture_receipt)
         values={col:num(overrides.get(name,{}).get(col,row.get(col))) for col in columns}
         bk=overrides.get(name,{}).get('_book',book)
         refs={c:dict(book=bk,observed=openings.get((c,bk,v))) for c,v in values.items() if c in ('Opening_Spread','Opening_Total')}
