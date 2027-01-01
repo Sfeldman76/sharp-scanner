@@ -2,8 +2,8 @@
 import hashlib,json,base64,zlib
 from functools import lru_cache
 PIN='e9013a247b085c123c4e03af8c20e833cccd35fb6036f1029db31b5beb604b49'
-DIGEST='b1ebcdc253625165262970a464aeda3bb5f133bd4f80655f39f154c95a43b235'
-PACKED='eNq9lNtu4zYQht9F105BcngY+k615Y0Bx144zu6mRUEMT1kBimXYyrbFJu9eKhdNjWyKRQsspAuJJIbzz3z/fK3oYfjcH9vhz2rKJlWkgTydkju0+2paJcs4kJDGM1SBCwgyMaCMQbCEACGECCp7zUBnzoSNHrhXPpUV6aWtJlWfc9fuk0tf2pj2IbnTZxJKl+AcgCvgOYPhATjaJIUp8aSwXkcCUibkGHkipTkPOTHFM0SFHBGTxxL8FPpDOlXTr9X17fWuuXJXy3WzfVzP6npxcdXMLi/mDOTP3ALox9PhmCieHoWWEZMlwwCF9B6CkcC1QC3KEpisDWCQmAm9IcokAH3RnDBG4zUfrzuvWn7oOnei+0P3D3nBEqDCqI2FGBRIj1FgSsoaDbY8UnsFRBiip5QVD0ZZrsptwJhSrMi7o/tRHbeTaize8HzfD5U6qcbmlRTYT6r08tjetXvq3Jd2P9BdciEdhza3KVbTTN0pTarDse2P7nAgV1KIbaBhVIDjRj8ScHT3ZZn2Lv1BYXiu3mE4Ozuqfe7rq4piDAJFZt5bZrIRwhdNSctSQsVNihmjxEJfiIIxL4BASSoI+WhBCyVGYFKXwtD2exf6/XDsu29IeDlzGmh4KClVm+3y3XJdr9y63i0/NG692bn6/fvt5kMzH6MWYeVU/bG+Hf+Gvsh5VYNR10BdaaMb+vJxtsnGveNdGtzv3aGa/srFxEzYb0+T827frJeLZTO/QK1mCwX1rLZYg1FmsagN1i+NN1Jq8pYzr7hgurwFNUm2+MkaqQptlIQMBoONUkeOJGW0yI3PXmptv5NxLyLaEDJZDlkUG5NWzKZstCdgmUqrchLCFtqKg4NNZUCgNmhLNkGz/MK44G8z/uNU/427+V+4szdx5/iKd/YW7p5Kbb2kgnZO3KKUYH0xq8jaC18KDB551mUkc6lFUmackmXsCrIs8JD+O+6Lm9XKXS6vd5vtrbtuVs1s18zd7nK7uXl36QQTqjjANZ/q2c4ttptfmrVbbFZzt918vP5eO7B/ccMIw7kdYIKjHZ6e/gKXoxKK'
+DIGEST='37bd5a62efb74619b42981597ce95f7135b1fe33d0c9b3617668d5136615b13d'
+PACKED='eNq9lFtv20YQhf8Ln+Vi7xe9sRIVC5ClQJKTukWxmL05BGiRIGm3Rez/nqGLxHEdF2kfAuqB2l3O7nfmnP1YwO34oe3r8a9iTmZFhBE8DMl19amYF8kSyoEJ7YmRgTIeRCIcsgmMJMN5CCFymb0iXGVKmI2eUy99whHhhS1mRZtzU5+SS3d1TKeQ3PABmFRYnAiTsGTOGcuCFppFqUOQIgRPlQZJCdXSEshSyMhoCoRSIyWxkSkWDRYfQtuloZh/LA5Xh2N14S7W22p/v12U5ersolqcny0JFz9Ty7m6H7o+QRzumRLRJAuacMOE9zxowaliRjEc4jorzU0QJoPxGiAD48YjczIxaq/otN1z1fJt07gBbrrmK7xggRtpotKWxyC58CYyk5K0WnGLj1BecgATooeUJQ0ISyXuxglBSsS7hpuJjtpZMYk3Pu73Q1FnxdQ8PAL5SWIv+/q6PkHj7urTCNfJhdSPda5TLOYZmiHNiq6v2951Hbj0J4TR3UFz+8igvp7D48U6wPiZruvbyR69u8FxOP397aO03fhi8WPTX8htYmCGZeK9JTprxjwCJyVQX0l1itlEYdCaITJCPOPApYCQo4+WKybZ5KbUpDDW7cmF9jT2bfMNvqc1wwjjLR6p2O3Xb9bbcuO25XH9rnLb3dGVb9/ud++q5VQVwXBV+b68mv6NLeJ8U4QRGuyxG1t8eTZJprn+Oo3uj6Yr5r9RNtMz8vvD7LkVLrfr1bpanhklFyvJy0VpTcm11KtVqU355AothAJvKfGSMqLwhz4UYHOMVguJVoTERNAm2ChUpAaEiNZQ7bMXStnvDIDHjNoQMljKM9M0gMLspqyVB04yYKtyYsyiFSkNwSa8PYzSxuJpgiL5KQCMvh6AH0f9JQv6P2fhH918xe7UvPA7ec3uHlBbLwCtnRO1RghuPSaZZeWZR4G5NzQrvK+pUCxJrVBjvJMZWBJoSP/f7qvLzcadrw/H3f7KHapNtThWS3c83+8u35w7RpjEBLjql3JxdKv97tdq61a7zdLtd+8P3xsH8i9pmMzwPA58ZqY4PDx8Av6THF4='
 @lru_cache(maxsize=1)
 def evidence():
     data=zlib.decompress(base64.b64decode(PACKED,validate=True))
@@ -25,4 +25,4 @@ def display(e):
     n=e['games']
     if e['talent_total_predicates']:
         return f'R94: {n}/{n} talent + opening-total numeric predicates; {e["provider_median_exact"]}/{n} ledger/median opens equal; original selection/vintage not certified'
-    return f'R94: PT Pi Ratings {e["pt_predicates"]}/{n}; stored PPA/drive {e["stored_ppa_predicates"]}/{n}; prior-only CFBD {e["prior_ppa_predicates"]}/{n}; original native not approved'
+    return f'R94: PT Pi Ratings {e["pt_predicates"]}/{n}; stored PPA/drive {e["stored_ppa_predicates"]}/{n}; prior-only CFBD {e["prior_ppa_predicates"]}/{n} predicates, {e["prior_ppa_exact_values"]}/{n} exact values; original native not approved; selection/vintage not certified'
