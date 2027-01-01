@@ -850,7 +850,7 @@ def _v55_r26f_conference_streak_snapshot(home, away):
 
 
 def build_live_cfbd_feature_snapshots(board_rows, cfbd_rows, required_features, *, now=None):
-    """Build live HOME-AWAY model inputs from 2026 CFBD prior-team rows.
+    """Build live HOME-AWAY model inputs from active-season CFBD prior-team rows.
 
     The existing CFBD miner table has Game_ID, Team_Key, Is_Home,
     Game_Date, Season, Week and *_Prior features, but NO capture timestamp.
@@ -863,6 +863,8 @@ def build_live_cfbd_feature_snapshots(board_rows, cfbd_rows, required_features, 
     """
     now=clock(now or datetime.now(timezone.utc))
     if now is None:raise ValueError('NOW_MUST_BE_TIMEZONE_AWARE')
+    from ncaaf_v55_r74 import resolve_cfbd_season
+    active_season=resolve_cfbd_season(now)
     holds=Counter();out=[];seen_board={};groups=defaultdict(list)
     verified_placeholder_hints={}
     verified_placeholder_links=0;past_source_placeholder_links=0
@@ -922,7 +924,7 @@ def build_live_cfbd_feature_snapshots(board_rows, cfbd_rows, required_features, 
         # identity evaluation only; ordinary past games cannot match a
         # future verified board event without the explicit saved hint.
         if (not gid or not kick or kick<=now-timedelta(hours=27)
-                or season!=now.year or side not in (0.0,1.0) or not name):
+                or season!=active_season or side not in (0.0,1.0) or not name):
             holds['SOURCE_NOT_CURRENT_FUTURE_TWO_SIDE_RECORD']+=1;continue
         groups[gid].append(r)
     # Only complete, non-duplicated, correctly oriented CFBD fixtures can be
@@ -1038,7 +1040,7 @@ def build_live_cfbd_feature_snapshots(board_rows, cfbd_rows, required_features, 
             exact_field_coverage.update(c for c in _r79_forward_fields() if num(hr.get(c)) is not None)
         exact_field_coverage.update(c for c in exact_fields if num(hr.get(c)) is not None)
         out.append({'game_id':board_id,'cfbd_game_id':source_id,
-                    'Home_Team':home,'Away_Team':away,'Season':int(now.year),'kickoff_utc':kick.isoformat(),
+                    'Home_Team':home,'Away_Team':away,'Season':active_season,'kickoff_utc':kick.isoformat(),
                     'feature_asof_utc':snapshot_time.isoformat(),
                     'feature_read_at_utc':now.isoformat(),
                     'cfbd_game_date_utc':cfbd_kick.isoformat(),
@@ -1082,7 +1084,7 @@ def build_live_cfbd_feature_snapshots(board_rows, cfbd_rows, required_features, 
 
 
 def read_live_cfbd_rows_from_bq(bq_client, table_id, required_features, *,now=None, include_miner_priors=False):
-    """Read existing miner prior features only for future 2026 fixtures.
+    """Read existing miner prior features only for active-season future fixtures.
 
     Game_Date is a KICKOFF, not a feature capture. An un-timestamped source
     may generate a current shadow snapshot only while kickoff is in the
@@ -1122,13 +1124,15 @@ def read_live_cfbd_rows_from_bq(bq_client, table_id, required_features, *,now=No
          'WHERE `Season` = @season AND `Game_Date` > TIMESTAMP_SUB(@now, INTERVAL 27 HOUR) '
          'AND `Game_Date` <= TIMESTAMP_ADD(@now, INTERVAL 45 DAY) LIMIT 10000')
     from google.cloud import bigquery
+    from ncaaf_v55_r74 import resolve_cfbd_season
+    active_season=resolve_cfbd_season(now)
     config=bigquery.QueryJobConfig(query_parameters=[
-        bigquery.ScalarQueryParameter('season','INT64',now.year),
+        bigquery.ScalarQueryParameter('season','INT64',active_season),
         bigquery.ScalarQueryParameter('now','TIMESTAMP',now)])
     rows=[dict(row.items()) for row in bq_client.query(sql,job_config=config).result()]
     # Wyoming Athletics moved this game to Friday, November 20 at 7 p.m. MST.
     # Match the exact stale CFBD fixture on both sides and preserve its ID.
-    if now.year==2026:
+    if active_season==2026:
         stale_kickoff=datetime(2026,11,22,2,tzinfo=timezone.utc)
         official_kickoff=datetime(2026,11,21,2,tzinfo=timezone.utc)
         candidates=defaultdict(list)
@@ -4261,7 +4265,8 @@ def _v55_read_cfbd_complete_sources(storage_client,bucket,at):
         # Normal weekly runs can reuse the immutable season bundle without API
         # calls. Explicit URI still wins. Do not silently select a failed bundle.
         if truth(os.getenv('NCAAF_V55_CFBD_DISABLE_AUTO_REUSE')):return {},{'status':'AUTO_REUSE_DISABLED'}
-        season=at.year-1 if at.month==1 else at.year
+        from ncaaf_v55_r74 import resolve_cfbd_season
+        season=resolve_cfbd_season(at)
         prefix=V55_CFBD_FULL_SOURCE_PREFIX+str(season)+'/'
         candidates=sorted((b.name for b in storage_client.list_blobs(bucket,prefix=prefix) if b.name.endswith('.json')),reverse=True)
         rejected=[]
@@ -8860,7 +8865,7 @@ def read_current_cfbd_fixture_slate(bq_client, *, now=None, horizon_days=14):
        'CORE_Projected_Home_Margin','CORE_Residual_SD','CORE_Provenance','V55_Bet_Authority'])
     if frame['Game_ID'].duplicated().any():raise RuntimeError('DUPLICATE_CANONICAL_CFBD_SLATE_GAME')
     audit={'status':'PASS_CFBD_UPCOMING_FIXTURES' if len(frame) else 'HOLD_NO_CFBD_UPCOMING_FIXTURES',
-        'source_table':table,'source_rows':len(source),'games':len(frame),
+        'source_table':table,'source_rows':len(source),'games':len(frame),'active_cfbd_season':__import__('ncaaf_v55_r74').resolve_cfbd_season(at),
         'invalid_or_excluded':dict(holds),'kickoff_corrections':corrections,
         'retired_weekly_module_used':False,
         'core_forecasts_synthesized':False,'bet_authority':0}
@@ -9217,7 +9222,9 @@ def _r55_expert_history(e,ident):
     if not x or not x['definition'] or x['definition']!=ident[3]:return {}
     at=clock(e.get('quote_observed_at_utc'));gid=s(e.get('game_id'))
     if not at or not gid:return {}
-    rows=[r for r in x['rows'] if r[1]!=gid and r[2]<at.date().isoformat() and r[0]<at.year]
+    from ncaaf_v55_r74 import resolve_cfbd_season
+    active_season=resolve_cfbd_season(at)
+    rows=[r for r in x['rows'] if r[1]!=gid and r[2]<at.date().isoformat() and r[0]<active_season]
     if not rows:return {}
     grades=Counter(r[4] for r in rows);band=_r48_band('spreads',num(e.get('line'))) if num(e.get('line')) is not None else None
     checked=[r for r in rows if r[5] is not None and r[6] is not None]

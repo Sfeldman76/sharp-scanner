@@ -824,7 +824,8 @@ def _v55_ensure_current_cfbd(*, sport, market, log_func, bucket):
     except ImportError as exc:
         raise RuntimeError("NCAAF_CFBD_REFRESH_LOADER_NOT_IN_DEPLOYED_IMAGE") from exc
     from google.cloud import bigquery, storage
-    season = int(os.getenv("NCAAF_CFBD_REFRESH_SEASON", str(datetime.now(timezone.utc).year)))
+    from ncaaf_v55_r74 import resolve_cfbd_season
+    season = resolve_cfbd_season()
     r70_live = route == "ncaaf_v55_live_audit" and all(os.getenv("NCAAF_V55_"+x)=="1" for x in ("R70_ENABLED","R68_ENABLED","R63_CANONICAL")) and os.getenv("NCAAF_V55_BET_AUTHORITY_MODE","OFF").upper()=="OFF"
     max_age = float(os.getenv("NCAAF_V55_R70_CFBD_MAX_AGE_HOURS","3") if r70_live else os.getenv("NCAAF_CFBD_MAX_AGE_HOURS", "0.5"))
     if not 0 < max_age <= 168:

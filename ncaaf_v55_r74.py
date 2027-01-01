@@ -8,9 +8,28 @@ URL='https://run.googleapis.com/v2/'+JOB
 ENV={'NCAAF_V55_BET_AUTHORITY_MODE': 'OFF', 'NCAAF_V55_CUTOVER_MODE': 'RESEARCH_BOARD', 'NCAAF_V55_R21_PUBLISH_RESEARCH_BOARD': '1', 'NCAAF_V55_LIVE_AUDIT_PRODUCER_ENABLED': '1', 'NCAAF_V55_R5_CAPTURE_MODEL_ORIGINS': '1', 'NCAAF_V55_R10_REUSE_R9_MARKET': '1', 'NCAAF_V55_PT_DISPERSION_RESEARCH': '1', 'NCAAF_V55_SAVED_HISTORY_REBUILD_R2': '0', 'NCAAF_V55_R281_DECISION_TEST': '1', 'NCAAF_V55_R33_DIRECT_ONLY': '1', 'NCAAF_V55_R54_RECORD_INPUTS': '1', 'NCAAF_V55_R63_CANONICAL': '1', 'NCAAF_V55_R67_ENABLED': '0', 'NCAAF_V55_R68_DATABASE_SHA256': 'a41903f6c23cba23c2d02a72b5608a2e7e1df77db2259e53bf7957c5ea32bc23', 'NCAAF_V55_RESEARCH_REGISTRY_URI': 'gs://sharp-models/research/ncaaf/v55/qualification_evidence/persistent_research_registry/bdc8782c4169dc545d9b03b3ad5d2f16a13a232c81e44b4e4cc41a1604a03dc6.json.gz', 'NCAAF_V55_RESEARCH_REGISTRY_SHA256': 'bdc8782c4169dc545d9b03b3ad5d2f16a13a232c81e44b4e4cc41a1604a03dc6', 'NCAAF_V55_SAVED_HISTORY_URI': 'gs://sharp-models/research/ncaaf/v55/unified_historical_evidence/r2/67606d264ea4944a31c2b44774d967afed659414abb94853bac3955d97c52537.json.gz', 'NCAAF_V55_SAVED_HISTORY_SHA256': '67606d264ea4944a31c2b44774d967afed659414abb94853bac3955d97c52537', 'NCAAF_V55_R29_ENABLED': '1', 'NCAAF_V55_R30_ENABLED': '1', 'NCAAF_V55_R31_ENABLED': '1', 'NCAAF_V55_R32_ENABLED': '1', 'NCAAF_V55_R33_ENABLED': '1', 'NCAAF_V55_R38_ENABLED': '1', 'NCAAF_V55_R39_ENABLED': '1', 'NCAAF_V55_R40_ENABLED': '1', 'NCAAF_V55_R41_ENABLED': '1', 'NCAAF_V55_R42_ENABLED': '1', 'NCAAF_V55_R43_ENABLED': '1', 'NCAAF_V55_R44_ENABLED': '1', 'NCAAF_V55_R46_ENABLED': '1', 'NCAAF_V55_R47_ENABLED': '1', 'NCAAF_V55_R48_ENABLED': '1', 'NCAAF_V55_R49_ENABLED': '1', 'NCAAF_V55_R50_ENABLED': '1', 'NCAAF_V55_R51_ENABLED': '1', 'NCAAF_V55_R52_ENABLED': '1', 'NCAAF_V55_R53_ENABLED': '1', 'NCAAF_V55_R54_ENABLED': '1', 'NCAAF_V55_R55_ENABLED': '1', 'NCAAF_V55_R58_ENABLED': '1', 'NCAAF_V55_R64_ENABLED': '1', 'NCAAF_V55_R65_ENABLED': '1', 'NCAAF_V55_R66_ENABLED': '1', 'NCAAF_V55_R68_ENABLED': '1', 'SPORT': 'NCAAF', 'MARKET': 'ncaaf_v55_live_audit', 'TRAIN_MODE': '0', 'NCAAF_CFBD_ARCHIVE_RESEARCH_ENABLED': '0', 'NCAAF_CFBD_AUTO_REFRESH': '0', 'NCAAF_CFBD_FORCE_REFRESH': '0', 'NCAAF_V55_R70_ENABLED': '1', 'NCAAF_V55_R71_ENABLED': '1', 'NCAAF_V55_R72_ENABLED': '1', 'NCAAF_V55_R73_ENABLED': '1', 'NCAAF_V55_R70_CFBD_MAX_AGE_HOURS': '3', 'NCAAF_V55_RESEARCH_STATUS_ENABLED': '0', 'NCAAF_V55_RESEARCH_STATUS_PUBLISH': '0', 'NCAAF_V55_R26_RECOVER_HISTORY': '0', 'NCAAF_V55_R26I_PHASE1': '0', 'NCAAF_V55_R26G_REVIEW_SYSTEMS': '0', 'NCAAF_V55_R26G_VERIFY_BIGAL': '0', 'NCAAF_V55_R25_VERIFY_CFBD_CHRONOLOGY': '0', 'NCAAF_V55_R74_ENABLED': '1', 'NCAAF_V55_R74_DISPATCH': '0', 'NCAAF_V55_R74_CFBD_READ_ONLY': '1', 'NCAAF_V55_R74_CFBD_MAX_AGE_HOURS': '3', 'NCAAF_V55_R74_MAINTENANCE_DUE_HOURS': '2.5'}
 def utcnow():return datetime.now(timezone.utc)
 
-def worker_env(route='ncaaf_v55_live_audit',marker=None,*,r76=True,r78=False,r79=False,r80=False):
+def resolve_cfbd_season(now=None):
+    """One football season for refresh, fixture lookup and scoring.
+
+    July 1 Eastern is the offseason preparation boundary; January bowl
+    and playoff fixtures remain in the preceding season. Explicit operator
+    overrides are retained for verified repair/maintenance executions.
+    """
+    from zoneinfo import ZoneInfo
+    at=now or utcnow()
+    if at.tzinfo is None or at.utcoffset() is None:raise ValueError('R89_SEASON_TIMEZONE_REQUIRED')
+    explicit=os.getenv('NCAAF_CFBD_REFRESH_SEASON')
+    if explicit is not None and explicit.strip():
+        value=int(explicit)
+        if not 1900<=value<=2100:raise ValueError('R89_INVALID_CFBD_SEASON')
+        return value
+    local=at.astimezone(ZoneInfo('America/New_York'))
+    return local.year if local.month>=7 else local.year-1
+
+def worker_env(route='ncaaf_v55_live_audit',marker=None,*,r76=True,r78=False,r79=False,r80=False,now=None):
     if route not in ('ncaaf_v55_live_audit','ncaaf_cfbd_refresh'):raise ValueError('R74_INVALID_ROUTE')
     values={**ENV,'NCAAF_V55_R75_ENABLED':'1','MARKET':route,'NCAAF_V55_R68_AUDIT_RUN_ID':marker or uuid.uuid4().hex}
+    values['NCAAF_CFBD_REFRESH_SEASON']=str(resolve_cfbd_season(now))
     if route=='ncaaf_cfbd_refresh':
         values.update(NCAAF_V55_R74_CFBD_READ_ONLY='0',NCAAF_CFBD_AUTO_REFRESH='1',
                       NCAAF_CFBD_FORCE_REFRESH='0',NCAAF_CFBD_MAX_AGE_HOURS=ENV['NCAAF_V55_R74_MAINTENANCE_DUE_HOURS'])
@@ -44,7 +63,7 @@ def cfbd_state(bq,gcs,bucket,*,max_age=None,verify=True,now=None):
     # Same validated completed-pull clock and warehouse checks as the existing loader.
     import ncaaf_cfbd_warehouse_loader_v2 as loader
     at=now or utcnow()
-    season=int(os.getenv('NCAAF_CFBD_REFRESH_SEASON',str(at.year)))
+    season=resolve_cfbd_season(at)
     project=os.getenv('GCP_PROJECT','sharplogger')
     dataset=os.getenv('NCAAF_V55_SOURCE_DATASET','sharp_data')
     table=loader.DEFAULT_TABLE
@@ -107,11 +126,12 @@ def dispatch(*,storage_client=None,bq_client=None,bucket_name=None,log_func=None
         if active:
             summary.update(dispatch_status='EXISTING_JOB_ACTIVE',active_executions=active)
         else:
+            decision_at=utcnow()
             # Maintenance is a separate existing job route. Use the verified age
             # to launch it before the worker's stricter 3h read-only cutoff.
             if r80:
                 state=cfbd_state(bq_client or bigquery.Client(project='sharplogger'),
-                                 storage_client or storage.Client(project='sharplogger'),bucket,max_age=2,verify=False)
+                                 storage_client or storage.Client(project='sharplogger'),bucket,max_age=2,verify=False,now=decision_at)
                 if state['status']=='HOLD_R80_CFBD_WRITER_LEASE':
                     summary.update(status='HOLD_R80_CFBD_WRITER_LEASE',dispatch_status='NO_LIVE_OR_MAINTENANCE_DISPATCH',cfbd=state)
                     log('[NCAAF-V55-R74-DISPATCH] '+json.dumps(summary,sort_keys=True,default=str))
@@ -122,9 +142,9 @@ def dispatch(*,storage_client=None,bq_client=None,bucket_name=None,log_func=None
                 route='ncaaf_v55_live_audit'
             else:
                 state=cfbd_state(bq_client or bigquery.Client(project='sharplogger'),
-                                 storage_client or storage.Client(project='sharplogger'),bucket,max_age=float(ENV['NCAAF_V55_R74_MAINTENANCE_DUE_HOURS']))
+                                 storage_client or storage.Client(project='sharplogger'),bucket,max_age=float(ENV['NCAAF_V55_R74_MAINTENANCE_DUE_HOURS']),now=decision_at)
                 route='ncaaf_v55_live_audit' if state['status']=='PASS_ALREADY_FRESH' else 'ncaaf_cfbd_refresh'
-            env=worker_env(route,r76=r76,r80=r80)
+            env=worker_env(route,r76=r76,r80=r80,now=decision_at)
             request={'overrides':{'containerOverrides':[{'env':[{'name':k,'value':v} for k,v in env.items()]}]}}
             # No POST retry: on an ambiguous network failure the next scanner
             # cycle will list current executions first.
