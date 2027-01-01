@@ -6679,10 +6679,12 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                 row['Pathi_FB_Usually_Dog_Now_Favorite']=int(trend_rate>=.70 and current_spread<0)
                 row['Pathi_FB_Usually_Favorite_Now_Dog']=int(trend_rate<=.30 and current_spread>0)
             bigal_fields={}
+            r88_pathi_fields={}
             if mkt=='spreads':
                 if pathi_generator is not None:
                     try:
-                        row.update(_v55_miner_pathi_inputs(row,pathi_generator))
+                        r88_pathi_fields=_v55_miner_pathi_inputs(row,pathi_generator)
+                        row.update(r88_pathi_fields)
                     except Exception as exc:
                         audit['pathi_input_hold']=type(exc).__name__+':'+str(exc)[:240]
                 bigal_fields=_v55_miner_bigal_inputs(row)
@@ -7027,6 +7029,10 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
                 except Exception as exc:
                     native_counts['EVALUATION_'+type(exc).__name__]+=1
             if r64.enabled():audit['r64_native_counts']=dict(native_counts)
+            if mkt=='spreads' and os.getenv('NCAAF_V55_R88_ENABLED')=='1':
+                from ncaaf_v55_r88 import enabled as r88_enabled, pathi_context
+                if r88_enabled():
+                    screen_record['r88_pathi_context']={'role':'CONTEXT_ONLY','independent_vote':False,'authority':0,'sides':pathi_context(r88_pathi_fields,row.get('Neutral_Site'))}
             screen_games[screen_key]=screen_record
             for rule in market_rules:
                 rid=rule['rule_id']
@@ -7251,6 +7257,8 @@ def produce_v55_library_signals(board, feature_rows, quotes, *, storage_client, 
     }
     # Preserve raw coverage, separately summarize explicitly certified source
     # omissions. Do not change the frozen evaluator's MISSING status.
+    if os.getenv('NCAAF_V55_R88_ENABLED')=='1':
+        audit['r88_pathi_context_counts']=dict(Counter(name+'|'+state for rec in screen_games.values() for side in (rec.get('r88_pathi_context',{}).get('sides') or {}).values() for name,state in side.items()))
     audit['r26i_paired_perspective']={'contract':'R26I_PAIRED_PERSPECTIVE_CONFLICT_ABSTAIN_V1','counts':dict(Counter(x['status'] for r in screen_games.values() for x in r.get('r26i_paired_perspective',[]))),'evaluation_errors':sum('r26i_paired_perspective_hold' in r for r in screen_games.values()),'game_markets':len(screen_games),'separate_from_authoritative_events':True,'bet_authority':0}
     availability=Counter(); structural=[]
     for game_key,record in screen_games.items():
@@ -7629,6 +7637,7 @@ def _v55_cfbd_expert_bigal_rows(source, board, *, bq_client, storage_client, buc
     prior,prior_audit=_v55_miner_prior_market_context(bq_client,views,seasons,at,teams,held,complete_sources)
     prior_audit['complete_cfbd_source_bundle']=bundle_audit
     readiness=defaultdict(Counter)
+    r88_context=[]
     for idx,quote in out.iterrows():
         gid=_v55_live_id(quote.get('V55_Quote_Game_ID'))
         outcome=_norm_team(quote.get('Outcome'))
@@ -7660,6 +7669,10 @@ def _v55_cfbd_expert_bigal_rows(source, board, *, bq_client, storage_client, buc
         if num(sched.get('Is_Conference_Game')) in (0,1):
             context['Is_Conference_Game']=sched['Is_Conference_Game']
         flags=_v55_miner_bigal_inputs(context)
+        if os.getenv('NCAAF_V55_R88_ENABLED')=='1':
+            from ncaaf_v55_r88 import enabled as r88_enabled, bigal_context, context_record
+            if r88_enabled():
+                r88_context.append(context_record(bigal_context(context,flags),{'game':gid,'side':side,'book':s(quote.get('V55_Quote_Book')),'line':line,'quote':s(quote.get('Snapshot_Timestamp')),'kickoff':kickoff.isoformat()}))
         for name in names:
             if name in flags:
                 out.at[idx,name]=flags[name];out.at[idx,name+'_DataReady']=1
@@ -7672,7 +7685,7 @@ def _v55_cfbd_expert_bigal_rows(source, board, *, bq_client, storage_client, buc
                     readiness[name]['ARCHIVED_REFERENCE_RESEARCH_ONLY']+=1
             else:
                 readiness[name]['MISSING']+=1
-    return out, {'status':'PASS_CFBD_BIGAL_RULE_EVALUATION','source':'CFBD_FINALS_AND_VERIFIED_SCORES_WITH_FEATURES',
+    return out, {'status':'PASS_CFBD_BIGAL_RULE_EVALUATION',**({'r88_context':r88_context} if r88_context else {}),'source':'CFBD_FINALS_AND_VERIFIED_SCORES_WITH_FEATURES',
                  'legacy_context_used':False,'prior_market_history':prior_audit,
                  'completed_game_history':counts,'held_team_seasons':len(held),
                  'by_rule':{k:dict(v) for k,v in readiness.items()},
@@ -9091,7 +9104,12 @@ def _r56_joint_assess(ids,k,pair,reg,systems,cache,at,**unused):
     if not _r48_band(m,line) or not old or not old<=qt<=at<kick or at-old>timedelta(minutes=_v55_direct_quote_minutes()) or profit(odds) is None:
         return dict(out,holds=['JOINT_CURRENT_PRICE_UNVERIFIED'])
     if len(ids) not in (1,2) or (len(ids)==2 and ids[0].split('|')[0]==ids[1].split('|')[0]) or any(i.split('|')[2]!=m for i in ids):raise ValueError('R58B_PAIR_IDENTITY')
-    if all(i.split('|')[0] in V55_FORECAST_ONLY_BRAINS for i in ids):return dict(out,decision='FORECAST ONLY',holds=['JOINT_FORECAST_ONLY_POLICY'])
+    r88_forecast_ok=False
+    if all(i.split('|')[0] in V55_FORECAST_ONLY_BRAINS for i in ids):
+        if os.getenv('NCAAF_V55_R88_ENABLED')=='1':
+            from ncaaf_v55_r88 import forecast_access
+            r88_forecast_ok=forecast_access(reg,ids,m,side,line,_r58_joint_key(ids,m,side,line))
+        if not r88_forecast_ok:return dict(out,decision='FORECAST ONLY',holds=['JOINT_FORECAST_ONLY_POLICY'])
     if reg.get('r58_joint_load_status') not in (None,'LOADED'):
         return dict(out,holds=['RESEARCH_LOOKUP_UNAVAILABLE'],research_disposition='LOOKUP_UNAVAILABLE')
     key=_r58_joint_key(ids,m,side,line);d=(reg.get('r58_joint_records') or {}).get(key)
@@ -9117,7 +9135,7 @@ def _r56_joint_assess(ids,k,pair,reg,systems,cache,at,**unused):
         if base.get('definition_sha256')!=ident.split('|')[-1] or base.get('historical_sample_sha256')!=pin or (v.get('historical_sample_sha256') not in (None,pin)) or any('CONFLICT' in str(h) or 'DEFECT' in str(h) for h in v.get('holds',[])):
             holds.append('JOINT_COMPONENT_SCOPE_DRIFT')
     if len(d.get('component_samples',[]))!=len(ids):holds.append('JOINT_COMPONENT_SCOPE_DRIFT')
-    if all(i.split('|')[0] in V55_FORECAST_ONLY_BRAINS for i in ids):holds.append('JOINT_FORECAST_ONLY_PAIR')
+    if all(i.split('|')[0] in V55_FORECAST_ONLY_BRAINS for i in ids) and not r88_forecast_ok:holds.append('JOINT_FORECAST_ONLY_PAIR')
     if holds:return dict(out,holds=sorted(set(holds)))
     if d['action']=='STAY_AWAY':
         return dict(out,decision='PASS — STAY AWAY',holds=[],research_disposition='VALIDATED_STAY_AWAY',
@@ -13134,7 +13152,7 @@ def _v55_r40_reexecute(boards,features,events,fresh,raw,matched,*,bq,gcs,models,
         started=__import__('time').perf_counter()
         try:
             rows,audit=fn();new.extend(rows)
-            report['producers'][name]={'status':audit.get('status'),'returned_events':len(rows),'details':{k:audit[k] for k in ('by_market','by_brain','directional_holds','error','reason','paired_quote_audit','r54_input_recording','r69_native_system_coverage','r64_native_counts','r71_team_context','r72_performance','r72_pt_by_game','r73_fixture_labels','r78_score_context','r78_candidate_comparison','r79_live_handoff','r80b_spread_pair','miner_pt_live_inputs',* (('execution_rules','research_rules','saved_expert_catalog','cfbd_bigal_inputs','pathi_recorded_openers','expert_feature_hold','r26h_qb_archive_priors','qualification_lookup') if _v55_r41_enabled() else ())) if k in audit}}
+            report['producers'][name]={'status':audit.get('status'),'returned_events':len(rows),'details':{k:audit[k] for k in ('by_market','by_brain','directional_holds','error','reason','paired_quote_audit','r54_input_recording','r69_native_system_coverage','r64_native_counts','r71_team_context','r72_performance','r72_pt_by_game','r73_fixture_labels','r78_score_context','r78_candidate_comparison','r79_live_handoff','r80b_spread_pair','miner_pt_live_inputs','r88_pathi_context_counts',* (('execution_rules','research_rules','saved_expert_catalog','cfbd_bigal_inputs','pathi_recorded_openers','expert_feature_hold','r26h_qb_archive_priors','qualification_lookup') if _v55_r41_enabled() else ())) if k in audit}}
         except Exception as exc:report['producers'][name]={'status':'HOLD_NATIVE_PRODUCER_EXCEPTION','error':type(exc).__name__+':'+str(exc)[:300]}
         finally:report['producers'][name]['seconds']=round(__import__('time').perf_counter()-started,3)
     if retry47-changed_games:
@@ -13985,8 +14003,13 @@ def _r63_assess_base(ids,k,pair,reg,at,captures):
     old=clock(pair.get('oldest_pair_quote_observed_at_utc'))
     if not old or not old<=qt<=at<kick or at-old>timedelta(minutes=_v55_direct_quote_minutes()) or profit(odds) is None:
         return dict(out,holds=['CURRENT_PRICE_UNVERIFIED'],research_disposition='LIVE_PRICE_HOLD')
+    r88_forecast_ok=False
     if all(i.split('|')[0] in V55_FORECAST_ONLY_BRAINS for i in ids):
-        return dict(out,decision='FORECAST ONLY',holds=['FORECAST_ONLY'],research_disposition='FORECAST_ONLY')
+        if os.getenv('NCAAF_V55_R88_ENABLED')=='1':
+            from ncaaf_v55_r88 import forecast_access
+            r88_forecast_ok=forecast_access(reg,ids,m,side,line,_r58_joint_key(ids,m,side,line) if line is not None and m in ('spreads','totals') and _r48_band(m,line) else None)
+        if not r88_forecast_ok:
+            return dict(out,decision='FORECAST ONLY',holds=['FORECAST_ONLY'],research_disposition='FORECAST_ONLY')
     if reg.get('r58_joint_load_status')!='LOADED':
         return dict(out,holds=['RESEARCH_LOOKUP_UNAVAILABLE'],research_disposition='LOOKUP_UNAVAILABLE')
     if any(i not in reg.get('r63_runtime_identities',{}) for i in ids):
@@ -14007,6 +14030,7 @@ def _r63_assess_base(ids,k,pair,reg,at,captures):
         res=dict(res,decision='PASS',holds=['NO_SAVED_PASSING_RESEARCH_DECISION'],
                  research_disposition='RECOGNIZED_NO_PASSING_DECISION')
     res['component_captures']=list(captures)
+    if r88_forecast_ok:res['r88_forecast_scope_verified']=True
     if len(ids)==1 and res['decision']=='PASS' and ids[0].split('|')[1] in reg.get('r64_native_records',{}):
         native=reg['r64_native_records'][ids[0].split('|')[1]]
         res.update(holds=[native['price_scope_hold']],research_disposition=native['research_disposition'])
@@ -14101,7 +14125,7 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None,*,miner_context=Non
                    kickoff=kick.isoformat(),quote=qt.isoformat(),book=book,line=line,odds=odds,quote_count=1,paired=True,
                    oldest_quote=pairs[k]['oldest_pair_quote_observed_at_utc'],definition_verified=True,history=h,
                    history_holds=result.get('holds',[]),price_holds=[],decision=result['decision'],authority=0,
-                   forecast_only=f in V55_FORECAST_ONLY_BRAINS,atoms=e.get('r26l_trigger_atoms') or [],why='Original live '+f+' scenario: '+sid,
+                   forecast_only=f in V55_FORECAST_ONLY_BRAINS and not result.get('r88_forecast_scope_verified') and not (os.getenv('NCAAF_V55_R88_ENABLED')=='1' and result['decision']=='TEST BET'),atoms=e.get('r26l_trigger_atoms') or [],why='Original live '+f+' scenario: '+sid,
                    r62_saved_research_decision=result['decision'],r62_saved_research_reason=h['basis'])
             if r64.enabled() and e.get('producer')==r64.PRODUCER:
                 native=reg['r64_native_records'][sid];c=native['confirmation'];full=native['full_history']
@@ -14125,6 +14149,9 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None,*,miner_context=Non
                 r['why']+=' | '+r66.short_reason(result)
             if result.get('r84_evidence'):r['r84_evidence']=result['r84_evidence']
             if result.get('r85_evidence'):r['r85_evidence']=result['r85_evidence']
+            if result.get('r86_evidence'):r['r86_evidence']=result['r86_evidence']
+            if result.get('r88_evidence'):r['r88_evidence']=result['r88_evidence']
+            if result.get('r88_forecast_scope_verified'):r['r88_forecast_scope_verified']=True
             if _r75_enabled():
                 from ncaaf_v55_r75 import saved_history
                 r['r75_saved_history']=saved_history(r,source)
@@ -14163,6 +14190,10 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None,*,miner_context=Non
         r76.bind(out,display_captures)
         from ncaaf_v55_r84 import bind as bind_r84
         bind_r84(out,display_captures)
+        from ncaaf_v55_r86 import bind as bind_r86
+        bind_r86(out,display_captures)
+        from ncaaf_v55_r88 import bind as bind_r88
+        bind_r88(out,display_captures)
         if direct_audit is not None:
             direct_audit['r76_summary']=r76.summary(scenarios,reg)
             direct_audit['r76_summary']['native_validation_memo']=dict(replay_stats)
@@ -14191,6 +14222,10 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None,*,miner_context=Non
             direct_audit['r84_summary']={'load_status':reg.get('r84_load_status','UNAVAILABLE'),'evidence_sha256':reg.get('r84_evidence_sha256'),'exact_scope_inventory':len(reg.get('r84_scopes',{})),'live_exact_scope_matches':sum(bool(x.get('r84_evidence')) for x in all_results),'live_holds':dict(Counter(h for x in all_results if x.get('r84_evidence') for h in x['r84_evidence'].get('blockers',[]))),'new_approved_records':0}
             from ncaaf_v55_r85 import active as r85_active, summary as r85_summary
             if r85_active(reg):direct_audit['r85_summary']=r85_summary(reg,all_results)
+            from ncaaf_v55_r86 import active as r86_active,summary as r86_summary
+            if r86_active(reg):direct_audit['r86_summary']=r86_summary(reg,all_results)
+            from ncaaf_v55_r88 import active as r88_active,summary as r88_summary
+            if r88_active(reg):direct_audit['r88_summary']=r88_summary(reg,all_results)
         if r66.enabled():direct_audit.update(r66_reference_load_status=reg.get('r66_reference_load_status','UNAVAILABLE'),r66_reference_records=len(reg.get('r66_records',{})),r66_reference_scopes=len(reg.get('r66_scopes',{})),r66_live_scope_matches=sum(bool(x.get('r66_scope')) for x in all_results),r66_live_numerical_passes=sum((x.get('r66_scope') or {}).get('numerical_price_pass') is True for x in all_results))
     return dict(out)
 
@@ -14766,10 +14801,21 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
             if r84.get('load_status')!='LOADED' or r84.get('exact_scope_inventory')!=14:raise RuntimeError('R84_PUBLICATION_REQUIRES_MATCHED_EVIDENCE')
             compact['r84_backend_revision']='R84';compact['r84_summary']=r84
             from ncaaf_v55_r85 import PIN as r85_pin, EVIDENCE as r85_hash
-            if direct_audit.get('r63_database_sha256')==r85_pin:
+            from ncaaf_v55_r86 import PIN as r86_pin,EVIDENCE as r86_hash
+            r88_on=os.getenv('NCAAF_V55_R88_ENABLED')=='1'
+            if direct_audit.get('r63_database_sha256') in (r85_pin,r86_pin) or r88_on:
                 r85=direct_audit.get('r85_summary') or {}
                 if r85.get('load_status')!='LOADED' or r85.get('evidence_sha256')!=r85_hash or r85.get('exact_scope_inventory')!=14:raise RuntimeError('R85_PUBLICATION_REQUIRES_MATCHED_EVIDENCE')
                 compact['r85_backend_revision']='R85';compact['r85_summary']=r85
+            if direct_audit.get('r63_database_sha256')==r86_pin or r88_on:
+                r86=direct_audit.get('r86_summary') or {}
+                if r86.get('load_status')!='LOADED' or r86.get('evidence_sha256')!=r86_hash:raise RuntimeError('R86_PUBLICATION_REQUIRES_RECONCILED_EVIDENCE')
+                compact['r86_backend_revision']='R86';compact['r86_summary']=r86
+            if r88_on:
+                from ncaaf_v55_r88 import EVIDENCE as r88_hash
+                r88=direct_audit.get('r88_summary') or {}
+                if r88.get('load_status')!='LOADED' or r88.get('evidence_sha256')!=r88_hash or r88.get('counts',{}).get('exact_scope')!=3039 or r88.get('new_approved_records')!=0:raise RuntimeError('R88_PUBLICATION_REQUIRES_EXACT_EVIDENCE')
+                compact['r88_backend_revision']='R88';compact['r88_summary']=r88
     if _v55_r38_enabled() and not _r63_enabled():
         blocked=[gid for gid,ops in opinions.items() if any(o.get('market')=='totals' and o.get('decision') in ('TEST BET','TEST STRONG BET','PASS — CONFLICT') for o in ops)]
         report=shadow.get('r38_final') or _v55_r38_run_final(bq=client,blocked_game_ids=blocked)
@@ -14806,6 +14852,7 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
                 item['r66_scope']={k:es.get(k) for k in ('status','games','wins','losses','pushes','research_ev','research_lower_ev','numerical_price_pass','holds')} if es else {}
             if sr.get('r84_evidence'):item['r84_evidence']=sr['r84_evidence']
             if sr.get('r85_evidence'):item['r85_evidence']=sr['r85_evidence']
+            if sr.get('r88_evidence'):item['r88_evidence']=sr['r88_evidence']
             projection.append(item)
         # The R65 seven-brain table also exposes actual saved joint scopes,
         # without appending every untested pair or inflating the compact board.

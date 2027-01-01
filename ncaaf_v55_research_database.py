@@ -72,6 +72,12 @@ def validate(doc):
     if 'r85_recovered_evidence' in doc:
         from ncaaf_v55_r85 import validate as validate_r85
         validate_r85(doc)
+    if "r86_reconciled_evidence" in doc:
+        from ncaaf_v55_r86 import validate as validate_r86
+        validate_r86(doc)
+    if "r88_consolidated_evidence" in doc:
+        from ncaaf_v55_r88 import validate as validate_r88
+        validate_r88(doc)
     return doc
 
 def load_bytes(raw,pin):
@@ -82,7 +88,9 @@ def view(doc,pin):
     No external history/cache, legacy registry, or research engine is read.
     """
     from ncaaf_v55_r85 import projection
-    return {**doc['runtime_registry'],**projection(doc,pin),'r63_canonical_mode':True,
+    from ncaaf_v55_r86 import projection as r86_projection
+    from ncaaf_v55_r88 import projection as r88_projection
+    return {**doc['runtime_registry'],**projection(doc,pin),**r86_projection(doc,pin),**r88_projection(doc,pin),'r63_canonical_mode':True,
             'r84_load_status':'LOADED' if 'r84_matched_evidence' in doc else 'UNAVAILABLE',
             'r84_scopes':doc.get('r84_matched_evidence',{}).get('scopes',{}),
             'r84_evidence_sha256':doc.get('r84_matched_evidence_sha256'),
@@ -117,6 +125,7 @@ def load_current(client=None,bucket='sharp-models'):
             raise ValueError('R68_RECOVERED_REFERENCES_REQUIRED')
         if os.getenv('NCAAF_V55_R82_ENABLED')=='1' and not doc.get('r82_spread_research'):raise ValueError('R82_RESEARCH_REQUIRED')
         if os.getenv('NCAAF_V55_R84_ENABLED')=='1' and not doc.get('r84_matched_evidence'):raise ValueError('R84_MATCHED_EVIDENCE_REQUIRED')
+        if os.getenv('NCAAF_V55_R88_ENABLED')=='1' and not doc.get('r88_consolidated_evidence'):raise ValueError('R88_EVIDENCE_REQUIRED')
         return view(doc,pin)
     pointer=json.loads(b.blob(CURRENT).download_as_bytes())
     pin=pointer['sha256']; path=PREFIX+'/generations/'+pin+'.json.gz'

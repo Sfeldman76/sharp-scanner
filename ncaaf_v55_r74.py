@@ -29,11 +29,15 @@ def worker_env(route='ncaaf_v55_live_audit',marker=None,*,r76=True,r78=False,r79
     else:values.update(NCAAF_V55_R80_ENABLED='0',NCAAF_V55_R80B_SPREAD_REPAIR='0')
     values['NCAAF_V55_R82_ENABLED']='0'
     values['NCAAF_V55_R84_ENABLED']='0'
+    values['NCAAF_V55_R88_ENABLED']='0'
     if r80 and route=='ncaaf_v55_live_audit' and os.getenv('NCAAF_V55_R82_ENABLED')=='1':
         pin=os.getenv('NCAAF_V55_R82_DATABASE_SHA256','')
         if len(pin)!=64 or any(c not in '0123456789abcdef' for c in pin):raise ValueError('R82_PIN_REQUIRED')
         values.update(NCAAF_V55_R82_ENABLED='1',NCAAF_V55_R68_DATABASE_SHA256=pin)
         if os.getenv('NCAAF_V55_R84_ENABLED')=='1':values['NCAAF_V55_R84_ENABLED']='1'
+        if os.getenv('NCAAF_V55_R88_ENABLED')=='1':
+            if values['NCAAF_V55_R84_ENABLED']!='1':raise ValueError('R88_REQUIRES_R84')
+            values['NCAAF_V55_R88_ENABLED']='1'
     return values
 
 def cfbd_state(bq,gcs,bucket,*,max_age=None,verify=True,now=None):

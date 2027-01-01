@@ -22,9 +22,13 @@ def validate(doc):
 def projection(doc,pin):
  p=doc.get('r85_recovered_evidence')
  if not p:return {}
- req(pin==PIN,'R85_DATABASE_PIN_DRIFT')
+ from ncaaf_v55_r86 import PIN as child_pin,EVIDENCE as child_evidence
+ from ncaaf_v55_r88 import child as r88_child
+ req(pin==PIN or ((pin==child_pin or r88_child(doc)) and doc.get('r86_reconciled_evidence_sha256')==child_evidence),'R85_DATABASE_PIN_DRIFT')
  return {'r85_load_status':'LOADED','r85_evidence_sha256':doc['r85_recovered_evidence_sha256'],'r85_scopes':p['scopes'],'r85_cached_scopes':{k:{**{f:v for f,v in r.items() if f!='rows'},'games':len(r['rows'])} for k,r in p['archived_scope_samples'].items()},'r85_moneyline_archive':{k:v for k,v in p['moneyline_archive'].items() if k!='rows_with_prices'},'r85_counts':p['counts']}
-def active(reg):return reg.get('r85_load_status')=='LOADED' and reg.get('r63_database_sha256')==PIN and os.getenv('NCAAF_V55_R84_ENABLED')=='1'
+def active(reg):
+ from ncaaf_v55_r86 import active as child_active
+ return reg.get('r85_load_status')=='LOADED' and (reg.get('r63_database_sha256')==PIN or child_active(reg)) and os.getenv('NCAAF_V55_R84_ENABLED')=='1'
 def compare(result,ids,k,pair,reg,at,captures):
  if not active(reg) or len(ids)!=1 or len(captures)!=1 or not captures[0]:return result
  g,m,side,book,line,odds,qt=k[0]

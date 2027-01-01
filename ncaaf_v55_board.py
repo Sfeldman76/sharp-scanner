@@ -3900,7 +3900,7 @@ def _r82c_matched_history(opinion):
         'Matched Scenario Win %':'—','Matched Scenario Bayesian confidence':'—',
         'Matched Scenario EV':'—','Matched Scenario lower EV':'—','Matched Scenario projected win probability':'—',
         'Matched Scenario status':'No saved matched scenario'}
-    if not isinstance(opinion,dict) or opinion.get('forecast_only') is True or opinion.get('brain') in ('CORE','STAT'):
+    if not isinstance(opinion,dict) or opinion.get('forecast_only') is True or (opinion.get('brain') in ('CORE','STAT') and opinion.get('r88_forecast_scope_verified') is not True):
         return missing
     scope=opinion.get('r76_scope') or {}
     lane=opinion.get('historical_lane')
@@ -4065,9 +4065,26 @@ def r26l_decision_rows(frame, meta, *, now=None):
             source85=o.get('r85_evidence') or {};replay85=source85.get('scope_replay') or {};cached85=source85.get('cached_sample') or {}
             if replay85:r84_text+=f"; R85 frozen rule replay {replay85['all_atoms_replayed']}/{replay85['games']} (vintage/selection unverified)"
             if cached85:r84_text+=f"; original sample hash verified ({cached85['games']} games)"
+            r86=o.get('r86_evidence') or {}
+            if meta.get('r86_backend_revision')=='R86':
+                from ncaaf_v55_r86 import category as gap_category,source as gap_source
+                if r86.get('pathi'):r84_text+='; R86 Pathi 12/12 retrospective firings, raw pregame replay unverified'
+                if r86.get('native_definition_hash_matches'):r84_text+='; exact native definition hash found'
+                if r86.get('selection_candidate_rows'):r84_text+=f"; {r86['selection_candidate_rows']} prior-selection candidate rows (scope unverified)"
+                gap_holds=list(o.get('direct_holds') or [])
+                gap_text='; '.join(dict.fromkeys(gap_category(h)+': '+gap_source(h) for h in gap_holds)) or '—'
+                gap_categories=sorted({gap_category(h) for h in gap_holds})
+            else:gap_text='—';gap_categories=[]
+            r88=o.get('r88_evidence') or {}
+            if meta.get('r88_backend_revision')=='R88' and r88.get('exact_sample_recovered'):
+                r84_text+=f"; R88 exact historical sample verified ({r88['reference_games']} games)"
+                if r88.get('priority'):
+                    gap_text=('' if gap_text=='—' else gap_text+'; ')+'Original frozen rule found; selection-control not certified'
+                    if o.get('decision')=='PASS' and not any(gap_category(h)=='PERFORMANCE FAIL' for h in (o.get('direct_holds') or [])):
+                        gap_categories=sorted(set(gap_categories)|{'VERIFICATION REQUIRED'})
             detail={**base,**o,'Pick':selection(r,m,side,o.get('line')),'_r73_game_id':str(r.get('Game_ID') or r.get('game_id') or '')};details.append(detail)
             result.append({**base,'Market':m,'Best opinion':detail['Pick'],'Odds':o.get('odds'),'Book':o.get('book'),'Brain':o.get('brain'),'System':o.get('system'),'Why':o.get('why'),
-                'Trigger':trigger.get('description') or '—','Rule direction':trigger.get('direction') or '—','Trigger perspective':', '.join(trigger.get('trigger_perspective') or []) or '—','Trigger values':values_text,'Matched scope W-L-P':wlp(scope),'Matched scope EV':percent(scope.get('research_ev')),'Matched scope lower EV':percent(scope.get('research_lower_ev')),'Decision reason':hold_text or o.get('basis'),'Matched source recovery':r84_text,
+                'Trigger':trigger.get('description') or '—','Rule direction':trigger.get('direction') or '—','Trigger perspective':', '.join(trigger.get('trigger_perspective') or []) or '—','Trigger values':values_text,'Matched scope W-L-P':wlp(scope),'Matched scope EV':percent(scope.get('research_ev')),'Matched scope lower EV':percent(scope.get('research_lower_ev')),'Decision reason':hold_text or o.get('basis'),'Matched source recovery':r84_text,'Evidence gaps':gap_text,'_r86_gap_categories':gap_categories,
                 'Historical W-L-P':f'{int(w)}-{int(l)}-{int(p)}' if None not in (w,l,p) else '—','Win %':percent(winpct),'N':hist_n,'Historical N':hist_n,'Historical basis':history_basis,'Full-history W-L-P':wlp(reference),'Paper W-L-P':wlp(paper),'Quote verification':quote_status,
                 **_r82c_matched_history(o),**_r82c_full_system_history(reference),
                 'Bayesian confidence':percent(hist_posterior),'Model forecast EV':percent(o.get('model_ev')),'Model probability':percent(o.get('model_probability')),'Research EV':percent(o.get('reference_return') if o.get('reference_return') is not None else o.get('model_ev')),
@@ -4089,7 +4106,9 @@ def r26l_decision_rows(frame, meta, *, now=None):
             try:scenario=json.loads(r.get('V55_R52_Scenarios_JSON') or '[]')
             except (ValueError,TypeError):scenario=[]
             no_match=bool(fresh and meta.get('r281_direct_decision',{}).get('revision') in ('R58','R63','R64','R65','R66','R68') and isinstance(scenario,list) and scenario and all(isinstance(x,dict) and x.get('decision')=='NO MATCH' for x in scenario))
-            result.append({**base,'Market':'—','Best opinion':'—','Decision':'STALE' if not fresh else 'NO MATCH' if no_match else 'PASS' if r.get('V55_R21_Priced_Game') else 'NO DATA','Why':'No fresh publication' if not fresh else 'No ranked opinion meeting research display criteria' if r.get('V55_R21_Priced_Game') else 'No verified priced fixture','Certification':'Not applicable'})
+            r86_game_holds=((meta.get('r86_summary') or {}).get('per_game_hold_counts') or {}).get(str(r.get('Game_ID') or r.get('game_id') or ''),{}) if meta.get('r86_backend_revision')=='R86' else {}
+            r86_unranked='; '.join(str(h)+': '+str(n) for h,n in sorted(r86_game_holds.items(),key=lambda x:(-x[1],x[0])))
+            result.append({**base,'Evidence gaps':r86_unranked or '—','Market':'—','Best opinion':'—','Decision':'STALE' if not fresh else 'NO MATCH' if no_match else 'PASS' if r.get('V55_R21_Priced_Game') else 'NO DATA','Why':'No fresh publication' if not fresh else 'No ranked opinion meeting research display criteria' if r.get('V55_R21_Priced_Game') else 'No verified priced fixture','Certification':'Not applicable'})
     for row in result:
         if meta.get('r85_backend_revision')=='R85':
             if row.get('Decision')=='PASS':
@@ -4098,6 +4117,21 @@ def r26l_decision_rows(frame, meta, *, now=None):
                 if (any(x in reasons for x in data_prefixes) and 'SAVED_NEGATIVE_REFERENCE_NOT_AUTHORIZED' not in reasons) or row.get('Why')=='No ranked opinion meeting research display criteria':row['Decision']='DATA HOLD'
             if row.get('Decision') in ('TEST BET','TEST STRONG BET') and row.get('Matched Scenario status')=='NUMERICAL_SCREEN_NOT_PASSED':
                 row['Matched Scenario status']='SAVED DECISION ACCEPTED; reference screen not passed'
+        if meta.get('r86_backend_revision')=='R86':
+            cats=set(row.get('_r86_gap_categories') or [])
+            if row.get('Why')=='No ranked opinion meeting research display criteria' and row.get('Decision') in ('PASS','DATA HOLD'):
+                row['Decision']='NO RANKED OPINION';row['Evidence gaps']='No ranked opinion published; candidate holds: '+row['Evidence gaps'] if row.get('Evidence gaps') not in (None,'','—') else 'No ranked opinion published; inspect full candidate diagnostics'
+            elif row.get('Decision') in ('PASS','DATA HOLD'):
+                reasons=str(row.get('Decision reason') or '')
+                if 'SAVED_NEGATIVE_REFERENCE_NOT_AUTHORIZED' in reasons:row['Decision']='PASS'
+                elif cats.intersection({'DATA NOT CONNECTED','VERIFICATION REQUIRED','REVIEW REQUIRED'}):row['Decision']='DATA HOLD'
+                elif 'SAVED DECISION ABSENT' in cats:row['Decision']='NO SAVED DECISION'
+                elif 'NO SAVED MATCH' in cats:row['Decision']='NO MATCH'
+                elif 'PERFORMANCE FAIL' in cats:row['Decision']='PASS'
+                elif 'FORECAST ONLY' in cats:row['Decision']='FORECAST ONLY'
+                elif not cats:row['Decision']='NO RANKED OPINION'
+            row.pop('_r86_gap_categories',None)
+        else:row.pop('_r86_gap_categories',None)
         for k,v in {**_r82c_matched_history({}),**_r82c_full_system_history({})}.items():
             row.setdefault(k,v)
     market_order={'spreads':0,'h2h':1,'totals':2}
@@ -4106,7 +4140,8 @@ def r26l_decision_rows(frame, meta, *, now=None):
     for r in result+details:r.pop('_r52_kickoff_utc',None)
     if meta.get('r281_direct_decision',{}).get('revision')=='R68':
         for r in result:
-            r['Recommendation']='BET' if r.get('Decision') in ('TEST BET','TEST STRONG BET') else 'NO MATCH' if r.get('Decision')=='NO MATCH' else 'PASS' if r.get('Decision') not in ('STALE','NO DATA','DATA HOLD') else r['Decision']
+            r['Recommendation']='BET' if r.get('Decision') in ('TEST BET','TEST STRONG BET') else 'NO MATCH' if r.get('Decision')=='NO MATCH' else 'PASS' if r.get('Decision') not in ('STALE','NO DATA','DATA HOLD','NO RANKED OPINION','NO SAVED DECISION') else r['Decision']
+            if meta.get('r86_backend_revision')=='R86' and r.get('Decision')=='FORECAST ONLY':r['Recommendation']='FORECAST ONLY'
     return result,details
 
 
@@ -4240,6 +4275,7 @@ def render_r26l_published_board(st,frame,meta):
                     show.extend(['Recorded paper ROI','Paper games','Paper through UTC','Independent support','Forecast ROI at assumed -110'])
                 if meta.get('r281_direct_decision',{}).get('revision')=='R68':show.insert(0,'Recommendation')
                 if meta.get('r84_backend_revision')=='R84':show.insert(show.index('Decision reason')+1,'Matched source recovery')
+                if meta.get('r86_backend_revision')=='R86':show.insert(show.index('Decision reason')+1,'Evidence gaps')
                 show+=_R82C_FULL_COLUMNS
                 if meta.get('r75_backend_revision')=='R75':
                     show+=['Paper W-L-P','Quote verification']

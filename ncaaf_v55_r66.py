@@ -144,7 +144,11 @@ def compare(result,ids,k,pair,reg,at,captures):
     from ncaaf_v55_r84 import compare as recovered_source
     out=recovered_source(out,ids,k,pair,reg,at,captures)
     from ncaaf_v55_r85 import compare as r85_compare
-    return r85_compare(out,ids,k,pair,reg,at,captures)
+    out=r85_compare(out,ids,k,pair,reg,at,captures)
+    from ncaaf_v55_r86 import compare as r86_compare
+    out=r86_compare(out,ids,k,pair,reg,at,captures)
+    from ncaaf_v55_r88 import compare as r88_compare
+    return r88_compare(out,ids,k,pair,reg,at,captures)
 
 def short_reason(result):
     s=result.get('r66_scope') or {};h=result.get('r66_history') or {}
