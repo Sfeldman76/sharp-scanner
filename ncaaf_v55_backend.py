@@ -9875,6 +9875,10 @@ def _r50_missing(e,*,capture_receipt=False):
         if not isinstance(item,dict):missing.append(a+':ABSENT');continue
         inputs=item.get('inputs')
         if not isinstance(inputs,dict):missing.append(a+':NO_VALUES');continue
+        from ncaaf_v55_r93 import ATOMS as r93_atoms,valid as r93_valid
+        if a in r93_atoms:
+            if not r93_valid(a,inputs):missing.append(a+':POSITIVE_SOURCE_WITNESSES_INCOMPLETE')
+            continue
         fields=_r47_fields(a,inputs,_V55_R26_ATOM_FIELDS.get(a,()),capture_receipt=capture_receipt)
         if not fields:missing.append(a+':UNMAPPED')
         for c in fields:
@@ -10283,7 +10287,19 @@ def _r46_inputs(rule,row,states,source_time,observed,overrides,book,openings,*,c
     from ncaaf_v55_research import _V55_R26_ATOM_FIELDS
     result={}
     from ncaaf_v55_r92 import FIELDS as r92_contracts
+    from ncaaf_v55_r93 import ATOMS as r93_atoms,capture as r93_capture,valid as r93_valid
     for name in rule['atoms']:
+        if name in r93_atoms:
+            view={**row,**overrides.get(name,{})}
+            # Do not treat a borrowed opening-pair gap as a self-contained
+            # Pathi witness: its separate opening provenance is not in this receipt.
+            if name.startswith('EXPERT_PATHI_') and overrides.get(name):
+                for c in ('Pathi_FB_Dog_TotalSpread_Gap_LE10','Pathi_FB_Dog_TotalSpread_Gap_LE10__ROAD_SIDE'):
+                    view.pop(c,None)
+            values=r93_capture(name,view)
+            result[name]=dict(openers={},fired=states.get(name)=='TRUE',inputs=values,
+                inputs_complete=r93_valid(name,values))
+            continue
         view={**row,**overrides.get(name,{})} if name in r92_contracts else row
         columns=_r47_fields(name,view,_V55_R26_ATOM_FIELDS.get(name,()),capture_receipt=capture_receipt)
         values={col:num(overrides.get(name,{}).get(col,row.get(col))) for col in columns}
@@ -10311,7 +10327,15 @@ def _r46_miner_hold(e,key):
     at=clock(e.get('signal_observed_at_utc'))
     if not at or clock(record.get('evaluated'))!=at:return 'MINER_EVALUATION_TIME'
     from ncaaf_v55_research import _V55_R26_ATOM_FIELDS
+    from ncaaf_v55_r93 import ATOMS as r93_atoms,valid as r93_valid
     for a in names:
+        if a in r93_atoms:
+            item=details[a]
+            if not isinstance(item,dict) or item.get('fired') is not True or not r93_valid(a,item.get('inputs')):
+                return 'MINER_INPUTS_INCOMPLETE'
+            if not clock(record.get('feature_asof')) or clock(record['feature_asof'])>at:return 'MINER_FEATURE_VINTAGE'
+            if not _r46_replay_atom(a,e['market'],tuple(sorted(item['inputs'].items()))):return 'MINER_PREDICATE_DISAGREEMENT'
+            continue
         item=details[a];fields=_r47_fields(a,item.get('inputs') or {} if isinstance(item,dict) else {},_V55_R26_ATOM_FIELDS.get(a,()))
         if not isinstance(item,dict) or item.get('fired') is not True or not fields:return 'MINER_INPUTS_INCOMPLETE'
         values=item.get('inputs')
@@ -14204,6 +14228,14 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None,*,miner_context=Non
             if r76_on:
                 r['capture_verified']=bool(ref)
                 r['r76_trigger']=r76.trigger(r,e,reg,_r46_archive())
+                # R76 historically omitted categorical values from verified receipts.
+                if r.get('capture_verified') and r.get('capture')==e.get('signal_capture_ref') and 'LIVE_COMPONENT_INPUT_NOT_VERIFIED' not in r.get('history_holds',[]):
+                    from ncaaf_v55_r93 import CONF as r93_conf,valid as r93_valid
+                    for a in r93_conf.intersection(r.get('atoms') or []):
+                        item=(e.get('r46_inputs') or {}).get('conditions',{}).get(a,{})
+                        if item.get('fired') is True and r93_valid(a,item.get('inputs')):
+                            r['r76_trigger'].setdefault('values',{})[a]=item['inputs']
+
                 display_captures[r76.capture_key(r)]=r
             # Display representative only, but keep ALL quotes for conflict
             # and candidate evaluation. Never rank by an unapproved ROI.
