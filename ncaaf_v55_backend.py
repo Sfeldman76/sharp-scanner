@@ -867,6 +867,7 @@ def build_live_cfbd_feature_snapshots(board_rows, cfbd_rows, required_features, 
     active_season=resolve_cfbd_season(now)
     holds=Counter();out=[];seen_board={};groups=defaultdict(list)
     verified_placeholder_hints={}
+    verified_same_date_hints={}
     verified_placeholder_links=0;past_source_placeholder_links=0
     conflict_types=Counter();conflict_examples=[]
     board_methods=Counter();board_kickoff_fields=Counter()
@@ -908,6 +909,8 @@ def build_live_cfbd_feature_snapshots(board_rows, cfbd_rows, required_features, 
                     and abs((original-kick).total_seconds())<=26*3600
                     and original_local.hour==0 and original_local.minute==0)):
                 verified_placeholder_hints[board_id]=original
+                if market_verification=='VERIFIED_TWO_SIDED_SPORTSBOOK_SAME_GAME_DATE':
+                    verified_same_date_hints[board_id]=original
         identity=(home,away,kick,cfbd_id)
         if board_id in seen_board and seen_board[board_id]!=identity:
             holds['CONFLICTING_BOARD_GAME_ID']+=1;seen_board[board_id]=None
@@ -1045,6 +1048,13 @@ def build_live_cfbd_feature_snapshots(board_rows, cfbd_rows, required_features, 
                     'feature_read_at_utc':now.isoformat(),
                     'cfbd_game_date_utc':cfbd_kick.isoformat(),
                     'verified_sportsbook_kickoff_utc':kick.isoformat(),
+                    **({'r95_verified_same_date_kickoff':{
+                        'game_id':board_id,'cfbd_game_id':source_id,
+                        'home':home,'away':away,'original_cfbd_kickoff_utc':cfbd_kick.isoformat(),
+                        'verified_market_kickoff_utc':kick.isoformat(),
+                        'verification':'VERIFIED_TWO_SIDED_SPORTSBOOK_SAME_GAME_DATE',
+                        'feature_read_at_utc':now.isoformat()}}
+                        if board_id==source_id and cfbd_kick!=kick and verified_same_date_hints.get(board_id)==cfbd_kick else {}),
                     'core_features':features,
                     'r26f_conference_streak_snapshot':_v55_r26f_conference_streak_snapshot(hr,ar),
                     # Preserve exact independently oriented team priors for the
@@ -15026,6 +15036,64 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
     return published
 
 
+def _r95_reconcile_publication_kickoffs(inputs, boards, quotes, at):
+    """Reuse only an exact, already-verified same-Eastern-date repair.
+    A new date, team, source ID, past kickoff, missing unique pair or third
+    kickoff version is not repaired here. No changes to quote or decision data.
+    """
+    fixes=[]; rejected={}; eastern=ZoneInfo('America/New_York')
+    rows=[dict(r) for r in boards]
+    byid=defaultdict(list); byinput=defaultdict(list); byquote=defaultdict(list)
+    for row in rows:byid[s(row.get('Game_ID'))].append(row)
+    for row in inputs:byinput[s(row.get('game_id'))].append(row)
+    for q in quotes:byquote[s(q.get('game_id'))].append(q)
+    for gid,qs in byquote.items():
+        fixtures=byid.get(gid,[])
+        if len(fixtures)!=1:
+            rejected[gid]='CANONICAL_FIXTURE_MISSING_OR_AMBIGUOUS';continue
+        row=fixtures[0]; canonical=clock(row.get('Game_Start_UTC'))
+        clocks={clock(q.get('kickoff_utc')) for q in qs}
+        if canonical and clocks=={canonical}:continue
+        if len(clocks)!=1 or None in clocks:
+            rejected[gid]='MIXED_OR_UNKNOWN_QUOTE_KICKOFF';continue
+        target=next(iter(clocks))
+        ins=byinput.get(gid,[])
+        if len(ins)!=1:
+            rejected[gid]='MISSING_UNIQUE_SCORING_INPUT';continue
+        x=ins[0]; proof=x.get('r95_verified_same_date_kickoff') or {}
+        _,home,away,_,_,_=_v55_board_fixture_identity(row)
+        if (not canonical or not at<target or not home or not away or home==away
+            or canonical.astimezone(eastern).date()!=target.astimezone(eastern).date()
+            or s(row.get('CFBD_Game_ID'))!=gid or s(x.get('cfbd_game_id'))!=gid
+            or proof.get('game_id')!=gid or proof.get('cfbd_game_id')!=gid
+            or (home,away)!=(proof.get('home'),proof.get('away'))
+            or (home,away)!=(_v55_cfbd_school_key(x.get('Home_Team')),_v55_cfbd_school_key(x.get('Away_Team')))
+            or proof.get('verification')!='VERIFIED_TWO_SIDED_SPORTSBOOK_SAME_GAME_DATE'
+            or clock(proof.get('original_cfbd_kickoff_utc'))!=canonical
+            or clock(x.get('cfbd_game_date_utc'))!=canonical
+            or clock(proof.get('verified_market_kickoff_utc'))!=target
+            or clock(x.get('kickoff_utc'))!=target
+            or clock(x.get('verified_sportsbook_kickoff_utc'))!=target
+            or clock(proof.get('feature_read_at_utc'))!=clock(x.get('feature_read_at_utc'))
+            or not clock(proof.get('feature_read_at_utc'))
+            or not clock(proof.get('feature_read_at_utc'))<=at<target):
+            rejected[gid]='UNVERIFIED_OR_CHANGED_KICKOFF_REPAIR';continue
+        # Require an actual same-book two-sided spread pair surviving unchanged
+        # R21 age/provenance, kickoff, odds and opposite-line checks.
+        valid=[q for q in qs if market(q.get('market'))=='spreads' and quote_normal(q,at) is not None]
+        pairs,_=v55_validate_shadow_quote_pairs(valid)
+        if not pairs:
+            rejected[gid]='NO_VALID_TWO_SIDED_SPREAD_FOR_REPAIR';continue
+        row['V55_Original_CFBD_Kickoff_UTC']=canonical.isoformat()
+        row['Game_Start_UTC']=target.isoformat()
+        row['V55_Kickoff_Verification']=proof['verification']
+        fixes.append({'game_id':gid,'original_cfbd_kickoff_utc':canonical.isoformat(),
+                      'verified_market_kickoff_utc':target.isoformat(),
+                      'verified_spread_pairs':len(pairs)//2})
+    return rows,{'revision':'R95','verified_same_date_repairs':fixes,'unresolved':rejected,
+                 'bet_authority':0,'checked_at_utc':at.isoformat()}
+
+
 def _v55_r21_publish_from_completed_score(inputs, quotes, events, history, shadow, *, now, client=None):
     """Publish the same completed audit scoring result, never re-score/refit.
 
@@ -15038,7 +15106,11 @@ def _v55_r21_publish_from_completed_score(inputs, quotes, events, history, shado
         from google.cloud import bigquery
         client=bigquery.Client(project='sharplogger')
     at=clock(now); frame,_=read_current_cfbd_fixture_slate(client,now=at,horizon_days=14)
-    boards=frame.to_dict('records'); byid={s(r.get('Game_ID')):r for r in boards}
+    boards,fixture_recheck=_r95_reconcile_publication_kickoffs(inputs,frame.to_dict('records'),quotes,at)
+    print('[NCAAF-V55-R95-PUBLICATION-FIXTURES] '+json.dumps(fixture_recheck,sort_keys=True,default=str),flush=True)
+    if fixture_recheck['unresolved']:
+        raise RuntimeError('R21_CANONICAL_FIXTURE_OR_QUOTE_DRIFT:'+json.dumps(fixture_recheck['unresolved'],sort_keys=True))
+    byid={s(r.get('Game_ID')):r for r in boards}
     valid_quotes=[]
     for q in quotes:
         r=byid.get(s(q.get('game_id')))
@@ -15055,7 +15127,9 @@ def _v55_r21_publish_from_completed_score(inputs, quotes, events, history, shado
     rows,audit=evaluate(boards,events,None,now=at,extra_quotes=valid_quotes,
         historical_candidates=(history or {}).get('r4_candidates',[]),allow_authority=False,r4_authority_ready=False)
     for r in rows:r['V55_R21_Priced_Game']=s(r.get('Game_ID')) in priced_ids
-    return _v55_r21_publish_research_rows(rows,audit,history,shadow,client=client,events=events,now=at)
+    publication=_v55_r21_publish_research_rows(rows,audit,history,shadow,client=client,events=events,now=at)
+    publication['r95_fixture_recheck']=fixture_recheck
+    return publication
 
 def run_backend_refresh(*,storage_client=None,bq_client=None,bucket_name=None,log_func=None):
     """Production scanner dispatch. ONE NCAAF authority/publisher.
