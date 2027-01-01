@@ -32,6 +32,9 @@ def active(reg):
     from ncaaf_v55_r88 import loaded
     return (reg.get('r63_database_sha256')==PIN or loaded(reg)) and reg.get('r86_load_status')=='LOADED' and reg.get('r86_evidence_sha256')==EVIDENCE and os.getenv('NCAAF_V55_R84_ENABLED')=='1'
 def category(h):
+    if h in ('R91_ML_EXACT_HISTORICAL_SAMPLE_UNAVAILABLE','R91_ML_MATCHED_PRICE_BAND_UNAVAILABLE'):return 'DATA NOT CONNECTED'
+    if h=='R91_ML_REFERENCE_NUMERICAL_SCREEN_NOT_PASSED':return 'PERFORMANCE FAIL'
+    if h.startswith('R91_ML_'):return 'VERIFICATION REQUIRED'
     if h=='MONEYLINE_PRICE_HISTORY_NOT_IMPLEMENTED':return 'DATA NOT CONNECTED'
     if h in ('SAVED_PERFORMANCE_NOT_PASSED','CURRENT_PRICE_EV_NOT_PASSED','SAVED_NEGATIVE_REFERENCE_NOT_AUTHORIZED','JOINT_RESEARCH_NOT_QUALIFIED_PERFORMANCE','DIRECT_CONFLICT'):return 'PERFORMANCE FAIL'
     if h in ('JOINT_NOT_IN_FROZEN_RESEARCH_REGISTRY','NO_EXACT_SAVED_DEFINITION'):return 'NO SAVED MATCH'
@@ -40,6 +43,13 @@ def category(h):
     if any(x in h for x in ('MISSING','UNVERIFIED','NOT_VERIFIED','UNRESOLVED','NOT_ESTABLISHED','NOT_SAVED','UNAVAILABLE','COMPONENT_VALIDATION','R84_','R82_','INPUT_HOLD')):return 'VERIFICATION REQUIRED'
     return 'REVIEW REQUIRED'
 def source(h):
+    if h=='R91_ML_EXACT_HISTORICAL_SAMPLE_UNAVAILABLE':return 'Exact historical sample for this definition is not in the R90 pinned reference catalog'
+    if h=='R91_ML_MATCHED_PRICE_BAND_UNAVAILABLE':return 'Exact full historical sample exists; no comparable archived quote band for the current side and price'
+    if h=='R91_ML_ARCHIVE_PRICE_TIMING_UNVERIFIED':return 'R90 R7/R9 matched archived quote band connected; historical quote timing/executability not certified'
+    if h=='R91_ML_ORIGINAL_RULE_AND_PREGAME_VINTAGE_UNVERIFIED':return 'R90 original sample hash verified; original rule inputs and historical pregame vintage not certified'
+    if h=='R91_ML_ORIGINAL_SELECTION_CONTROL_UNVERIFIED':return 'Original selection-control proof remains unverified'
+    if h=='R91_ML_REFERENCE_NUMERICAL_SCREEN_NOT_PASSED':return 'Recovered matched-price reference failed the numerical screen at the current price (reference only)'
+    if h=='R91_ML_REFERENCE_NUMERICAL_SCREEN_UNAVAILABLE':return 'Recovered matched-price reference lacks a complete numerical screen'
     if h=='MONEYLINE_PRICE_HISTORY_NOT_IMPLEMENTED':return 'R85 CFBD provider archive: 7,711 rows; R86 CFBD staging: 0 opening prices, 1,729 close-side rows; original timing not certified'
     if any(x in h for x in ('PREGAME','VINTAGE')):return 'R83/R85 stored CFBD/PT records and R86 expert/frozen-event ledgers; original pregame chronology not verified'
     if 'EQUIVALENCE' in h:return 'R66 exact reference, R84/R85 matched replay and R86 immutable native definition crosswalk; full rule equivalence not established'

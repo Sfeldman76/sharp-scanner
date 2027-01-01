@@ -7644,6 +7644,7 @@ def _v55_cfbd_expert_bigal_rows(source, board, *, bq_client, storage_client, buc
     readiness=defaultdict(Counter)
     r88_context=[]
     r90_input_rows=Counter()
+    r91_cf1_missing=[]
     for idx,quote in out.iterrows():
         gid=_v55_live_id(quote.get('V55_Quote_Game_ID'))
         outcome=_norm_team(quote.get('Outcome'))
@@ -7681,6 +7682,9 @@ def _v55_cfbd_expert_bigal_rows(source, board, *, bq_client, storage_client, buc
         r90_input_rows['EVALUATED']+=1
         r90_input_rows['PHASE_'+(str(int(phase)) if phase in (0,1) else 'UNKNOWN')]+=1
         flags=_v55_miner_bigal_inputs(context)
+        if 'BigAl_CF1_Week2Home42Win' not in flags:
+            from ncaaf_v55_r91 import bigal_missing
+            r91_cf1_missing.append({'game':gid,'cfbd_game':canonical_id,'side':side,'phase':phase,'missing_fields':bigal_missing(context,num),'known_prior_game_count':num(context.get('Team_Game_Number_Prior'))})
         if os.getenv('NCAAF_V55_R88_ENABLED')=='1':
             from ncaaf_v55_r88 import enabled as r88_enabled, bigal_context, context_record
             if r88_enabled():
@@ -7700,7 +7704,7 @@ def _v55_cfbd_expert_bigal_rows(source, board, *, bq_client, storage_client, buc
     return out, {'status':'PASS_CFBD_BIGAL_RULE_EVALUATION',**({'r88_context':r88_context} if r88_context else {}),'source':'CFBD_FINALS_AND_VERIFIED_SCORES_WITH_FEATURES',
                  'legacy_context_used':False,'prior_market_history':prior_audit,
                  'completed_game_history':counts,'held_team_seasons':len(held),
-                 'r90_input_rows':{'quote_rows':len(out),**dict(r90_input_rows)},'by_rule':{k:dict(v) for k,v in readiness.items()},
+                 'r90_input_rows':{'quote_rows':len(out),**dict(r90_input_rows)},'r91_cf1_missing':r91_cf1_missing,'by_rule':{k:dict(v) for k,v in readiness.items()},
                  'r26d_rule_readiness':{name:('FULLY_EVALUATED_NO_FIRE' if readiness[name]['FALSE'] and not readiness[name]['TRUE'] and not readiness[name]['MISSING'] else 'FIRED' if readiness[name]['TRUE'] else 'INPUTS_INCOMPLETE') for name in names},'bet_authority':0}
 
 
@@ -14065,7 +14069,9 @@ def _r63_assess(ids,k,pair,reg,at,captures):
     import ncaaf_v55_r66 as r66
     base=r66.compare(base,ids,k,pair,reg,at,captures) if r66.enabled() else base
     from ncaaf_v55_r90 import compare as compare_r90
-    return compare_r90(base,ids,k,pair,reg,at,captures,max_minutes=_v55_direct_quote_minutes())
+    base=compare_r90(base,ids,k,pair,reg,at,captures,max_minutes=_v55_direct_quote_minutes())
+    from ncaaf_v55_r91 import compare as compare_r91
+    return compare_r91(base,ids,k,pair,reg,at,captures,max_minutes=_v55_direct_quote_minutes())
 
 
 def _r63_display_opinions(shadow,events,at,direct_audit=None,*,miner_context=None):
@@ -14172,6 +14178,7 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None,*,miner_context=Non
             if result.get('r86_evidence'):r['r86_evidence']=result['r86_evidence']
             if result.get('r88_evidence'):r['r88_evidence']=result['r88_evidence']
             if result.get('r90_reference'):r['r90_reference']=result['r90_reference']
+            if result.get('r91_evidence'):r['r91_evidence']=result['r91_evidence']
             if result.get('r90_forecast_diagnostics'):r['r90_forecast_diagnostics']=result['r90_forecast_diagnostics']
             if result.get('r88_forecast_scope_verified'):r['r88_forecast_scope_verified']=True
             if _r75_enabled():
@@ -14196,7 +14203,8 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None,*,miner_context=Non
     for r in scenarios:bymarket[r['game'],r['market']].append(r)
     for (g,m),rows in bymarket.items():
         # Show recognized systems before forecast-only or unknown ones.
-        r=max(rows,key=lambda x:(x['decision'] in ('TEST BET','PASS — STAY AWAY'),x['decision']=='PASS',not x['forecast_only'],*(r76.rank(x) if r76_on else ()),x['quote'],x['system']))
+        from ncaaf_v55_r91 import display_rank as rank_r91
+        r=max(rows,key=lambda x:(x['decision'] in ('TEST BET','PASS — STAY AWAY'),x['decision']=='PASS',not x['forecast_only'],*rank_r91(x),*(r76.rank(x) if r76_on else ()),x['quote'],x['system']))
         op=_r52_fallback({**r,'decision':'PASS'})
         if op:
             op.update(decision=r['decision'] if r['decision'] not in ('TEST BET','PASS — STAY AWAY') else 'PASS',basis=r['history']['basis'],supporting_brains=[],opposing_brains=[],support_independence_certified=False)
@@ -14218,6 +14226,9 @@ def _r63_display_opinions(shadow,events,at,direct_audit=None,*,miner_context=Non
         bind_r88(out,display_captures)
         from ncaaf_v55_r90 import bind as bind_r90,summary as summary_r90
         bind_r90(out,display_captures)
+        from ncaaf_v55_r91 import bind as bind_r91,summary as summary_r91
+        bind_r91(out,display_captures)
+        if direct_audit is not None and reg.get("r90_catalog_sha256"):direct_audit["r91_summary"]=summary_r91(scenarios)
         if direct_audit is not None and reg.get("r90_catalog_sha256"):direct_audit["r90_summary"]=summary_r90(reg,scenarios)
         if direct_audit is not None:
             direct_audit['r76_summary']=r76.summary(scenarios,reg)
@@ -14747,7 +14758,7 @@ def _v55_r41_compact_decision(audit):
             if os.getenv('NCAAF_V55_R88_ENABLED')=='1':
                 details=(out['r39_final_quote_recheck'].get('r40_native_reexecution',{}).get('producers',{}).get('PATHI_BIG_AL',{}).get('details') or {})
                 bigal=details.get('cfbd_bigal_inputs') or {}
-                z['r40_native_reexecution']['r90_bigal_readiness']={k:bigal[k] for k in ('status','by_rule','r26d_rule_readiness','r90_input_rows') if k in bigal}
+                z['r40_native_reexecution']['r90_bigal_readiness']={k:bigal[k] for k in ('status','by_rule','r26d_rule_readiness','r90_input_rows','r91_cf1_missing') if k in bigal}
 
         out['r39_final_quote_recheck']=z
     return out
@@ -14846,6 +14857,7 @@ def _v55_r21_publish_research_rows(rows,audit,history,shadow,*,client=None,event
                 r88=direct_audit.get('r88_summary') or {}
                 if r88.get('load_status')!='LOADED' or r88.get('evidence_sha256')!=r88_hash or r88.get('counts',{}).get('exact_scope')!=3039 or r88.get('new_approved_records')!=0:raise RuntimeError('R88_PUBLICATION_REQUIRES_EXACT_EVIDENCE')
                 compact['r88_backend_revision']='R88';compact['r88_summary']=r88
+                if direct_audit.get('r91_summary'):compact['r91_summary']=direct_audit['r91_summary']
     if _v55_r38_enabled() and not _r63_enabled():
         blocked=[gid for gid,ops in opinions.items() if any(o.get('market')=='totals' and o.get('decision') in ('TEST BET','TEST STRONG BET','PASS — CONFLICT') for o in ops)]
         report=shadow.get('r38_final') or _v55_r38_run_final(bq=client,blocked_game_ids=blocked)

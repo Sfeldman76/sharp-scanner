@@ -4101,6 +4101,10 @@ def r26l_decision_rows(frame, meta, *, now=None):
                     gap_text=('' if gap_text=='—' else gap_text+'; ')+'Original frozen rule found; selection-control not certified'
                     if o.get('decision')=='PASS' and not any(gap_category(h)=='PERFORMANCE FAIL' for h in (o.get('direct_holds') or [])):
                         gap_categories=sorted(set(gap_categories)|{'VERIFICATION REQUIRED'})
+            if o.get('r91_evidence'):
+                from ncaaf_v55_r91 import display as r91_display
+                description=r91_display(o['r91_evidence'])
+                if description:r84_text+=('; ' if r84_text!='—' else '')+description
             detail={**base,**o,'Pick':selection(r,m,side,o.get('line')),'_r73_game_id':str(r.get('Game_ID') or r.get('game_id') or '')};details.append(detail)
             result.append({**base,'Market':m,'Best opinion':detail['Pick'],'Odds':o.get('odds'),'Book':o.get('book'),'Brain':o.get('brain'),'System':o.get('system'),'Why':o.get('why'),
                 'Trigger':trigger.get('description') or '—','Rule direction':trigger.get('direction') or '—','Trigger perspective':', '.join(trigger.get('trigger_perspective') or []) or '—','Trigger values':values_text,'Matched scope W-L-P':wlp(scope),'Matched scope EV':percent(scope.get('research_ev')),'Matched scope lower EV':percent(scope.get('research_lower_ev')),'Decision reason':hold_text or o.get('basis'),'Matched source recovery':r84_text,'Evidence gaps':gap_text,'_r86_gap_categories':gap_categories,
