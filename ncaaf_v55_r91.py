@@ -113,3 +113,21 @@ def display_rank(row):
     import math
     lower=v.get('research_lower_ev')
     return (1,int(v.get('numerical_price_pass') is True),float(lower) if isinstance(lower,(int,float)) and math.isfinite(lower) else -1e9,v['games'])
+
+# R97 augments only the evidence already accepted by R91's current quote,
+# capture, exact identity and pin gates. R91/R92C/R94 decisions remain intact.
+_compare_before_r97=compare
+_display_before_r97=display
+_summary_before_r97=summary
+def compare(result,ids,k,pair,reg,at,captures,*,max_minutes=60):
+    out=_compare_before_r97(result,ids,k,pair,reg,at,captures,max_minutes=max_minutes)
+    if out is result:return out
+    from ncaaf_v55_r97 import attach
+    return attach(out,ids,k,reg)
+def display(ev):
+    from ncaaf_v55_r97 import display as r97_display
+    return '; '.join(x for x in (_display_before_r97(ev),r97_display((ev or {}).get('r97_matched_replay'))) if x)
+def summary(rows):
+    from ncaaf_v55_r97 import summary as r97_summary
+    rows=list(rows)
+    return dict(_summary_before_r97(rows),r97=r97_summary(rows))
